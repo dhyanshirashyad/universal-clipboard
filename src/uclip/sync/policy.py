@@ -1,0 +1,84 @@
+"""Sharing, validation, TTL, and sensitive-content policy evaluation.
+
+Grounded in Research Part II.5 & Part V Stage 4:
+- Evaluates outgoing copies (consent, size limit, non-empty, heuristic sensitive
+  pattern suppression) and incoming items (content type, size bound, expiry TTL).
+- Explicitly acknowledges that regex/heuristic checks have false positives and
+  false negatives (an arbitrary password or 6-digit code cannot be reliably
+  classified from text alone); OS exclusion formats + user pause/inbox controls
+  are complementary layers.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import re
+import time
+
+from uclip.config import AppConfig
+from uclip.sync.models import ClipboardEvent
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyDecision:
+    allowed: bool
+    reason: str = "ok"
+
+
+_SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("pem_private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("github_pat", re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
+    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("jwt_token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
+)
+
+
+class SharingPolicy:
+    """Evaluates outgoing captures and incoming remote clipboard events."""
+
+    def __init__(self, config: AppConfig) -> None:
+        self._config = config
+
+    def evaluate_outgoing(self, text: str) -> PolicyDecision:
+        if not self._config.sync_enabled:
+            return PolicyDecision(False, "sync_paused")
+        if not self._config.send_enabled:
+            return PolicyDecision(False, "send_disabled")
+        if text == "":
+            return PolicyDecision(False, "empty_text")
+        byte_len = len(text.encode("utf-8"))
+        if byte_len > self._config.max_text_bytes:
+            return PolicyDecision(
+                False,
+                f"exceeds_max_text_bytes ({byte_len} > {self._config.max_text_bytes})",
+            )
+        if self._config.sensitive_pattern_filter:
+            for label, pattern in _SENSITIVE_PATTERNS:
+                if pattern.search(text):
+                    return PolicyDecision(False, f"sensitive_heuristic:{label}")
+        return PolicyDecision(True, "ok")
+
+    def evaluate_incoming(
+        self,
+        event: ClipboardEvent,
+        *,
+        now_ms: int | None = None,
+    ) -> PolicyDecision:
+        if not self._config.sync_enabled:
+            return PolicyDecision(False, "sync_paused")
+        if not self._config.receive_enabled:
+            return PolicyDecision(False, "receive_disabled")
+        if event.content_type != "text/plain;charset=utf-8":
+            return PolicyDecision(False, f"unsupported_content_type:{event.content_type}")
+        if event.byte_length <= 0 or event.byte_length > self._config.max_text_bytes:
+            return PolicyDecision(False, f"invalid_byte_length:{event.byte_length}")
+
+        current_ms = int(time.time() * 1000) if now_ms is None else now_ms
+        skew_ms = self._config.clock_skew_allowance_seconds * 1000
+        ttl_ms = event.ttl_seconds * 1000
+
+        if current_ms - event.created_at_ms > ttl_ms + skew_ms:
+            return PolicyDecision(False, "expired_ttl")
+        if event.created_at_ms - current_ms > skew_ms:
+            return PolicyDecision(False, "created_too_far_in_future")
+        return PolicyDecision(True, "ok")

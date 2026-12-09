@@ -1,0 +1,421 @@
+"""Core distributed synchronization engine (Lamport clock, conflict guard, inbox, metrics)."""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+import hashlib
+import logging
+import threading
+import time
+from typing import Callable
+
+from uclip.clipboard.base import ClipboardAdapter, ClipboardReadStatus
+from uclip.config import AppConfig
+from uclip.logging_setup import summarize_text_redacted
+from uclip.sync.loop_guard import LoopGuard
+from uclip.sync.models import ClipboardEvent, EventOutcome, InboxItem, SyncReceipt
+from uclip.sync.policy import SharingPolicy
+
+
+@dataclass(slots=True)
+class SyncStats:
+    local_changes_observed: int = 0
+    local_events_emitted: int = 0
+    suppressed_echoes: int = 0
+    suppressed_duplicates: int = 0
+    suppressed_policy: int = 0
+    suppressed_sensitive_os: int = 0
+    remote_events_received: int = 0
+    remote_applied_to_os: int = 0
+    remote_held_in_inbox: int = 0
+    remote_dedup_hits: int = 0
+    remote_rejected: int = 0
+    last_local_apply_latency_ms: float | None = None
+
+
+class SyncEngine:
+    """Coordinates local clipboard capture, remote application, Lamport ordering, and conflict policy."""
+
+    def __init__(
+        self,
+        *,
+        device_id: str,
+        device_name: str,
+        config: AppConfig,
+        clipboard: ClipboardAdapter,
+        logger: logging.Logger,
+    ) -> None:
+        self.device_id = device_id
+        self.device_name = device_name
+        self.config = config
+        self.clipboard = clipboard
+        self.logger = logger
+
+        self.policy = SharingPolicy(config)
+        self.loop_guard = LoopGuard(
+            duplicate_debounce_seconds=config.duplicate_debounce_seconds,
+            dedup_cache_size=config.dedup_cache_size,
+        )
+
+        self._lock = threading.RLock()
+        self._lamport_clock = 0
+        self._origin_seq = 0
+        self._last_local_copy_monotonic: float = 0.0
+        self._last_local_copy_lamport: int = 0
+        self._last_applied_order: tuple[int, str, str] | None = None
+
+        self._inbox: deque[InboxItem] = deque(maxlen=config.inbox_max_items)
+        self.stats = SyncStats()
+
+        self._on_outgoing_event: Callable[[ClipboardEvent], None] | None = None
+        self._on_state_change: Callable[[], None] | None = None
+
+    def set_callbacks(
+        self,
+        *,
+        on_outgoing_event: Callable[[ClipboardEvent], None] | None = None,
+        on_state_change: Callable[[], None] | None = None,
+    ) -> None:
+        self._on_outgoing_event = on_outgoing_event
+        self._on_state_change = on_state_change
+
+    def _notify_state_change(self) -> None:
+        cb = self._on_state_change
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    @property
+    def lamport_clock(self) -> int:
+        with self._lock:
+            return self._lamport_clock
+
+    def list_inbox(self) -> list[InboxItem]:
+        with self._lock:
+            return list(self._inbox)
+
+    def handle_local_change(self, observed_seq: int | None = None) -> ClipboardEvent | None:
+        """Called when the OS clipboard notifies of a change (Stage 1 -> Stage 4)."""
+        with self._lock:
+            self.stats.local_changes_observed += 1
+
+        read_res = self.clipboard.read_text()
+        if read_res.status == ClipboardReadStatus.SENSITIVE_EXCLUDED:
+            with self._lock:
+                self.stats.suppressed_sensitive_os += 1
+            self.logger.info(
+                "Stage 2 Retrieve: skipped OS-marked sensitive clipboard (%s)",
+                read_res.detail,
+                extra={"stage": "retrieve"},
+            )
+            self._notify_state_change()
+            return None
+
+        if not read_res.ok or read_res.text is None:
+            self.logger.debug(
+                "Stage 2 Retrieve: skipped clipboard (%s: %s)",
+                read_res.status.value,
+                read_res.detail,
+                extra={"stage": "retrieve"},
+            )
+            return None
+
+        seq = read_res.sequence_number if observed_seq is None else observed_seq
+        raw_bytes = read_res.text.encode("utf-8")
+        content_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+
+        if self.loop_guard.is_own_write_echo(seq, content_sha256):
+            with self._lock:
+                self.stats.suppressed_echoes += 1
+            self.logger.debug(
+                "Stage 1/LoopGuard: suppressed own-write echo seq=%s %s",
+                seq,
+                summarize_text_redacted(read_res.text, redact=self.config.redact_clipboard_in_logs),
+                extra={"stage": "loop_guard"},
+            )
+            return None
+
+        if self.loop_guard.should_suppress_duplicate_capture(content_sha256):
+            with self._lock:
+                self.stats.suppressed_duplicates += 1
+            self.logger.debug(
+                "Stage 3 Dedup: suppressed rapid duplicate capture %s",
+                summarize_text_redacted(read_res.text, redact=self.config.redact_clipboard_in_logs),
+                extra={"stage": "dedup"},
+            )
+            return None
+
+        decision = self.policy.evaluate_outgoing(read_res.text)
+        if not decision.allowed:
+            with self._lock:
+                self.stats.suppressed_policy += 1
+            self.logger.info(
+                "Stage 4 Policy: blocked outgoing capture (%s) %s",
+                decision.reason,
+                summarize_text_redacted(read_res.text, redact=self.config.redact_clipboard_in_logs),
+                extra={"stage": "policy"},
+            )
+            self._notify_state_change()
+            return None
+
+        with self._lock:
+            self._lamport_clock += 1
+            self._origin_seq += 1
+            clock = self._lamport_clock
+            origin_seq = self._origin_seq
+            self._last_local_copy_monotonic = time.monotonic()
+            self._last_local_copy_lamport = clock
+            self._last_applied_order = (clock, self.device_id, "")
+            self.stats.local_events_emitted += 1
+
+        event = ClipboardEvent.create_text(
+            origin_device_id=self.device_id,
+            origin_device_name=self.device_name,
+            lamport_clock=clock,
+            origin_seq=origin_seq,
+            text=read_res.text,
+            ttl_seconds=self.config.default_ttl_seconds,
+        )
+        self.logger.info(
+            "Stage 1-4 Capture: event=%s L=%d seq=%d %s",
+            event.event_id[:8],
+            event.lamport_clock,
+            seq,
+            summarize_text_redacted(event.text, redact=self.config.redact_clipboard_in_logs),
+            extra={"stage": "capture"},
+        )
+        if self._on_outgoing_event is not None:
+            self._on_outgoing_event(event)
+        self._notify_state_change()
+        return event
+
+    def emit_manual_text(self, text: str) -> ClipboardEvent | None:
+        """Write `text` locally and publish it (used by UI synthetic test button)."""
+        res = self.clipboard.write_text(text)
+        if not res.success:
+            return None
+        return self.handle_local_change(res.sequence_number)
+
+    def handle_remote_event(
+        self,
+        event: ClipboardEvent,
+        *,
+        peer_allow_receive: bool = True,
+    ) -> SyncReceipt:
+        """Process a verified, decrypted remote event (Stage 7 -> Stage 10)."""
+        t0 = time.perf_counter()
+
+        # Never accept self-originated events bounced back by a misbehaving peer.
+        if event.origin_device_id == self.device_id:
+            return SyncReceipt(
+                event_id=event.event_id,
+                responder_device_id=self.device_id,
+                outcome=EventOutcome.REJECTED_POLICY,
+                applied_to_os=False,
+                responder_lamport_clock=self.lamport_clock,
+                reason="loopback_origin_rejected",
+            )
+
+        # Stage 7: Idempotent retry deduplication.
+        prior = self.loop_guard.get_processed_receipt(event.origin_device_id, event.event_id)
+        if prior is not None:
+            with self._lock:
+                self.stats.remote_dedup_hits += 1
+            self.logger.info(
+                "Stage 7 Reconcile: duplicate event=%s returned cached outcome=%s",
+                event.event_id[:8],
+                prior.outcome.value,
+                extra={"stage": "reconcile"},
+            )
+            return SyncReceipt(
+                event_id=prior.event_id,
+                responder_device_id=self.device_id,
+                outcome=EventOutcome.ALREADY_PROCESSED,
+                applied_to_os=prior.applied_to_os,
+                responder_lamport_clock=self.lamport_clock,
+                reason=f"duplicate_of:{prior.outcome.value}",
+            )
+
+        if not peer_allow_receive:
+            with self._lock:
+                self.stats.remote_rejected += 1
+            receipt = SyncReceipt(
+                event_id=event.event_id,
+                responder_device_id=self.device_id,
+                outcome=EventOutcome.REJECTED_POLICY,
+                applied_to_os=False,
+                responder_lamport_clock=self.lamport_clock,
+                reason="peer_receive_disabled",
+            )
+            self.loop_guard.record_processed_receipt(event.origin_device_id, receipt)
+            return receipt
+
+        decision = self.policy.evaluate_incoming(event)
+        if not decision.allowed:
+            outcome = (
+                EventOutcome.REJECTED_EXPIRED
+                if decision.reason == "expired_ttl"
+                else EventOutcome.REJECTED_POLICY
+            )
+            with self._lock:
+                self.stats.remote_rejected += 1
+            receipt = SyncReceipt(
+                event_id=event.event_id,
+                responder_device_id=self.device_id,
+                outcome=outcome,
+                applied_to_os=False,
+                responder_lamport_clock=self.lamport_clock,
+                reason=decision.reason,
+            )
+            self.loop_guard.record_processed_receipt(event.origin_device_id, receipt)
+            self.logger.info(
+                "Stage 9 Policy: rejected incoming event=%s (%s)",
+                event.event_id[:8],
+                decision.reason,
+                extra={"stage": "policy"},
+            )
+            return receipt
+
+        with self._lock:
+            self.stats.remote_events_received += 1
+            now_mono = time.monotonic()
+            prior_lamport = self._lamport_clock
+            self._lamport_clock = max(self._lamport_clock, event.lamport_clock) + 1
+            new_lamport = self._lamport_clock
+
+            # Conflict & fresh-local-copy protection (Research Part II.4 & Part V):
+            # 1. If auto_apply_remote is off -> hold in Inbox for deliberate user apply.
+            # 2. If user copied something locally within `local_copy_guard_seconds`
+            #    and the remote event is concurrent/stale relative to that copy ->
+            #    protect the fresh local copy and hold the remote item in Inbox.
+            # 3. Deterministic Lamport total order check against last applied tuple.
+            incoming_order = (event.lamport_clock, event.origin_device_id, event.event_id)
+            fresh_local = (
+                self._last_local_copy_monotonic > 0
+                and (now_mono - self._last_local_copy_monotonic) < self.config.local_copy_guard_seconds
+                and event.lamport_clock <= self._last_local_copy_lamport
+            )
+            out_of_order_stale = (
+                self._last_applied_order is not None
+                and incoming_order < self._last_applied_order
+                and event.lamport_clock <= prior_lamport
+            )
+
+            hold_reason: str | None = None
+            if not self.config.auto_apply_remote:
+                hold_reason = "manual_inbox_mode"
+            elif fresh_local:
+                hold_reason = "fresh_local_copy_protected"
+            elif out_of_order_stale:
+                hold_reason = "stale_relative_to_newer_clipboard"
+
+            if hold_reason is not None:
+                self._inbox.appendleft(
+                    InboxItem(
+                        event=event,
+                        outcome=EventOutcome.HELD_IN_INBOX,
+                        reason=hold_reason,
+                    )
+                )
+                self.stats.remote_held_in_inbox += 1
+                receipt = SyncReceipt(
+                    event_id=event.event_id,
+                    responder_device_id=self.device_id,
+                    outcome=EventOutcome.HELD_IN_INBOX,
+                    applied_to_os=False,
+                    responder_lamport_clock=new_lamport,
+                    reason=hold_reason,
+                )
+                self.loop_guard.record_processed_receipt(event.origin_device_id, receipt)
+                self.logger.info(
+                    "Stage 7/10 Reconcile: held event=%s in Inbox (%s) %s",
+                    event.event_id[:8],
+                    hold_reason,
+                    summarize_text_redacted(event.text, redact=self.config.redact_clipboard_in_logs),
+                    extra={"stage": "reconcile"},
+                )
+                self._notify_state_change()
+                return receipt
+
+        # Stage 10: Apply to OS clipboard with own-write provenance registered BEFORE write.
+        write_ok, write_detail = self._apply_with_loop_guard(event.text, event.content_sha256)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        with self._lock:
+            if write_ok:
+                self._last_applied_order = (event.lamport_clock, event.origin_device_id, event.event_id)
+                self.stats.remote_applied_to_os += 1
+                self.stats.last_local_apply_latency_ms = elapsed_ms
+                outcome = EventOutcome.APPLIED_TO_OS
+                reason = "applied"
+            else:
+                outcome = EventOutcome.WRITE_FAILED
+                reason = write_detail
+
+            self._inbox.appendleft(
+                InboxItem(
+                    event=event,
+                    outcome=outcome,
+                    reason=reason,
+                )
+            )
+
+        receipt = SyncReceipt(
+            event_id=event.event_id,
+            responder_device_id=self.device_id,
+            outcome=outcome,
+            applied_to_os=write_ok,
+            responder_lamport_clock=new_lamport,
+            reason=reason,
+        )
+        self.loop_guard.record_processed_receipt(event.origin_device_id, receipt)
+        self.logger.info(
+            "Stage 10 Apply: event=%s outcome=%s (%.2f ms) %s",
+            event.event_id[:8],
+            outcome.value,
+            elapsed_ms,
+            summarize_text_redacted(event.text, redact=self.config.redact_clipboard_in_logs),
+            extra={"stage": "apply"},
+        )
+        self._notify_state_change()
+        return receipt
+
+    def apply_inbox_item(self, event_id: str) -> bool:
+        """Manually apply a held Inbox item to the local OS clipboard without re-broadcasting."""
+        target: InboxItem | None = None
+        with self._lock:
+            for item in self._inbox:
+                if item.event.event_id == event_id:
+                    target = item
+                    break
+        if target is None:
+            return False
+
+        ok, detail = self._apply_with_loop_guard(target.event.text, target.event.content_sha256)
+        with self._lock:
+            if ok:
+                target.applied_manually = True
+                target.outcome = EventOutcome.APPLIED_TO_OS
+                target.reason = "applied_manually_from_inbox"
+                self.stats.remote_applied_to_os += 1
+            else:
+                target.reason = detail
+        self._notify_state_change()
+        return ok
+
+    def _apply_with_loop_guard(self, text: str, content_sha256: str) -> tuple[bool, str]:
+        self.loop_guard.begin_own_write(content_sha256)
+        seq_after: int | None = None
+        success = False
+        detail = ""
+        try:
+            res = self.clipboard.write_text(text)
+            success = res.success
+            seq_after = res.sequence_number
+            detail = res.detail
+        finally:
+            self.loop_guard.finish_own_write(seq_after, content_sha256, success=success)
+        return success, detail

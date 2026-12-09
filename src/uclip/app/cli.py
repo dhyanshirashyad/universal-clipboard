@@ -1,0 +1,251 @@
+"""CLI entry points: `gui`, `daemon`, and `demo-sync`."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+from pathlib import Path
+import sys
+import tempfile
+
+from uclip.app.controller import ApplicationController
+from uclip.clipboard import VirtualClipboardAdapter
+from uclip.config import AppConfig
+
+
+def _build_config_from_args(args: argparse.Namespace) -> AppConfig:
+    data_dir = Path(args.data_dir) if args.data_dir else Path(".uclip-data") / (args.name or "default")
+    return AppConfig(
+        device_name=args.name or "",
+        data_dir=data_dir,
+        listen_host=args.host,
+        listen_port=args.port,
+        clipboard_backend=args.backend,
+        enable_mdns=not args.no_mdns,
+        auto_apply_remote=not getattr(args, "inbox_only", False),
+        redact_clipboard_in_logs=not getattr(args, "unsafe_debug_logs", False),
+    )
+
+
+def _run_gui(args: argparse.Namespace) -> int:
+    from uclip.app.gui import UniversalClipboardGUI
+
+    cfg = _build_config_from_args(args)
+    controller = ApplicationController(cfg, log_level=logging.INFO)
+    gui = UniversalClipboardGUI(controller)
+    gui.run()
+    return 0
+
+
+async def _run_daemon_async(args: argparse.Namespace) -> int:
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+    cfg = _build_config_from_args(args)
+    controller = ApplicationController(cfg, log_level=logging.INFO)
+    port = await controller.start_async()
+
+    print(f"Universal Clipboard v0.1 daemon ready")
+    print(f"  Device:    {controller.config.device_name} ({controller.identity.short_id})")
+    print(f"  Listening: {controller.config.listen_host}:{port} (TLS 1.3)")
+    print(f"  Backend:   {controller.clipboard.capabilities().backend_name}")
+    print(f"  Secrets:   {controller.secret_store.protection_level}")
+    if args.pair_pin:
+        ch = controller.start_pairing(custom_pin=args.pair_pin)
+        print(f"  Pairing PIN active: {ch.pin} (TTL {ch.seconds_remaining()}s)")
+    print("Type 'help' for interactive commands, or Ctrl+C to stop.")
+
+    loop = asyncio.get_running_loop()
+    try:
+        while True:
+            line = await loop.run_in_executor(None, sys.stdin.readline)
+            if not line:
+                await asyncio.sleep(0.5)
+                continue
+            parts = line.strip().split()
+            if not parts:
+                continue
+            cmd = parts[0].lower()
+            if cmd in ("quit", "exit"):
+                break
+            elif cmd == "help":
+                print(
+                    "Commands: status | pair-start [pin] | pair <host> <port> <pin> | "
+                    "discovered | peers | inbox | apply <event_id_prefix> | "
+                    "copy <text> | pause | resume | revoke <device_id_prefix> | quit"
+                )
+            elif cmd == "status":
+                s = controller.snapshot()
+                print(
+                    f"port={s.listen_port} L={s.lamport_clock} seq={s.clipboard_seq} "
+                    f"sync={s.sync_enabled} auto_apply={s.auto_apply_remote} "
+                    f"sessions={len(s.active_sessions)} tx={s.stats.local_events_emitted} "
+                    f"rx={s.stats.remote_events_received}"
+                )
+            elif cmd == "pair-start":
+                custom = parts[1] if len(parts) > 1 else None
+                ch = controller.start_pairing(custom_pin=custom)
+                print(f"Pairing PIN: {ch.pin} (valid {ch.seconds_remaining()}s)")
+            elif cmd == "pair" and len(parts) >= 4:
+                try:
+                    peer, sas = await controller.transport.pair_with_peer(
+                        parts[1], int(parts[2]), parts[3]
+                    )
+                    print(f"Paired with {peer.device_name} ({peer.short_id}) SAS={sas}")
+                except Exception as exc:
+                    print(f"Pairing error: {exc}")
+            elif cmd == "discovered":
+                for d in controller.discovery.discovered_peers():
+                    print(f"  {d.device_name} ({d.short_id}) @ {d.host}:{d.port}")
+            elif cmd == "peers":
+                for p in controller.trust_store.list_peers():
+                    conn = "ONLINE" if controller.transport.is_connected(p.device_id) else "OFFLINE"
+                    print(
+                        f"  {p.device_name} ({p.short_id}) [{conn}] "
+                        f"send={p.allow_send} recv={p.allow_receive}"
+                    )
+            elif cmd == "inbox":
+                for item in controller.sync_engine.list_inbox():
+                    ev = item.event
+                    print(
+                        f"  {ev.event_id[:8]} [{item.outcome.value}] from {ev.origin_device_name} "
+                        f"L={ev.lamport_clock} {ev.byte_length}B ({item.reason})"
+                    )
+            elif cmd == "apply" and len(parts) >= 2:
+                prefix = parts[1]
+                matched = [
+                    it.event.event_id
+                    for it in controller.sync_engine.list_inbox()
+                    if it.event.event_id.startswith(prefix)
+                ]
+                if not matched:
+                    print("No matching inbox item.")
+                else:
+                    ok = controller.apply_inbox_item(matched[0])
+                    print(f"Apply {matched[0][:8]} -> {ok}")
+            elif cmd == "copy" and len(parts) >= 2:
+                controller.send_synthetic_text(" ".join(parts[1:]))
+            elif cmd == "pause":
+                controller.set_sync_flags(sync_enabled=False)
+                print("Sync paused.")
+            elif cmd == "resume":
+                controller.set_sync_flags(sync_enabled=True)
+                print("Sync resumed.")
+            elif cmd == "revoke" and len(parts) >= 2:
+                prefix = parts[1]
+                targets = [
+                    p.device_id
+                    for p in controller.trust_store.list_peers()
+                    if p.device_id.startswith(prefix)
+                ]
+                if not targets:
+                    print("No matching peer.")
+                else:
+                    await controller.transport.revoke_peer(targets[0])
+                    print(f"Revoked {targets[0][:12]}")
+            else:
+                print("Unknown or incomplete command. Type 'help'.")
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    finally:
+        await controller.stop_async()
+    return 0
+
+
+async def _run_demo_sync_async() -> int:
+    """Self-contained synthetic dual-instance demo (never reads user's OS clipboard)."""
+    print("Running synthetic dual-instance Universal Clipboard v0.1 demonstration...")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cfg_a = AppConfig(
+            device_name="SimNode-A",
+            data_dir=root / "a",
+            listen_host="127.0.0.1",
+            clipboard_backend="virtual",
+            enable_mdns=False,
+        )
+        cfg_b = AppConfig(
+            device_name="SimNode-B",
+            data_dir=root / "b",
+            listen_host="127.0.0.1",
+            clipboard_backend="virtual",
+            enable_mdns=False,
+        )
+        a = ApplicationController(cfg_a, clipboard_adapter=VirtualClipboardAdapter("A"))
+        b = ApplicationController(cfg_b, clipboard_adapter=VirtualClipboardAdapter("B"))
+        port_a = await a.start_async()
+        port_b = await b.start_async()
+        try:
+            challenge = a.start_pairing()
+            print(f"[1] SimNode-A ({a.identity.short_id}) listening on 127.0.0.1:{port_a}; PIN={challenge.pin}")
+            peer, sas = await b.transport.pair_with_peer("127.0.0.1", port_a, challenge.pin)
+            print(f"[2] SimNode-B ({b.identity.short_id}) paired with {peer.device_name} over TLS 1.3; SAS={sas}")
+            await asyncio.sleep(0.1)
+
+            sample_a = "Synthetic demo item A -> B: café ✓ 🎯"
+            a.send_synthetic_text(sample_a)
+            await asyncio.sleep(0.25)
+            got_b = b.clipboard.read_text()
+            print(f"[3] SimNode-B clipboard after sync A->B: ok={got_b.ok} match={got_b.text == sample_a}")
+
+            sample_b = "Synthetic reply B -> A: Lamport verified!"
+            b.send_synthetic_text(sample_b)
+            await asyncio.sleep(0.25)
+            got_a = a.clipboard.read_text()
+            print(f"[4] SimNode-A clipboard after sync B->A: ok={got_a.ok} match={got_a.text == sample_b}")
+            print(
+                f"[5] LoopGuard verification: NodeA emitted={a.sync_engine.stats.local_events_emitted}, "
+                f"suppressed_echoes={a.sync_engine.stats.suppressed_echoes}; "
+                f"NodeB emitted={b.sync_engine.stats.local_events_emitted}, "
+                f"suppressed_echoes={b.sync_engine.stats.suppressed_echoes}"
+            )
+            _ = port_b
+        finally:
+            await a.stop_async()
+            await b.stop_async()
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="uclip",
+        description="Universal Clipboard v0.1 preliminary prototype",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    for name in ("gui", "daemon"):
+        p = sub.add_parser(name, help=f"Run Universal Clipboard {name}")
+        p.add_argument("--name", default="", help="Friendly device name")
+        p.add_argument("--data-dir", default="", help="Directory for encrypted device identity & peer store")
+        p.add_argument("--host", default="0.0.0.0", help="Bind host (default 0.0.0.0)")
+        p.add_argument("--port", type=int, default=0, help="TCP listen port (0 for OS-assigned)")
+        p.add_argument(
+            "--backend",
+            default="auto",
+            choices=["auto", "windows", "virtual", "linux", "macos"],
+            help="Clipboard adapter backend",
+        )
+        p.add_argument("--no-mdns", action="store_true", help="Disable mDNS multicast discovery")
+        p.add_argument("--inbox-only", action="store_true", help="Hold incoming items in Inbox instead of auto-applying")
+        p.add_argument("--unsafe-debug-logs", action="store_true", help="Disable clipboard log redaction (debug only)")
+        if name == "daemon":
+            p.add_argument("--pair-pin", default="", help="Optional initial pairing PIN to advertise")
+
+    sub.add_parser("demo-sync", help="Run synthetic dual-instance TLS 1.3 loopback sync demo")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "gui":
+        return _run_gui(args)
+    if args.command == "daemon":
+        return asyncio.run(_run_daemon_async(args))
+    if args.command == "demo-sync":
+        return asyncio.run(_run_demo_sync_async())
+    return 1

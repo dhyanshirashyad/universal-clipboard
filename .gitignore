@@ -1,0 +1,15 @@
+# Python / virtual environment
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+
+# Runtime state, identities, paired peer secrets, and logs (never commit secrets!)
+.uclip-data/
+*.uclip-state/
+*.log
+*.key
+*.pem
