@@ -9,12 +9,14 @@ import logging
 import threading
 import time
 from typing import Callable
+import uuid
 
 from uclip.clipboard.base import (
     ClipboardAdapter,
     ClipboardFormatKind,
     ClipboardReadStatus,
     ClipboardRepresentation,
+    compute_bundle_sha256,
 )
 from uclip.clipboard.win_files import compute_file_selection_sha256
 from uclip.config import AppConfig
@@ -22,6 +24,18 @@ from uclip.logging_setup import summarize_event_redacted, summarize_text_redacte
 from uclip.sync.loop_guard import LoopGuard
 from uclip.sync.models import ClipboardEvent, EventOutcome, InboxItem, SyncReceipt
 from uclip.sync.policy import SharingPolicy
+
+
+@dataclass(frozen=True, slots=True)
+class PendingSensitiveApproval:
+    approval_id: str
+    summary: str
+    reason: str
+    source_app: str
+    created_at_ms: int
+    representations: tuple[ClipboardRepresentation, ...]
+    seq: int
+    bundle_sha256: str
 
 
 @dataclass(slots=True)
@@ -79,19 +93,25 @@ class SyncEngine:
         self._last_remote_apply_monotonic: float = 0.0
         self._screen_locked_paused: bool = False
         self._system_suspended: bool = False
+        self._private_mode_active: bool = False
+        self._private_next_copy_armed: bool = False
+        self._locked_privacy_suspend: bool = False
         self._baseline_seq: int | None = None
         self._baseline_sha256: str | None = None
         self._baseline_set_monotonic: float = 0.0
+        self.last_outgoing_source_app: str = ""
 
         self._inbox: deque[InboxItem] = deque(maxlen=config.inbox_max_items)
+        self._pending_sensitive: deque[PendingSensitiveApproval] = deque(maxlen=10)
         self.stats = SyncStats()
         self.last_local_read_status: ClipboardReadStatus | None = None
 
         self._has_eligible_peers: Callable[[], bool] | None = has_eligible_peers
         self._on_outgoing_event: Callable[[ClipboardEvent], None] | None = None
         self._on_local_file_selection: Callable[[tuple[str, ...]], None] | None = None
-        self._on_history_bundle: Callable[[tuple[ClipboardRepresentation, ...], str, str, str, bool], None] | None = None
-        self._on_history_files: Callable[[tuple[str, ...], str, str, str], None] | None = None
+        self._on_history_bundle: Callable[[tuple[ClipboardRepresentation, ...], str, str, str, bool, bool], None] | None = None
+        self._on_history_files: Callable[[tuple[str, ...], str, str, str, bool], None] | None = None
+        self._on_privacy_event: Callable[[str, str, str, str], None] | None = None
         self._on_state_change: Callable[[], None] | None = None
 
     def set_has_eligible_peers_callback(self, callback: Callable[[], bool] | None) -> None:
@@ -135,8 +155,9 @@ class SyncEngine:
         *,
         on_outgoing_event: Callable[[ClipboardEvent], None] | None = None,
         on_local_file_selection: Callable[[tuple[str, ...]], None] | None = None,
-        on_history_bundle: Callable[[tuple[ClipboardRepresentation, ...], str, str, str, bool], None] | None = None,
-        on_history_files: Callable[[tuple[str, ...], str, str, str], None] | None = None,
+        on_history_bundle: Callable[[tuple[ClipboardRepresentation, ...], str, str, str, bool, bool], None] | None = None,
+        on_history_files: Callable[[tuple[str, ...], str, str, str, bool], None] | None = None,
+        on_privacy_event: Callable[[str, str, str, str], None] | None = None,
         on_state_change: Callable[[], None] | None = None,
     ) -> None:
         self._on_outgoing_event = on_outgoing_event
@@ -145,7 +166,127 @@ class SyncEngine:
             self._on_history_bundle = on_history_bundle
         if on_history_files is not None:
             self._on_history_files = on_history_files
+        if on_privacy_event is not None:
+            self._on_privacy_event = on_privacy_event
         self._on_state_change = on_state_change
+
+    def _emit_privacy_event(self, category: str, summary: str, severity: str = "info", source_app: str = "") -> None:
+        cb = self._on_privacy_event
+        if cb is not None:
+            try:
+                cb(category, summary, severity, source_app)
+            except Exception:
+                pass
+
+    def set_private_mode(self, active: bool) -> None:
+        with self._lock:
+            changed = self._private_mode_active != bool(active)
+            self._private_mode_active = bool(active)
+            if active:
+                self._pending_sensitive.clear()
+        if changed:
+            self.establish_clipboard_baseline()
+            self._emit_privacy_event(
+                "private_mode",
+                "Private Copy Mode activated (outgoing sync suspended)"
+                if active
+                else "Private Copy Mode deactivated (baseline updated cleanly)",
+                "info",
+            )
+            self._notify_state_change()
+
+    def arm_private_next_copy(self, armed: bool = True) -> None:
+        with self._lock:
+            self._private_next_copy_armed = bool(armed)
+        if armed:
+            self.establish_clipboard_baseline()
+            self._emit_privacy_event("private_mode", "Next local copy armed as Private Copy", "info")
+        self._notify_state_change()
+
+    def set_locked_privacy_suspend(self, suspended: bool) -> None:
+        with self._lock:
+            was = self._locked_privacy_suspend
+            self._locked_privacy_suspend = bool(suspended)
+            if suspended:
+                self._pending_sensitive.clear()
+        if was and not suspended:
+            self.establish_clipboard_baseline()
+        self._notify_state_change()
+
+    def is_private_mode(self) -> bool:
+        with self._lock:
+            return self._private_mode_active
+
+    def is_next_copy_private(self) -> bool:
+        with self._lock:
+            return self._private_next_copy_armed
+
+    def list_pending_sensitive(self) -> list[PendingSensitiveApproval]:
+        with self._lock:
+            self._prune_sensitive_approvals()
+            return list(self._pending_sensitive)
+
+    def _prune_sensitive_approvals(self) -> None:
+        cutoff_ms = int(time.time() * 1000) - self.config.default_ttl_seconds * 1000
+        while self._pending_sensitive and self._pending_sensitive[-1].created_at_ms <= cutoff_ms:
+            self._pending_sensitive.pop()
+
+    def approve_sensitive_outgoing(self, approval_id: str) -> ClipboardEvent | None:
+        target: PendingSensitiveApproval | None = None
+        with self._lock:
+            if self._private_mode_active or self._locked_privacy_suspend or not self.config.sync_enabled or not self.config.send_enabled:
+                return None
+            self._prune_sensitive_approvals()
+            remaining = deque(maxlen=10)
+            for item in self._pending_sensitive:
+                if item.approval_id == approval_id and target is None:
+                    target = item
+                else:
+                    remaining.append(item)
+            self._pending_sensitive = remaining
+            if target is None:
+                return None
+            if not self.policy.evaluate_source(target.source_app).allowed:
+                return None
+            self._lamport_clock += 1
+            self._origin_seq += 1
+            clock = self._lamport_clock
+            origin_seq = self._origin_seq
+            self.last_outgoing_source_app = target.source_app
+            self.stats.local_events_emitted += 1
+        event = ClipboardEvent.create_bundle(
+            origin_device_id=self.device_id,
+            origin_device_name=self.device_name,
+            lamport_clock=clock,
+            origin_seq=origin_seq,
+            representations=target.representations,
+            ttl_seconds=self.config.default_ttl_seconds,
+        )
+        self._emit_privacy_event(
+            "privacy_block",
+            f"User explicitly approved sensitive item ({target.reason})",
+            "warning",
+            target.source_app,
+        )
+        if self._on_outgoing_event is not None:
+            self._on_outgoing_event(event)
+        self._notify_state_change()
+        return event
+
+    def dismiss_sensitive_outgoing(self, approval_id: str) -> bool:
+        removed = False
+        with self._lock:
+            remaining = deque(maxlen=10)
+            for item in self._pending_sensitive:
+                if item.approval_id == approval_id and not removed:
+                    removed = True
+                else:
+                    remaining.append(item)
+            self._pending_sensitive = remaining
+        if removed:
+            self._emit_privacy_event("privacy_block", "User discarded held sensitive clipboard item", "info")
+            self._notify_state_change()
+        return removed
 
     def _emit_history_bundle(
         self,
@@ -154,6 +295,7 @@ class SyncEngine:
         origin_device_name: str,
         source_app: str,
         is_remote: bool,
+        local_only: bool = False,
     ) -> None:
         if self._on_history_bundle is not None:
             try:
@@ -163,6 +305,7 @@ class SyncEngine:
                     origin_device_name,
                     source_app,
                     is_remote,
+                    local_only,
                 )
             except Exception:
                 pass
@@ -213,9 +356,13 @@ class SyncEngine:
         """Called when the OS clipboard notifies of a change (Stage 1 -> Stage 4)."""
         with self._lock:
             self.stats.local_changes_observed += 1
-            if self._system_suspended or self._screen_locked_paused:
+            if self._system_suspended or self._screen_locked_paused or self._locked_privacy_suspend:
                 self.stats.suppressed_policy += 1
-                reason = "system_suspended" if self._system_suspended else "screen_locked"
+                reason = (
+                    "privacy_locked"
+                    if self._locked_privacy_suspend
+                    else ("system_suspended" if self._system_suspended else "screen_locked")
+                )
                 self.logger.debug(
                     "Stage 4 Power/Lock: suppressed local capture (%s)",
                     reason,
@@ -268,9 +415,8 @@ class SyncEngine:
             with self._lock:
                 self.stats.suppressed_echoes += 1
             self.logger.debug(
-                "Stage 1/LoopGuard: suppressed own-write echo seq=%s %s",
+                "Stage 1/LoopGuard: suppressed own-write echo seq=%s",
                 seq,
-                log_summary,
                 extra={"stage": "loop_guard"},
             )
             return None
@@ -279,28 +425,142 @@ class SyncEngine:
             with self._lock:
                 self.stats.suppressed_duplicates += 1
             self.logger.debug(
-                "Stage 3 Dedup: suppressed rapid duplicate capture %s",
-                log_summary,
+                "Stage 3 Dedup: suppressed rapid duplicate capture",
                 extra={"stage": "dedup"},
             )
             return None
 
-        decision = self.policy.evaluate_outgoing_bundle(bundle)
-        if not decision.allowed:
-            with self._lock:
+        source_app = self._source_app_for_sequence(bundle.sequence_number)
+
+        # Check Private Copy Mode / Single-Shot Private Copy cleanly before sync or history.
+        with self._lock:
+            is_priv = self._private_mode_active or self._private_next_copy_armed
+            consumed_shot = self._private_next_copy_armed
+            if consumed_shot:
+                self._private_next_copy_armed = False
+            if is_priv:
                 self.stats.suppressed_policy += 1
-                if decision.reason in ("sync_paused", "send_disabled"):
-                    self._baseline_seq = seq
-                    self._baseline_sha256 = content_sha256
-                    self._baseline_set_monotonic = time.monotonic()
-            self.logger.info(
-                "Stage 4 Policy: blocked outgoing capture (%s) %s",
-                decision.reason,
-                log_summary,
-                extra={"stage": "policy"},
+                self._baseline_seq = seq
+                self._baseline_sha256 = content_sha256
+                self._baseline_set_monotonic = time.monotonic()
+        if is_priv:
+            if (
+                self.config.private_copy_record_history
+                and self._on_history_bundle is not None
+                and self.config.history_enabled
+                and not self.config.history_paused
+            ):
+                self._emit_history_bundle(
+                    bundle.representations,
+                    self.device_id,
+                    self.device_name,
+                    source_app,
+                    False,
+                    local_only=True,
+                )
+            self._emit_privacy_event(
+                "private_mode",
+                "Blocked outgoing sync in Single-Shot Private Copy"
+                if consumed_shot
+                else "Blocked outgoing sync while Private Copy Mode is active",
+                "info",
+                source_app,
             )
             self._notify_state_change()
             return None
+
+        app_decision = self.policy.evaluate_source(source_app)
+        if not app_decision.allowed:
+            with self._lock:
+                self.stats.suppressed_policy += 1
+                self._baseline_seq = seq
+                self._baseline_sha256 = content_sha256
+                self._baseline_set_monotonic = time.monotonic()
+            # Record in history only if history policy allows (history evaluates its own app exclusions).
+            if self._on_history_bundle is not None and self.config.history_enabled and not self.config.history_paused:
+                self._emit_history_bundle(
+                    bundle.representations,
+                    self.device_id,
+                    self.device_name,
+                    source_app,
+                    False,
+                    local_only=True,
+                )
+            self._emit_privacy_event(
+                "privacy_block",
+                f"Blocked outgoing sync ({app_decision.reason})",
+                "info",
+                source_app,
+            )
+            self._notify_state_change()
+            return None
+
+        decision = self.policy.evaluate_outgoing_bundle(bundle)
+        allow_hist_for_item = True
+        if not decision.allowed:
+            is_sensitive_hit = decision.reason.startswith("sensitive_heuristic:")
+            if is_sensitive_hit and self.config.sensitive_content_action == "require_approval":
+                pending = PendingSensitiveApproval(
+                    approval_id=uuid.uuid4().hex[:12],
+                    summary="Clipboard content requires approval",
+                    reason=decision.reason,
+                    source_app=source_app,
+                    created_at_ms=int(time.time() * 1000),
+                    representations=bundle.representations,
+                    seq=seq,
+                    bundle_sha256=content_sha256,
+                )
+                with self._lock:
+                    self._prune_sensitive_approvals()
+                    self._pending_sensitive.appendleft(pending)
+                    retained_bytes = sum(
+                        len(rep.data) for item in self._pending_sensitive for rep in item.representations
+                    )
+                    while retained_bytes > self.config.max_clipboard_payload_bytes and len(self._pending_sensitive) > 1:
+                        retained_bytes -= sum(len(rep.data) for rep in self._pending_sensitive.pop().representations)
+                    self.stats.suppressed_policy += 1
+                    self._baseline_seq = seq
+                    self._baseline_sha256 = content_sha256
+                    self._baseline_set_monotonic = time.monotonic()
+                self._emit_privacy_event(
+                    "privacy_block",
+                    f"Sensitive item held for explicit user approval ({decision.reason})",
+                    "warning",
+                    source_app,
+                )
+                self._notify_state_change()
+                return None
+            if is_sensitive_hit and self.config.sensitive_content_action == "warn_only":
+                allow_hist_for_item = False
+                log_summary = "Sensitive clipboard content"
+                self._emit_privacy_event(
+                    "sensitive_warning",
+                    f"Allowed sensitive copy under warn_only setting ({decision.reason})",
+                    "warning",
+                    source_app,
+                )
+            else:
+                with self._lock:
+                    self.stats.suppressed_policy += 1
+                    if decision.reason in ("sync_paused", "send_disabled") or is_sensitive_hit:
+                        self._baseline_seq = seq
+                        self._baseline_sha256 = content_sha256
+                        self._baseline_set_monotonic = time.monotonic()
+                self.logger.info(
+                    "Stage 4 Policy: blocked outgoing capture (%s) %s",
+                    decision.reason,
+                    "Sensitive clipboard content" if is_sensitive_hit else log_summary,
+                    extra={"stage": "policy"},
+                )
+                if is_sensitive_hit:
+                    self._emit_privacy_event(
+                        "privacy_block",
+                        f"Blocked sensitive clipboard copy ({decision.reason})",
+                        "warning",
+                        source_app,
+                    )
+                self._notify_state_change()
+                return None
 
         # Never transmit stale/re-emitted offline baseline copies right after reconnect/resume.
         with self._lock:
@@ -323,8 +583,12 @@ class SyncEngine:
                 return None
 
         # Record safe local copy in encrypted history even while offline (never queued for replay).
-        if self._on_history_bundle is not None and self.config.history_enabled and not self.config.history_paused:
-            source_app = self.clipboard.get_source_app_name() or ""
+        if (
+            allow_hist_for_item
+            and self._on_history_bundle is not None
+            and self.config.history_enabled
+            and not self.config.history_paused
+        ):
             self._emit_history_bundle(
                 bundle.representations,
                 self.device_id,
@@ -366,6 +630,7 @@ class SyncEngine:
             self._origin_seq += 1
             clock = self._lamport_clock
             origin_seq = self._origin_seq
+            self.last_outgoing_source_app = source_app
             self._last_local_copy_monotonic = time.monotonic()
             self._last_local_copy_lamport = clock
             if not offline_now:
@@ -430,6 +695,11 @@ class SyncEngine:
         event: ClipboardEvent,
         *,
         peer_allow_receive: bool = True,
+        peer_allow_text: bool = True,
+        peer_allow_rich: bool = True,
+        peer_allow_images: bool = True,
+        peer_require_approval: bool = False,
+        peer_trust_expired: bool = False,
     ) -> SyncReceipt:
         """Process a verified, decrypted remote event (Stage 7 -> Stage 10)."""
         t0 = time.perf_counter()
@@ -465,6 +735,21 @@ class SyncEngine:
                 reason=f"duplicate_of:{prior.outcome.value}",
             )
 
+        if peer_trust_expired:
+            with self._lock:
+                self.stats.remote_rejected += 1
+            receipt = SyncReceipt(
+                event_id=event.event_id,
+                responder_device_id=self.device_id,
+                outcome=EventOutcome.REJECTED_POLICY,
+                applied_to_os=False,
+                responder_lamport_clock=self.lamport_clock,
+                reason="peer_trust_expired",
+            )
+            self.loop_guard.record_processed_receipt(event.origin_device_id, receipt)
+            self._emit_privacy_event("trust_expiry", "Rejected clipboard event from expired peer", "security")
+            return receipt
+
         if not peer_allow_receive:
             with self._lock:
                 self.stats.remote_rejected += 1
@@ -475,6 +760,28 @@ class SyncEngine:
                 applied_to_os=False,
                 responder_lamport_clock=self.lamport_clock,
                 reason="peer_receive_disabled",
+            )
+            self.loop_guard.record_processed_receipt(event.origin_device_id, receipt)
+            return receipt
+
+        fmt_set = set(event.format_ids())
+        cat_blocked_reason: str | None = None
+        if not peer_allow_images and ClipboardFormatKind.IMAGE_PNG.value in fmt_set:
+            cat_blocked_reason = "peer_content_type_blocked:image"
+        elif not peer_allow_rich and fmt_set.intersection((ClipboardFormatKind.HTML.value, ClipboardFormatKind.RTF.value)):
+            cat_blocked_reason = "peer_content_type_blocked:rich"
+        elif not peer_allow_text and ClipboardFormatKind.PLAIN_TEXT.value in fmt_set:
+            cat_blocked_reason = "peer_content_type_blocked:text"
+        if cat_blocked_reason is not None:
+            with self._lock:
+                self.stats.remote_rejected += 1
+            receipt = SyncReceipt(
+                event_id=event.event_id,
+                responder_device_id=self.device_id,
+                outcome=EventOutcome.REJECTED_POLICY,
+                applied_to_os=False,
+                responder_lamport_clock=self.lamport_clock,
+                reason=cat_blocked_reason,
             )
             self.loop_guard.record_processed_receipt(event.origin_device_id, receipt)
             return receipt
@@ -565,6 +872,8 @@ class SyncEngine:
             hold_reason: str | None = None
             if not self.config.auto_apply_remote:
                 hold_reason = "manual_inbox_mode"
+            elif peer_require_approval:
+                hold_reason = "peer_approval_required"
             elif fresh_local:
                 hold_reason = "fresh_local_copy_protected"
             elif out_of_order_stale:
@@ -693,6 +1002,10 @@ class SyncEngine:
                     break
         if target is None:
             return False
+        decision = self.policy.evaluate_incoming(target.event)
+        if not decision.allowed and decision.reason not in ("sync_paused", "receive_disabled"):
+            self.dismiss_inbox_item(event_id)
+            return False
 
         ok, detail = self._apply_with_loop_guard(
             target.event.effective_representations(),
@@ -723,11 +1036,12 @@ class SyncEngine:
             self._notify_state_change()
         return removed
 
-    def purge_peer_state(self, peer_device_id: str) -> int:
+    def purge_peer_state(self, peer_device_id: str, *, discard_order: bool = True) -> int:
         """Remove held Inbox items and session cursors for a revoked/removed peer."""
         removed_count = 0
         with self._lock:
-            self._last_remote_order_by_origin.pop(peer_device_id, None)
+            if discard_order:
+                self._last_remote_order_by_origin.pop(peer_device_id, None)
             kept = [item for item in self._inbox if item.event.origin_device_id != peer_device_id]
             removed_count = len(self._inbox) - len(kept)
             self._inbox.clear()
@@ -744,6 +1058,21 @@ class SyncEngine:
         if count:
             self._notify_state_change()
         return count
+
+    def write_private_text(self, text: str) -> bool:
+        reps = (ClipboardRepresentation(ClipboardFormatKind.PLAIN_TEXT.value, text.encode("utf-8")),)
+        content_hash = compute_bundle_sha256(reps)
+        self.loop_guard.begin_own_write(content_hash)
+        result = None
+        try:
+            result = self.clipboard.write_private_text(text)
+            return result.success
+        finally:
+            self.loop_guard.finish_own_write(
+                result.sequence_number if result is not None else None,
+                content_hash,
+                success=result is not None and result.success,
+            )
 
     def _apply_with_loop_guard(
         self,
@@ -811,10 +1140,40 @@ class SyncEngine:
                 self.stats.suppressed_policy += 1
                 return None
 
-        source_app = self.clipboard.get_source_app_name() or ""
+        source_app = self._source_app_for_sequence(fsel.sequence_number)
+        with self._lock:
+            is_priv = self._private_mode_active or self._private_next_copy_armed
+            consumed_shot = self._private_next_copy_armed
+            if consumed_shot:
+                self._private_next_copy_armed = False
+            if is_priv:
+                self.stats.suppressed_policy += 1
+                self._baseline_seq = seq
+                self._baseline_sha256 = sel_sha
+                self._baseline_set_monotonic = time.monotonic()
+        if is_priv:
+            if self.config.private_copy_record_history and self._on_history_files is not None:
+                self._on_history_files(fsel.paths, self.device_id, self.device_name, source_app, True)
+            self._emit_privacy_event("private_mode", "Suppressed outgoing file copy in Private Copy Mode", "info", source_app)
+            self._notify_state_change()
+            return None
+
+        app_dec = self.policy.evaluate_source(source_app, files=True)
+        if not app_dec.allowed:
+            with self._lock:
+                self.stats.suppressed_policy += 1
+                self._baseline_seq = seq
+                self._baseline_sha256 = sel_sha
+                self._baseline_set_monotonic = time.monotonic()
+            self._emit_privacy_event("privacy_block", f"Blocked outgoing file transfer ({app_dec.reason})", "info", source_app)
+            if self._on_history_files is not None:
+                self._on_history_files(fsel.paths, self.device_id, self.device_name, source_app, True)
+            self._notify_state_change()
+            return None
+
         if self._on_history_files is not None:
             try:
-                self._on_history_files(fsel.paths, self.device_id, self.device_name, source_app)
+                self._on_history_files(fsel.paths, self.device_id, self.device_name, source_app, False)
             except Exception:
                 pass
 
@@ -831,10 +1190,15 @@ class SyncEngine:
             self._baseline_seq = None
             self._baseline_sha256 = None
             self._lamport_clock += 1
+            self.last_outgoing_source_app = source_app
 
         if self._on_local_file_selection is not None:
             self._on_local_file_selection(fsel.paths)
         return None
+
+    def _source_app_for_sequence(self, captured_seq: int) -> str:
+        owner = self.clipboard.get_source_app_name(verified_only=True)
+        return (owner or "") if self.clipboard.get_sequence_number() == captured_seq else ""
 
     def apply_staged_files_to_clipboard(self, paths: tuple[str, ...]) -> tuple[bool, str]:
         """Publish staged file/folder paths (`CF_HDROP` + `DROPEFFECT_COPY`) cleanly with LoopGuard."""

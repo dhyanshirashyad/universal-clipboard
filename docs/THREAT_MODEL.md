@@ -1,5 +1,18 @@
 # Preliminary Security Threat Model
 
+## V0.9 trust and data boundaries
+
+| Threat | V0.9 boundary | Residual risk |
+| --- | --- | --- |
+| Unknown network participant or expired guest | Short-lived pairing window, TLS certificate binding, explicit Ed25519 peer identity, session AEAD and replay checks, directional ACLs, and expiry enforcement | An authorized recipient can keep clipboard data beyond expiry. LAN discovery advertises the endpoint and device label. |
+| Previously trusted or compromised peer | Current permission and expiry checks before sharing, transfer cancellation on permission changes, and trust removal before session shutdown | A peer may retain previously transmitted data. Partial transfer bytes can already have reached the endpoint before cancellation. |
+| Sensitive or misattributed local copy | Windows privacy flags, one-copy and timed privacy controls, separate application and history policies, and bounded local heuristics | Windows clipboard ownership may be unknown or mediated by an unrelated process. Heuristics miss some secrets. |
+| Access from an unlocked Windows session | App-level Privacy Lock, Windows Hello or app passcode, DPAPI-protected identity and vault keys, encrypted local backups | Code executing as the same Windows user can access the OS clipboard and may use DPAPI. Locking the app does not erase OS clipboard data. |
+| Large or unsafe content | Authenticated bounded frames, file size and staging quotas, manifest and path validation, local verification before staging, and a bounded backup format | Trusted peers can still consume permitted CPU, memory, or disk. Target programs determine how pasted content and opened files are handled. |
+| Disk and distribution exposure | Encrypted vault and privacy activity, staging cleanup, artifact SHA-256, a pinned Python build inventory, credential scan | Ready files are ordinary files on disk. Checksums need a trusted publication channel. Executable signing and independent assessment remain open. |
+
+See [V0.9 privacy behavior and validation](PRIVACY_AND_SECURITY_V090.md).
+
 This threat model applies the privacy and security principles from **Part II.5** and **Section 7** of the project requirements to Universal Clipboard v0.1. Clipboard data frequently holds high-value secrets (passwords, 2FA codes, tokens, recovery phrases, PII), giving it a far stricter risk profile than ordinary messaging.
 
 ---

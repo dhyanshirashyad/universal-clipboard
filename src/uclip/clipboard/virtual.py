@@ -47,7 +47,7 @@ class VirtualClipboardAdapter(ClipboardAdapter):
         with self._lock:
             self._source_app = app_name.strip() if app_name else None
 
-    def get_source_app_name(self) -> str | None:
+    def get_source_app_name(self, *, verified_only: bool = False) -> str | None:
         with self._lock:
             return self._source_app
 

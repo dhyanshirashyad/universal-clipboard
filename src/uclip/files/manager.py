@@ -156,7 +156,7 @@ class FileTransferManager:
         logger: logging.Logger,
         send_file_control: Callable[[str, str, str, dict[str, Any]], bool],
         send_file_chunk: Callable[[str, str, str, dict[str, Any]], asyncio.Future | Any],
-        get_eligible_file_peers: Callable[[], list[tuple[str, str, bool]]],
+        get_eligible_file_peers: Callable[[str], list[tuple[str, str, bool]]],
         on_files_staged: Callable[[tuple[str, ...]], None],
         on_history_files: Callable[[tuple[str, ...], str, str, int], None] | None = None,
         on_state_change: Callable[[], None] | None = None,
@@ -270,6 +270,7 @@ class FileTransferManager:
         paths: tuple[str, ...],
         *,
         manual: bool = False,
+        source_app: str = "",
     ) -> list[str]:
         """Validate selected files/folders and start per-peer streaming transfers asynchronously."""
         if not paths:
@@ -278,7 +279,7 @@ class FileTransferManager:
             self.logger.debug("File selection skipped (sync/send/file_sync disabled)", extra={"stage": "policy"})
             return []
 
-        peers = [(did, name) for did, name, allow_send in self._get_eligible_peers() if allow_send]
+        peers = [(did, name) for did, name, allow_send in self._get_eligible_peers(source_app) if allow_send]
         if not peers and not manual:
             self.logger.debug("File selection skipped cleanly while offline (no eligible connected peers)", extra={"stage": "policy"})
             return []
@@ -687,12 +688,25 @@ class FileTransferManager:
         peer_device_name: str,
         *,
         peer_allow_receive: bool,
+        peer_allow_files: bool = True,
+        peer_allow_folders: bool = True,
+        peer_require_approval: bool = False,
+        peer_trust_expired: bool = False,
         msg_type: str,
         payload: dict[str, Any],
     ) -> None:
         """Process one verified encrypted `ft_*` protocol frame from `peer_device_id`."""
         if msg_type == "ft_offer":
-            await self._handle_offer(peer_device_id, peer_device_name, peer_allow_receive, payload)
+            await self._handle_offer(
+                peer_device_id,
+                peer_device_name,
+                peer_allow_receive,
+                peer_allow_files=peer_allow_files,
+                peer_allow_folders=peer_allow_folders,
+                peer_require_approval=peer_require_approval,
+                peer_trust_expired=peer_trust_expired,
+                payload=payload,
+            )
         elif msg_type == "ft_accept":
             self._handle_accept(peer_device_id, payload)
         elif msg_type == "ft_chunk":
@@ -712,12 +726,25 @@ class FileTransferManager:
         peer_device_name: str,
         peer_allow_receive: bool,
         payload: dict[str, Any],
+        *,
+        peer_allow_files: bool = True,
+        peer_allow_folders: bool = True,
+        peer_require_approval: bool = False,
+        peer_trust_expired: bool = False,
     ) -> None:
         raw_manifest = payload.get("manifest")
         tid_guess = str(raw_manifest.get("transfer_id", "")) if isinstance(raw_manifest, dict) else ""
-        if not self.config.sync_enabled or not self.config.receive_enabled or not self.config.file_sync_enabled or not peer_allow_receive:
+        if (
+            not self.config.sync_enabled
+            or not self.config.receive_enabled
+            or not self.config.file_sync_enabled
+            or not peer_allow_receive
+            or not (peer_allow_files or peer_allow_folders)
+            or peer_trust_expired
+        ):
+            reason = "trust_expired" if peer_trust_expired else "file_receive_disabled"
             if tid_guess:
-                self._send_control(peer_device_id, "ft_accept", tid_guess, {"transfer_id": tid_guess, "accepted": False, "reason": "file_receive_disabled"})
+                self._send_control(peer_device_id, "ft_accept", tid_guess, {"transfer_id": tid_guess, "accepted": False, "reason": reason})
             return
         try:
             manifest = validate_manifest_dict(
@@ -737,6 +764,12 @@ class FileTransferManager:
                 self._send_control(peer_device_id, "ft_accept", tid_guess, {"transfer_id": tid_guess, "accepted": False, "reason": f"invalid_manifest:{exc}"})
             return
 
+        if not (peer_allow_folders if manifest.dir_count else peer_allow_files):
+            self._send_control(
+                peer_device_id, "ft_accept", manifest.transfer_id,
+                {"transfer_id": manifest.transfer_id, "accepted": False, "reason": "file_category_blocked"},
+            )
+            return
         if manifest.transfer_id in self._incoming:
             return
 
@@ -798,7 +831,11 @@ class FileTransferManager:
             self._incoming[manifest.transfer_id] = inc_state
         self._remember_transfer(manifest.transfer_id)
 
-        if self.config.auto_accept_files and manifest.total_bytes <= self.config.max_auto_accept_file_bytes:
+        if (
+            self.config.auto_accept_files
+            and not peer_require_approval
+            and manifest.total_bytes <= self.config.max_auto_accept_file_bytes
+        ):
             await self.accept_incoming_transfer(manifest.transfer_id)
         else:
             self._notify()

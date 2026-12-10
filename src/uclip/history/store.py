@@ -438,8 +438,9 @@ class HistoryStore:
         with self._lock:
             if dedupe_mode in ("promote", "skip"):
                 existing = self._conn.execute(
-                    "SELECT * FROM items WHERE deleted=0 AND content_sha256=? ORDER BY updated_at_ms DESC LIMIT 1",
-                    (entry.content_sha256,),
+                    "SELECT * FROM items WHERE deleted=0 AND content_sha256=? AND sync_state<>? "
+                    "ORDER BY updated_at_ms DESC LIMIT 1",
+                    (entry.content_sha256, HistorySyncState.PRIVATE.value),
                 ).fetchone()
                 if existing is not None:
                     cur = self._row_to_entry(existing, check_files=False)
@@ -1154,6 +1155,8 @@ class HistoryStore:
         with self._lock:
             existing_row = self._conn.execute("SELECT * FROM items WHERE item_id=?", (iid,)).fetchone()
             if existing_row is not None:
+                if existing_row["sync_state"] == HistorySyncState.PRIVATE.value:
+                    return None
                 local_upd = int(existing_row["updated_at_ms"])
                 local_clock = int(existing_row["meta_clock"])
                 if (remote_meta_clock, remote_upd) <= (local_clock, local_upd):

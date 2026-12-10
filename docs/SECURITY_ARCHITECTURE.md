@@ -1,5 +1,7 @@
 # Security Architecture Guide (v0.2.1)
 
+V0.9 preserves the TLS 1.3, Ed25519, X25519, and application AEAD design described below. It adds capture and transport privacy gates, expiring trust, independent content and direction permissions, portable authenticated backups, and a separate DPAPI-backed privacy log. A device identity rotation stops the old transport, removes existing pair trust, atomically saves the replacement key and certificate together in the protected secret store, and restarts the listener with the new identity. Review the [V0.9 data flow and validation checklist](PRIVACY_AND_SECURITY_V090.md).
+
 This document explains how **Universal Clipboard** establishes device trust, authenticates connections, encrypts clipboard updates, protects privacy, and revokes compromised or unwanted devices—written so you can understand, maintain, and audit every security boundary yourself.
 
 ---

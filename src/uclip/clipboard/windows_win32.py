@@ -999,10 +999,23 @@ class WindowsClipboardAdapter(ClipboardAdapter):
             (ClipboardRepresentation(format_id=ClipboardFormatKind.PLAIN_TEXT.value, data=text.encode("utf-8")),)
         )
 
-    def get_source_app_name(self) -> str | None:
+    def write_private_text(self, text: str) -> ClipboardWriteResult:
+        zero = bytes(4)
+        markers = (
+            self._cf_exclude_monitor,
+            self._cf_can_include_history,
+            self._cf_can_upload_cloud,
+        )
+        prepared = [(fmt, zero) for fmt in markers if fmt]
+        prepared.append((_CF_UNICODETEXT, (text + "\0").encode("utf-16-le")))
+        return self._write_raw_formats(prepared)
+
+    def get_source_app_name(self, *, verified_only: bool = False) -> str | None:
         """Safely inspect owning/foreground Win32 executable basename (never window title)."""
         try:
-            hwnd = self._user32.GetClipboardOwner() or self._user32.GetForegroundWindow()
+            hwnd = self._user32.GetClipboardOwner()
+            if not hwnd and not verified_only:
+                hwnd = self._user32.GetForegroundWindow()
             if not hwnd:
                 return None
             pid = wintypes.DWORD(0)

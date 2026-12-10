@@ -214,6 +214,9 @@ class ClipboardAdapter(ABC):
             detail="File selection publishing not implemented on this adapter",
         )
 
-    def get_source_app_name(self) -> str | None:
+    def write_private_text(self, text: str) -> ClipboardWriteResult:
+        return self.write_text(text)
+
+    def get_source_app_name(self, *, verified_only: bool = False) -> str | None:
         """Safely return executable basename (e.g. 'notepad.exe') if available, else None."""
         return None

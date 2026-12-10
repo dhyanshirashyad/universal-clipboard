@@ -24,7 +24,7 @@ from uclip.ui.components import (
 )
 from uclip.ui.icons import render_svg_pixmap
 from uclip.ui.tokens import DesignSystem
-from uclip.ui.viewmodels import ActivityItemVM, DashboardVM, DeviceItemVM, TransferItemVM
+from uclip.ui.viewmodels import ActivityItemVM, DashboardVM, DeviceItemVM, PendingSensitiveVM, TransferItemVM
 from uclip.ui.views._common import clear_layout, make_badge_label, make_scroll_page, tone_palette
 
 
@@ -34,6 +34,11 @@ class DashboardView(QWidget):
     toggle_sync_requested = Signal()
     pair_device_requested = Signal()
     send_files_requested = Signal()
+    toggle_private_mode_requested = Signal()
+    arm_private_next_requested = Signal()
+    toggle_lock_requested = Signal()
+    approve_sensitive_requested = Signal(str)
+    dismiss_sensitive_requested = Signal(str)
     navigate_requested = Signal(str)
     apply_inbox_requested = Signal(str)
     dismiss_inbox_requested = Signal(str)
@@ -101,9 +106,22 @@ class DashboardView(QWidget):
         self.btn_pair.clicked.connect(self.pair_device_requested.emit)
         self.btn_send_files = ActionButton("Send Files", variant="secondary", icon_name="folder")
         self.btn_send_files.clicked.connect(self.send_files_requested.emit)
+        self.btn_private_mode = ActionButton("Private Copy Mode", variant="secondary", icon_name="lock")
+        self.btn_private_mode.setAccessibleName("Toggle Private Copy Mode")
+        self.btn_private_mode.clicked.connect(self.toggle_private_mode_requested.emit)
+        self.btn_private_next = ActionButton("Next Copy Private", variant="ghost", icon_name="shield_check")
+        self.btn_private_next.setAccessibleName("Make Next Copy Private")
+        self.btn_private_next.clicked.connect(self.arm_private_next_requested.emit)
+        self.btn_lock_privacy = ActionButton("Lock Privacy", variant="ghost", icon_name="lock")
+        self.btn_lock_privacy.setAccessibleName("Lock or unlock Privacy Mode")
+        self.btn_lock_privacy.clicked.connect(self.toggle_lock_requested.emit)
+        self.btn_lock_privacy.hide()
         hero_actions.addWidget(self.btn_toggle_sync)
         hero_actions.addWidget(self.btn_pair)
         hero_actions.addWidget(self.btn_send_files)
+        hero_actions.addWidget(self.btn_private_mode)
+        hero_actions.addWidget(self.btn_private_next)
+        hero_actions.addWidget(self.btn_lock_privacy)
         hero_actions.addStretch(1)
 
         hero_left.addLayout(hero_actions)
@@ -128,6 +146,17 @@ class DashboardView(QWidget):
         stats_row.addWidget(self._stat_activity, 1)
         stats_row.addWidget(self._stat_queue, 1)
         self._root.addLayout(stats_row)
+
+        # Pending sensitive-content approval strip (hidden unless require_approval holds an item)
+        self.sensitive_card = SurfaceCard(padding=(14, 12, 14, 12))
+        self.sensitive_card.hide()
+        s_head = QLabel("Sensitive Outgoing Items Awaiting Explicit Approval")
+        s_head.setProperty("role", "heading")
+        self.sensitive_card.body_layout.addWidget(s_head)
+        self._sensitive_list_layout = QVBoxLayout()
+        self._sensitive_list_layout.setSpacing(6)
+        self.sensitive_card.body_layout.addLayout(self._sensitive_list_layout)
+        self._root.addWidget(self.sensitive_card)
 
         # Responsive 2-column / 1-column summary grid: Paired Devices & Recent Activity/Transfers
         self._split_grid = QGridLayout()
@@ -210,6 +239,9 @@ class DashboardView(QWidget):
         self.btn_toggle_sync.refresh_icon(c)
         self.btn_pair.refresh_icon(c)
         self.btn_send_files.refresh_icon(c)
+        self.btn_private_mode.refresh_icon(c)
+        self.btn_private_next.refresh_icon(c)
+        self.btn_lock_privacy.refresh_icon(c)
         self.sim_badge.setStyleSheet(
             f"color: {c.sim_fg}; background-color: {c.sim_bg}; border-radius: 9px; "
             f"padding: 3px 9px; font-size: 11px; font-weight: 600;"
@@ -222,6 +254,7 @@ class DashboardView(QWidget):
         devices: list[DeviceItemVM],
         activities: list[ActivityItemVM],
         transfers: list[TransferItemVM],
+        pending_sensitive: list[PendingSensitiveVM] | None = None,
     ) -> None:
         c = self._ds.colors
         self.lbl_endpoint.setText(f"{vm.local_device_name} • {vm.lan_address_text}")
@@ -239,7 +272,24 @@ class DashboardView(QWidget):
         self.btn_toggle_sync.setText(vm.pause_resume_label)
         self.btn_toggle_sync._icon_name = vm.pause_resume_icon  # noqa: SLF001
         self.btn_toggle_sync.refresh_icon(c)
-        self.btn_send_files.setEnabled(vm.file_sync_enabled)
+        self.btn_send_files.setEnabled(vm.file_sync_enabled and not (vm.privacy_locked or vm.private_mode_active))
+
+        if vm.private_mode_active:
+            rem = f" ({vm.private_mode_remaining_text})" if vm.private_mode_remaining_text else ""
+            self.btn_private_mode.setText(f"Exit Private Mode{rem}")
+            self.btn_private_mode.setProperty("variant", "primary")
+        else:
+            self.btn_private_mode.setText("Private Copy Mode")
+            self.btn_private_mode.setProperty("variant", "secondary")
+        self.btn_private_mode.style().unpolish(self.btn_private_mode)
+        self.btn_private_mode.style().polish(self.btn_private_mode)
+
+        self.btn_private_next.setVisible(not vm.private_mode_active)
+        self.btn_private_next.setText(
+            "Next Copy Private (Armed)" if vm.private_next_copy_armed else "Next Copy Private"
+        )
+        self.btn_lock_privacy.setVisible(vm.lock_enabled)
+        self.btn_lock_privacy.setText("Unlock Privacy..." if vm.privacy_locked else "Lock Privacy")
 
         if vm.alert_tone:
             self.alert_banner.setObjectName("DangerBanner" if vm.alert_tone == "danger" else "AlertBanner")
@@ -272,15 +322,39 @@ class DashboardView(QWidget):
             f"{vm.active_transfer_count} active transfers • {vm.staging_usage_text} staged"
         )
 
+        pend_sens = list(pending_sensitive or [])
         render_key = (
             c.name,
             [(d.device_id, d.device_name, d.state_value, d.endpoint_text, d.is_simulated) for d in devices[:4]],
             [(a.event_id, a.outcome, a.summary_label, a.can_apply, a.age_text) for a in activities[:4]],
             [(t.transfer_id, t.state, t.progress_percent, t.label) for t in transfers[:2]],
+            [(p.approval_id, p.reason, p.summary_label, p.age_text) for p in pend_sens[:3]],
         )
         if render_key == self._last_render_key:
             return
         self._last_render_key = render_key
+
+        clear_layout(self._sensitive_list_layout)
+        self.sensitive_card.setVisible(bool(pend_sens))
+        for pitem in pend_sens[:3]:
+            srow = QFrame()
+            srow.setObjectName("SubCard")
+            sl = QHBoxLayout(srow)
+            sl.setContentsMargins(12, 8, 12, 8)
+            sl.setSpacing(10)
+            slbl = QLabel(f"{pitem.reason.replace('_', ' ').title()} • {pitem.summary_label} ({pitem.age_text})")
+            slbl.setProperty("role", "secondary")
+            slbl.setWordWrap(True)
+            sl.addWidget(slbl, 1)
+            b_ok = ActionButton("Approve & Send", variant="primary", icon_name="check")
+            b_ok.refresh_icon(c)
+            b_ok.clicked.connect(lambda _chk=False, aid=pitem.approval_id: self.approve_sensitive_requested.emit(aid))
+            b_no = ActionButton("Discard", variant="danger", icon_name="x")
+            b_no.refresh_icon(c)
+            b_no.clicked.connect(lambda _chk=False, aid=pitem.approval_id: self.dismiss_sensitive_requested.emit(aid))
+            sl.addWidget(b_ok)
+            sl.addWidget(b_no)
+            self._sensitive_list_layout.addWidget(srow)
 
         clear_layout(self._devices_list_layout)
         if not devices:

@@ -5,8 +5,8 @@ from __future__ import annotations
 import threading
 
 from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QImage, QPixmap
 from PySide6.QtWidgets import (
-    QApplication,
     QDialog,
     QFrame,
     QHBoxLayout,
@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from uclip.app.controller import ApplicationController
+from uclip.crypto.qr_encoder import encode_qr_matrix
 from uclip.discovery import DiscoveredPeer
 from uclip.ui.components import (
     ActionButton,
@@ -252,14 +253,23 @@ class GuidedPairingDialog(QDialog):
         self._lbl_pin_addr.setAlignment(Qt.AlignmentFlag.AlignCenter)
         card.body_layout.addWidget(self._lbl_pin_addr)
 
+        self._lbl_qr = QLabel()
+        self._lbl_qr.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_qr.setAccessibleName("Pairing QR code")
+        self._lbl_qr.setToolTip("Scan or share the encrypted pairing URI token on your second PC")
+        card.body_layout.addWidget(self._lbl_qr)
+
         copy_row = QHBoxLayout()
         copy_row.addStretch(1)
         self.btn_copy_pin = ActionButton("Copy PIN", variant="secondary", icon_name="copy")
         self.btn_copy_pin.clicked.connect(lambda: self._copy_text(self._lbl_pin_big.text().replace(" ", "")))
         self.btn_copy_addr = ActionButton("Copy IP & Port", variant="ghost", icon_name="copy")
         self.btn_copy_addr.clicked.connect(lambda: self._copy_text(getattr(self, "_current_addr_text", "")))
+        self.btn_copy_uri = ActionButton("Copy Pairing URI", variant="ghost", icon_name="copy")
+        self.btn_copy_uri.clicked.connect(lambda: self._copy_text(getattr(self, "_current_pairing_uri", "")))
         copy_row.addWidget(self.btn_copy_pin)
         copy_row.addWidget(self.btn_copy_addr)
+        copy_row.addWidget(self.btn_copy_uri)
         copy_row.addStretch(1)
         card.body_layout.addLayout(copy_row)
         lay.addWidget(card)
@@ -320,6 +330,20 @@ class GuidedPairingDialog(QDialog):
         self.edit_port.setAccessibleName("Manual peer TCP port")
         mrow.addWidget(self.edit_port)
         self.manual_card.body_layout.addLayout(mrow)
+
+        uri_row = QHBoxLayout()
+        uri_row.setSpacing(8)
+        uri_row.addWidget(QLabel("QR / Pairing URI:"))
+        self.edit_pairing_uri = QLineEdit()
+        self.edit_pairing_uri.setPlaceholderText("uclip-pair://v1?host=...&port=...&pin=...&fp=...")
+        self.edit_pairing_uri.setAccessibleName("Pairing URI token")
+        self.edit_pairing_uri.returnPressed.connect(self._submit_uri)
+        uri_row.addWidget(self.edit_pairing_uri, 1)
+        self.btn_pair_uri = ActionButton("Pair via URI", variant="secondary", icon_name="shield_check")
+        self.btn_pair_uri.clicked.connect(self._submit_uri)
+        uri_row.addWidget(self.btn_pair_uri)
+        self.manual_card.body_layout.addLayout(uri_row)
+
         self.manual_card.hide()
         lay.addWidget(self.manual_card)
 
@@ -463,9 +487,11 @@ class GuidedPairingDialog(QDialog):
         snap = self.controller.snapshot()
         lan_ip = snap.local_ipv4_addresses[0] if snap.local_ipv4_addresses else snap.listen_host
         self._current_addr_text = f"{lan_ip}:{snap.listen_port}"
+        self._current_pairing_uri = self.controller.get_active_pairing_uri() or ""
         pin_spaced = f"{ch.pin[:3]} {ch.pin[3:]}" if len(ch.pin) == 6 else ch.pin
         self._lbl_pin_big.setText(pin_spaced)
         self._lbl_pin_addr.setText(f"Manual Address: {self._current_addr_text}")
+        self._render_qr_pixmap(self._current_pairing_uri)
         self._pin_bar.set_progress(1.0, role="accent")
         self._update_stepper_style(3)
         self._poll_mode = "responder"
@@ -584,8 +610,62 @@ class GuidedPairingDialog(QDialog):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _render_qr_pixmap(self, payload: str) -> None:
+        if not payload:
+            self._lbl_qr.clear()
+            return
+        try:
+            matrix = encode_qr_matrix(payload)
+        except Exception:
+            self._lbl_qr.clear()
+            return
+        size = len(matrix)
+        quiet = 4
+        total = size + 2 * quiet
+        scale = max(2, min(4, 128 // max(1, total)))
+        img_px = total * scale
+        img = QImage(img_px, img_px, QImage.Format.Format_RGB32)
+        img.fill(QColor(255, 255, 255))
+        black = QColor(15, 23, 42).rgb()
+        for r_idx, row in enumerate(matrix):
+            for c_idx, dark in enumerate(row):
+                if dark:
+                    px0 = (c_idx + quiet) * scale
+                    py0 = (r_idx + quiet) * scale
+                    for dy in range(scale):
+                        for dx in range(scale):
+                            img.setPixel(px0 + dx, py0 + dy, black)
+        self._lbl_qr.setPixmap(QPixmap.fromImage(img))
+
+    def _submit_uri(self) -> None:
+        if self._pairing_in_flight:
+            return
+        c = self._ds.colors
+        uri = self.edit_pairing_uri.text().strip()
+        if not uri.startswith("uclip-pair://"):
+            self.discover_err.set_message("Paste a complete uclip-pair://v1?... token from the other PC.", c)
+            self.discover_err.show()
+            return
+        self.discover_err.hide()
+        self._pairing_in_flight = True
+        self.btn_pair_uri.setEnabled(False)
+        self.btn_next_pin.setEnabled(False)
+
+        def worker() -> None:
+            try:
+                peer, sas = self.controller.pair_with_uri_sync(uri)
+                self._pairing_succeeded.emit(peer, sas)
+            except Exception as exc:
+                self._pairing_failed.emit(f"URI pairing failed: {exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _on_pair_worker_success(self, peer, sas: str) -> None:
         self._pairing_in_flight = False
+        if hasattr(self, "btn_pair_uri"):
+            self.btn_pair_uri.setEnabled(True)
+        if hasattr(self, "btn_next_pin"):
+            self.btn_next_pin.setEnabled(True)
         self._show_step_confirmed(
             peer_name=peer.device_name,
             is_simulated=peer.is_simulated,
@@ -595,11 +675,19 @@ class GuidedPairingDialog(QDialog):
 
     def _on_pair_worker_fail(self, friendly: str) -> None:
         self._pairing_in_flight = False
+        if hasattr(self, "btn_pair_uri"):
+            self.btn_pair_uri.setEnabled(True)
+        if hasattr(self, "btn_next_pin"):
+            self.btn_next_pin.setEnabled(True)
         self.btn_verify_pair.setEnabled(True)
         self.btn_verify_pair.setText("Verify & Pair")
         self.btn_pin_back.setEnabled(True)
-        self.pin_err.set_message(friendly, self._ds.colors)
-        self.pin_err.show()
+        if self.stack.currentWidget() == self._page_discover:
+            self.discover_err.set_message(friendly, self._ds.colors)
+            self.discover_err.show()
+        else:
+            self.pin_err.set_message(friendly, self._ds.colors)
+            self.pin_err.show()
 
     def _show_step_confirmed(
         self,
@@ -659,10 +747,5 @@ class GuidedPairingDialog(QDialog):
         dlg = NetworkHelpDialog(self.controller, self._ds, parent=self)
         dlg.exec()
 
-    @staticmethod
-    def _copy_text(value: str) -> None:
-        if not value:
-            return
-        cb = QApplication.clipboard()
-        if cb is not None:
-            cb.setText(value)
+    def _copy_text(self, value: str) -> None:
+        self.controller.copy_pairing_text(value)

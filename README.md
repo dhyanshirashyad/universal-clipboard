@@ -1,10 +1,12 @@
-# Universal Clipboard — Windows Prototype (v0.8.0)
+# Universal Clipboard - Windows Prototype
 
 An educational, security-first, modular prototype for Windows-to-Windows local-network encrypted multi-device clipboard synchronization (plain text, HTML/RTF rich text, lossless PNG/DIB images, and streamed files/folders) and **encrypted persistent clipboard history & content management**, grounded directly in the project's foundational research (*Clipboard Project — Foundational Research and Technical Education*, Dec 8, 2026).
 
 > **Verified Platform Scope (v0.8.0)**: **Comprehensive Performance Engineering (`bin_aead_v1` zero-base64 binary AEAD transport, `ft_batch_v1` small-file batching, `256 KiB` file streaming at `89.03 MB/s`, `80.1×` PNG sync speedup at `21.36 ms`, `HistoryStore` `SCHEMA_VERSION = 2` covering index + stats cache, `0.0%` idle tray CPU)** alongside V0.7 Encrypted History Vault (`HistoryView`, `QuickHistoryDialog`), V0.6 multi-device direct P2P mesh (tested to 20 loopback nodes / 190 TLS links), V0.5 PySide6 Design System, V0.4 `CF_HDROP` transfers, V0.3 rich text & images, V0.2.3 system tray & sleep/wake resilience, and standalone Windows executable (`dist/UniversalClipboard.exe`) are **verified on Windows 11 (`x86_64`)** (full suite + 1k–100k history & 2–20 node benchmarks). Physical multi-laptop Wi-Fi testing and third-party desktop app paste compatibility await user validation using [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](docs/PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md). Secondary OS adapters (Linux/macOS/mobile) remain **untested**.
 
 ---
+
+V0.9 adds [private copy, device permissions, Privacy Lock, encrypted backups, and a security activity log](docs/PRIVACY_AND_SECURITY_V090.md). V0.8 performance measurements below describe the previous build.
 
 ## Key Capabilities (v0.8.0)
 
@@ -86,11 +88,12 @@ See **[WINDOWS_INSTALLATION_GUIDE.md](docs/WINDOWS_INSTALLATION_GUIDE.md)** and 
 
 To rebuild the standalone `.exe` and portable zip from source:
 ```powershell
+.\.venv\Scripts\python.exe -m pip install -r .\packaging\windows-build-lock.txt
 powershell -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1
 ```
 Output artifacts (ignored by Git, audited for zero bundled secrets):
 - `dist\UniversalClipboard.exe` (`--onefile --windowed`, launches GUI cleanly on double-click; supports `gui --background` for silent tray start)
-- `dist\UniversalClipboard-v0.8.0-win64-portable.zip` (`.exe` + performance report, design system, clipboard history user guide, architecture, installation, pairing, file transfer, formats, security & reliability guides)
+- `dist\UniversalClipboard-v0.9.0-win64-portable.zip` (executable and guides), `SHA256SUMS.txt`, and `windows-build-sbom.json`
 
 ---
 

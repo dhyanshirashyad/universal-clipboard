@@ -82,8 +82,32 @@ class AppConfig:
     # Privacy & safety defaults
     respect_os_privacy_formats: bool = True
     sensitive_pattern_filter: bool = True
+    sensitive_content_action: str = "block"  # block | require_approval | warn_only
     redact_clipboard_in_logs: bool = True
     pause_on_screen_lock: bool = True
+    sync_excluded_apps: tuple[str, ...] = (
+        "keepassxc.exe",
+        "keepass.exe",
+        "1password.exe",
+        "bitwarden.exe",
+        "lastpass.exe",
+        "enpass.exe",
+        "dashlane.exe",
+    )
+    sync_app_allowlist: tuple[str, ...] = ()
+    file_excluded_apps: tuple[str, ...] = ()
+    file_app_allowlist: tuple[str, ...] = ()
+    strict_attribution_mode: bool = False
+    private_mode_duration_minutes: int = 15
+    private_copy_record_history: bool = False
+    private_copy_hotkey: str = "Ctrl+Alt+X"
+    privacy_log_enabled: bool = True
+    privacy_log_retention_days: int = 30
+    lock_enabled: bool = False
+    lock_method: str = "windows_hello_or_passcode"  # windows_hello_or_passcode | passcode
+    lock_protects_history: bool = True
+    lock_protects_devices_settings: bool = True
+    lock_suspends_sync: bool = False
 
     # Background & notification behavior (V0.2.3)
     hide_to_tray_on_close: bool = True
@@ -156,3 +180,7 @@ class AppConfig:
             raise ValueError("history limits must be valid positive values")
         if self.history_dedupe_mode not in ("promote", "skip", "allow"):
             raise ValueError("history_dedupe_mode must be promote, skip, or allow")
+        if self.sensitive_content_action not in ("block", "require_approval", "warn_only"):
+            raise ValueError("sensitive_content_action must be block, require_approval, or warn_only")
+        if self.lock_method not in ("windows_hello_or_passcode", "passcode"):
+            raise ValueError("lock_method must be windows_hello_or_passcode or passcode")

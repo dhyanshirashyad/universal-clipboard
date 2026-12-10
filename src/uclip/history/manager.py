@@ -222,6 +222,7 @@ class HistoryManager:
         source_app: str = "",
         is_remote: bool = False,
         from_history_sync: bool = False,
+        local_only: bool = False,
     ) -> None:
         """Enqueue a clipboard bundle (text/rich/HTML/image/link) for non-blocking encrypted storage."""
         if not self.config.history_enabled or self.config.history_paused or not representations:
@@ -238,6 +239,7 @@ class HistoryManager:
             is_remote,
             from_history_sync,
             int(time.time() * 1000),
+            local_only,
         )
         if self._started and self._worker is not None and self._worker.is_alive():
             self._queue.put(("record_bundle", payload))
@@ -254,6 +256,7 @@ class HistoryManager:
         is_remote: bool = False,
         total_bytes: int = 0,
         transfer_state: str = "completed",
+        local_only: bool = False,
     ) -> None:
         if not self.config.history_enabled or self.config.history_paused or not paths:
             return
@@ -266,6 +269,7 @@ class HistoryManager:
             int(total_bytes),
             transfer_state,
             int(time.time() * 1000),
+            local_only,
         )
         if self._started and self._worker is not None and self._worker.is_alive():
             self._queue.put(("record_files", payload))
@@ -308,6 +312,7 @@ class HistoryManager:
         is_remote: bool,
         from_history_sync: bool,
         created_at_ms: int,
+        local_only: bool = False,
     ) -> HistoryEntry | None:
         sha = compute_bundle_sha256(representations)
         if not is_remote and self._consume_recall_suppression(sha):
@@ -341,7 +346,7 @@ class HistoryManager:
             content_sha256=sha,
             content_type=ctype,
             availability=HistoryAvailability.AVAILABLE,
-            sync_state=(HistorySyncState.REMOTE if is_remote else HistorySyncState.LOCAL_ONLY),
+            sync_state=self._capture_sync_state(is_remote, local_only),
             created_at_ms=created_at_ms,
             updated_at_ms=created_at_ms,
             byte_length=total_bytes,
@@ -358,13 +363,14 @@ class HistoryManager:
             entry,
             blobs_by_format=by_fmt,
             thumbnail_png=thumb_png,
-            dedupe_mode=self.config.history_dedupe_mode,
+            dedupe_mode="allow" if local_only else self.config.history_dedupe_mode,
         )
         self._maybe_enforce_retention()
 
         if (
             not is_remote
             and not from_history_sync
+            and stored.sync_state != HistorySyncState.PRIVATE
             and self.config.history_sync_enabled
             and self._on_sync_publish is not None
         ):
@@ -383,6 +389,7 @@ class HistoryManager:
         total_bytes: int,
         transfer_state: str,
         created_at_ms: int,
+        local_only: bool = False,
     ) -> HistoryEntry | None:
         if not paths:
             return None
@@ -420,7 +427,7 @@ class HistoryManager:
             content_sha256=sel_sha,
             content_type=ctype,
             availability=HistoryAvailability.AVAILABLE,
-            sync_state=(HistorySyncState.REMOTE if is_remote else HistorySyncState.LOCAL_ONLY),
+            sync_state=self._capture_sync_state(is_remote, local_only),
             created_at_ms=created_at_ms,
             updated_at_ms=created_at_ms,
             byte_length=computed_bytes,
@@ -435,16 +442,25 @@ class HistoryManager:
         )
         stored = self.store.add_item(
             entry,
-            dedupe_mode=self.config.history_dedupe_mode,
+            dedupe_mode="allow" if local_only else self.config.history_dedupe_mode,
         )
         self._maybe_enforce_retention()
 
-        if not is_remote and self.config.history_sync_enabled and self._on_sync_publish is not None:
+        if (
+            not is_remote and stored.sync_state != HistorySyncState.PRIVATE
+            and self.config.history_sync_enabled and self._on_sync_publish is not None
+        ):
             # File metadata sync shares safe names & sizes only (never raw filesystem paths).
             self._on_sync_publish("hist_item", {"item": stored.to_sync_dict(), "blobs_b64": {}})
 
         self._notify()
         return stored
+
+    @staticmethod
+    def _capture_sync_state(is_remote: bool, local_only: bool) -> HistorySyncState:
+        if local_only:
+            return HistorySyncState.PRIVATE
+        return HistorySyncState.REMOTE if is_remote else HistorySyncState.LOCAL_ONLY
 
     def _publish_item_sync(
         self,
@@ -575,20 +591,32 @@ class HistoryManager:
             collection_id=collection_id,
         )
         if updated is not None:
-            if self.config.history_sync_enabled and self._on_sync_publish is not None:
+            if (
+                updated.sync_state != HistorySyncState.PRIVATE
+                and self.config.history_sync_enabled and self._on_sync_publish is not None
+            ):
                 self._on_sync_publish("hist_meta", {"item": updated.to_sync_dict()})
             self._notify()
         return updated
 
     def delete_items(self, item_ids: list[str] | tuple[str, ...]) -> int:
+        shareable_entries = []
+        if self.config.history_sync_enabled and self._on_sync_publish is not None:
+            for item_id in item_ids:
+                entry = self.store.get_entry(item_id)
+                if entry is not None and entry.sync_state != HistorySyncState.PRIVATE:
+                    shareable_entries.append(entry)
         count = self.store.delete_items(item_ids, keep_tombstone=True)
         if count:
-            if self.config.history_sync_enabled and self._on_sync_publish is not None:
+            if shareable_entries and self._on_sync_publish is not None:
                 now_ms = int(time.time() * 1000)
-                for iid in item_ids:
+                for entry in shareable_entries:
                     self._on_sync_publish(
                         "hist_delete",
-                        {"item_id": iid, "updated_at_ms": now_ms, "deleted": True},
+                        {
+                            "item_id": entry.item_id, "updated_at_ms": now_ms, "deleted": True,
+                            "meta_clock": entry.meta_clock + 1,
+                        },
                     )
             self._notify()
         return count
@@ -659,12 +687,15 @@ class HistoryManager:
         if msg_type == "hist_delete":
             iid = str(payload.get("item_id", "")).strip()
             if iid:
-                self.store.delete_items([iid], keep_tombstone=True)
+                self.store.upsert_remote_sync_item({
+                    "item_id": iid, "deleted": True, "updated_at_ms": payload.get("updated_at_ms", 0),
+                    "meta_clock": payload.get("meta_clock", 0),
+                })
                 self._notify()
             return
         if msg_type == "hist_meta":
             raw_item = payload.get("item")
-            if isinstance(raw_item, dict):
+            if isinstance(raw_item, dict) and self.store.get_entry(str(raw_item.get("item_id", ""))) is not None:
                 self.store.upsert_remote_sync_item(raw_item)
                 self._notify()
             return
@@ -672,7 +703,7 @@ class HistoryManager:
             raw_item = payload.get("item")
             if not isinstance(raw_item, dict):
                 return
-            if str(raw_item.get("origin_device_id", "")) == self.local_device_id:
+            if str(raw_item.get("origin_device_id", "")) != peer_device_id:
                 return
             raw_blobs = payload.get("blobs_b64")
             blobs_by_fmt: dict[str, bytes] = {}
@@ -703,9 +734,6 @@ class HistoryManager:
                     thumb_bytes = base64.b64decode(tb64.encode("ascii"), validate=True)
                 except Exception:
                     thumb_bytes = None
-            # Preserve origin identity cleanly under authenticated peer namespace if needed
-            if not raw_item.get("origin_device_id"):
-                raw_item["origin_device_id"] = peer_device_id
             stored = self.store.upsert_remote_sync_item(
                 raw_item,
                 blobs_by_format=blobs_by_fmt or None,

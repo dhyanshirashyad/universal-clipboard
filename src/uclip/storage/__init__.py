@@ -1,5 +1,6 @@
 """Storage abstractions for device keys and trusted peer state."""
 
+from uclip.storage.privacy_log import PrivacyEvent, PrivacyLogStore
 from uclip.storage.secret_store import (
     PosixFileSecretStore,
     SecretStore,
@@ -14,6 +15,8 @@ __all__ = [
     "BlockedPeer",
     "PairedPeer",
     "PosixFileSecretStore",
+    "PrivacyEvent",
+    "PrivacyLogStore",
     "SecretStore",
     "SecretStoreError",
     "SettingsStore",

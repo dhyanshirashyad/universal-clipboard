@@ -24,6 +24,9 @@ class SettingsView(QWidget):
     clear_history_category_requested = Signal(str)
     clear_all_history_requested = Signal(bool)
     copy_fingerprint_requested = Signal(str)
+    set_passcode_requested = Signal(str)
+    rotate_identity_requested = Signal()
+    unlock_privacy_requested = Signal()
 
     def __init__(self, ds: DesignSystem, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -33,6 +36,7 @@ class SettingsView(QWidget):
         self._current_fingerprint = ""
         self._current_theme = "system"
         self._last_render_key: object = None
+        self._privacy_locked = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -47,6 +51,28 @@ class SettingsView(QWidget):
         self.btn_dev.clicked.connect(self.open_developer_requested.emit)
         self.header.actions_layout.addWidget(self.btn_dev)
         self._root.addWidget(self.header)
+
+        # Locked Privacy Mode gate (prevents tampering with security/lock flags while locked)
+        self._lock_card = SurfaceCard(padding=(20, 18, 20, 18))
+        self._lock_card.hide()
+        sl_title = QLabel("Settings Protected by Privacy Lock")
+        sl_title.setProperty("role", "heading")
+        sl_sub = QLabel("Authenticate with Windows Hello or your passcode to modify privacy, lock, or sync settings.")
+        sl_sub.setProperty("role", "muted")
+        sl_sub.setWordWrap(True)
+        self.btn_unlock_settings = ActionButton("Unlock Privacy Mode", variant="primary", icon_name="lock")
+        self.btn_unlock_settings.clicked.connect(self.unlock_privacy_requested.emit)
+        self._lock_card.body_layout.addWidget(sl_title)
+        self._lock_card.body_layout.addWidget(sl_sub)
+        self._lock_card.body_layout.addWidget(self.btn_unlock_settings, 0, Qt.AlignmentFlag.AlignLeft)
+        self._root.addWidget(self._lock_card)
+
+        self._sections_container = QWidget()
+        sec_lay = QVBoxLayout(self._sections_container)
+        sec_lay.setContentsMargins(0, 0, 0, 0)
+        sec_lay.setSpacing(14)
+        self._orig_root = self._root
+        self._root = sec_lay
 
         # 1. Appearance
         app_card = SurfaceCard()
@@ -173,6 +199,142 @@ class SettingsView(QWidget):
             "Prevent clipboard capture or remote overwrites while your desktop session is locked.",
             "pause_on_screen_lock",
         )
+        self.sw_strict_attr = self._add_toggle_row(
+            priv_card,
+            "Strict application attribution mode",
+            "Block sync if Windows cannot verify the active foreground app (prevents unattributed leakage; may block background tools).",
+            "strict_attribution_mode",
+        )
+        self.sw_priv_record_hist = self._add_toggle_row(
+            priv_card,
+            "Record local history during Private Copy Mode (not recommended)",
+            "When off (default), items copied in Private Copy Mode bypass both network sync and local history.",
+            "private_copy_record_history",
+        )
+        self.sw_priv_log = self._add_toggle_row(
+            priv_card,
+            "Record redacted Privacy & Security Activity Log",
+            "Log policy blocks, lock events, and key rotations in an encrypted audit log without plaintext secrets.",
+            "privacy_log_enabled",
+        )
+
+        # Sensitive action & private mode timer row
+        sens_row = QHBoxLayout()
+        sens_row.setSpacing(8)
+        sens_lbl = QLabel("On sensitive match:")
+        sens_lbl.setStyleSheet("font-weight: 600;")
+        self.cmb_sensitive_action = QComboBox()
+        self.cmb_sensitive_action.setAccessibleName("Sensitive content action")
+        for key, label in (
+            ("block", "Block Sync Immediately (Default)"),
+            ("require_approval", "Hold & Require Explicit Approval"),
+            ("warn_only", "Warn Only & Allow Sync"),
+        ):
+            self.cmb_sensitive_action.addItem(label, key)
+        self.cmb_sensitive_action.currentIndexChanged.connect(self._on_sensitive_action_changed)
+
+        pm_lbl = QLabel("Private timer:")
+        pm_lbl.setStyleSheet("font-weight: 600;")
+        self.cmb_priv_duration = QComboBox()
+        self.cmb_priv_duration.setAccessibleName("Private Copy Mode duration")
+        for mins, label in (
+            (5, "5 minutes"),
+            (15, "15 minutes"),
+            (30, "30 minutes"),
+            (60, "60 minutes"),
+            (0, "Until exited"),
+        ):
+            self.cmb_priv_duration.addItem(label, mins)
+        self.cmb_priv_duration.currentIndexChanged.connect(self._on_priv_duration_changed)
+
+        self.cmb_priv_log_days = QComboBox()
+        self.cmb_priv_log_days.setAccessibleName("Privacy log retention")
+        for d in (7, 30, 90, 365):
+            self.cmb_priv_log_days.addItem(f"Log {d}d", d)
+        self.cmb_priv_log_days.currentIndexChanged.connect(self._on_priv_log_days_changed)
+
+        sens_row.addWidget(sens_lbl)
+        sens_row.addWidget(self.cmb_sensitive_action)
+        sens_row.addWidget(pm_lbl)
+        sens_row.addWidget(self.cmb_priv_duration)
+        sens_row.addWidget(self.cmb_priv_log_days)
+        sens_row.addStretch(1)
+        priv_card.body_layout.addLayout(sens_row)
+
+        # Sync application exclusions & allowlist
+        sync_ex_row = QHBoxLayout()
+        sync_ex_row.setSpacing(8)
+        lbl_sx = QLabel("Never sync apps (.exe):")
+        lbl_sx.setStyleSheet("font-weight: 600;")
+        self.inp_sync_excluded = QLineEdit()
+        self.inp_sync_excluded.setPlaceholderText("keepass.exe, 1password.exe, bitwarden.exe")
+        self.inp_sync_excluded.setAccessibleName("Sync excluded application executables")
+        lbl_al = QLabel("Allowlist:")
+        lbl_al.setStyleSheet("font-weight: 600;")
+        self.inp_sync_allowlist = QLineEdit()
+        self.inp_sync_allowlist.setPlaceholderText("Optional: code.exe, winword.exe (blank = allow all non-excluded)")
+        self.inp_sync_allowlist.setAccessibleName("Sync application allowlist")
+        self.btn_save_sync_apps = ActionButton("Save App Rules", variant="secondary")
+        self.btn_save_sync_apps.clicked.connect(self._on_save_sync_app_rules)
+        sync_ex_row.addWidget(lbl_sx)
+        sync_ex_row.addWidget(self.inp_sync_excluded, 1)
+        sync_ex_row.addWidget(lbl_al)
+        sync_ex_row.addWidget(self.inp_sync_allowlist, 1)
+        sync_ex_row.addWidget(self.btn_save_sync_apps)
+        priv_card.body_layout.addLayout(sync_ex_row)
+        file_rules = QHBoxLayout()
+        self.inp_file_excluded = QLineEdit()
+        self.inp_file_excluded.setAccessibleName("Excluded executables for file sharing")
+        self.inp_file_excluded.setPlaceholderText("File sharing exclusions (.exe)")
+        self.inp_file_allowlist = QLineEdit()
+        self.inp_file_allowlist.setAccessibleName("Allowed executables for file sharing")
+        self.inp_file_allowlist.setPlaceholderText("File sharing allowlist (.exe)")
+        file_rules.addWidget(QLabel("File sharing"))
+        file_rules.addWidget(self.inp_file_excluded, 1)
+        file_rules.addWidget(self.inp_file_allowlist, 1)
+        priv_card.body_layout.addLayout(file_rules)
+
+        # Locked Privacy Mode subsection
+        self.sw_lock_enabled = self._add_toggle_row(
+            priv_card,
+            "Enable Locked Privacy Mode (Windows Hello / Passcode)",
+            "Require Windows Hello or a Scrypt passcode to unlock History, Devices, Settings, and encrypted backups.",
+            "lock_enabled",
+        )
+        self.sw_lock_history = self._add_toggle_row(
+            priv_card,
+            "Protect Clipboard History while locked",
+            "Hide clipboard entries, inspector preview, and backup export/restore until unlocked.",
+            "lock_protects_history",
+        )
+        self.sw_lock_devices = self._add_toggle_row(
+            priv_card,
+            "Protect Devices & Settings while locked",
+            "Block viewing or modifying trusted peers, pairing, and security flags while locked.",
+            "lock_protects_devices_settings",
+        )
+        self.sw_lock_sync = self._add_toggle_row(
+            priv_card,
+            "Suspend clipboard sync while locked",
+            "Pause peer transmission/reception as well whenever Privacy Lock is engaged.",
+            "lock_suspends_sync",
+        )
+        lock_ctrl_row = QHBoxLayout()
+        lock_ctrl_row.setSpacing(8)
+        self.cmb_lock_method = QComboBox()
+        self.cmb_lock_method.setAccessibleName("Privacy unlock method")
+        self.cmb_lock_method.addItem("Windows Hello or Passcode", "windows_hello_or_passcode")
+        self.cmb_lock_method.addItem("Passcode Only", "passcode")
+        self.cmb_lock_method.currentIndexChanged.connect(self._on_lock_method_changed)
+        self.btn_set_passcode = ActionButton("Set Passcode...", variant="secondary", icon_name="lock")
+        self.btn_set_passcode.clicked.connect(self._prompt_set_passcode)
+        self.lbl_passcode_status = QLabel("Passcode: Not set")
+        self.lbl_passcode_status.setProperty("role", "muted")
+        lock_ctrl_row.addWidget(QLabel("Unlock method:"))
+        lock_ctrl_row.addWidget(self.cmb_lock_method)
+        lock_ctrl_row.addWidget(self.btn_set_passcode)
+        lock_ctrl_row.addWidget(self.lbl_passcode_status, 1)
+        priv_card.body_layout.addLayout(lock_ctrl_row)
 
         # Honest limitation callout inside Privacy card
         lim_box = QFrame()
@@ -372,17 +534,24 @@ class SettingsView(QWidget):
         id_actions.setSpacing(8)
         self.btn_copy_fp = ActionButton("Copy TLS Fingerprint", variant="secondary", icon_name="copy")
         self.btn_copy_fp.clicked.connect(lambda: self.copy_fingerprint_requested.emit(self._current_fingerprint))
+        self.btn_rotate_identity = ActionButton("Rotate Device Keys...", variant="danger", icon_name="refresh")
+        self.btn_rotate_identity.setAccessibleName("Rotate device cryptographic identity and keys")
+        self.btn_rotate_identity.clicked.connect(self._confirm_rotate_identity)
         self.btn_net_help = ActionButton("Network Diagnostics", variant="secondary", icon_name="wifi")
         self.btn_net_help.clicked.connect(self.open_network_help_requested.emit)
         self.btn_dev_bottom = ActionButton("Open Developer Console", variant="ghost", icon_name="dev")
         self.btn_dev_bottom.clicked.connect(self.open_developer_requested.emit)
         id_actions.addWidget(self.btn_copy_fp)
+        id_actions.addWidget(self.btn_rotate_identity)
         id_actions.addWidget(self.btn_net_help)
         id_actions.addWidget(self.btn_dev_bottom)
         id_actions.addStretch(1)
         id_card.body_layout.addLayout(id_actions)
         self._root.addWidget(id_card)
-        self._root.addStretch(1)
+
+        self._orig_root.addWidget(self._sections_container)
+        self._orig_root.addStretch(1)
+        self._root = self._orig_root
 
         self.refresh_theme()
 
@@ -487,6 +656,83 @@ class SettingsView(QWidget):
         if ans == QMessageBox.Yes:
             self.clear_all_history_requested.emit(False)
 
+    def _on_sensitive_action_changed(self, idx: int) -> None:
+        if self._updating_ui:
+            return
+        val = self.cmb_sensitive_action.itemData(idx)
+        if val:
+            self.flags_changed.emit({"sensitive_content_action": str(val)})
+
+    def _on_priv_duration_changed(self, idx: int) -> None:
+        if self._updating_ui:
+            return
+        mins = self.cmb_priv_duration.itemData(idx)
+        if mins is not None:
+            self.flags_changed.emit({"private_mode_duration_minutes": int(mins)})
+
+    def _on_priv_log_days_changed(self, idx: int) -> None:
+        if self._updating_ui:
+            return
+        days = self.cmb_priv_log_days.itemData(idx)
+        if days:
+            self.flags_changed.emit({"privacy_log_retention_days": int(days)})
+
+    def _on_save_sync_app_rules(self) -> None:
+        if self._updating_ui:
+            return
+        excl = [a.strip().lower() for a in self.inp_sync_excluded.text().split(",") if a.strip()]
+        allow = [a.strip().lower() for a in self.inp_sync_allowlist.text().split(",") if a.strip()]
+        self.flags_changed.emit({
+            "sync_excluded_apps": excl,
+            "sync_app_allowlist": allow,
+            "file_excluded_apps": self.inp_file_excluded.text().split(","),
+            "file_app_allowlist": self.inp_file_allowlist.text().split(","),
+        })
+
+    def _on_lock_method_changed(self, idx: int) -> None:
+        if self._updating_ui:
+            return
+        method = self.cmb_lock_method.itemData(idx)
+        if method:
+            self.flags_changed.emit({"lock_method": str(method)})
+
+    def _prompt_set_passcode(self) -> None:
+        from PySide6.QtWidgets import QInputDialog
+
+        pw, ok = QInputDialog.getText(
+            self,
+            "Set Privacy Passcode",
+            "Enter a passcode (at least 6 characters):",
+            QLineEdit.EchoMode.Password,
+        )
+        if not ok or len(pw) < 6:
+            return
+        pw2, ok2 = QInputDialog.getText(
+            self,
+            "Confirm Privacy Passcode",
+            "Re-enter the passcode to confirm:",
+            QLineEdit.EchoMode.Password,
+        )
+        if ok2 and pw == pw2:
+            self.set_passcode_requested.emit(pw)
+
+    def _confirm_rotate_identity(self) -> None:
+        ans = QMessageBox.question(
+            self,
+            "Rotate Device Cryptographic Keys",
+            "Rotating your Ed25519 TLS identity generates a new certificate fingerprint and "
+            "revokes trust with currently paired devices (you will need to re-pair them). Continue?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if ans == QMessageBox.Yes:
+            self.rotate_identity_requested.emit()
+
+    def set_privacy_locked(self, locked: bool) -> None:
+        self._privacy_locked = bool(locked)
+        self._lock_card.setVisible(self._privacy_locked)
+        self._sections_container.setVisible(not self._privacy_locked)
+
     def _on_theme_pick(self, mode: str) -> None:
         self._current_theme = mode
         self._sync_theme_buttons()
@@ -518,11 +764,14 @@ class SettingsView(QWidget):
             sw.set_theme(c, reduced_motion=self._ds.reduced_motion)
         for btn in (
             self.btn_dev,
+            self.btn_unlock_settings,
             self.btn_clear_staging,
             self.btn_clear_cat,
             self.btn_clear_unpinned,
             self.btn_clear_all_hist,
+            self.btn_set_passcode,
             self.btn_copy_fp,
+            self.btn_rotate_identity,
             self.btn_net_help,
             self.btn_dev_bottom,
         ):
@@ -531,7 +780,13 @@ class SettingsView(QWidget):
         self._sync_theme_buttons()
 
     def update_settings(self, vm: SettingsVM) -> None:
-        render_key = (vm, self.inp_hotkey.hasFocus(), self.inp_excluded_apps.hasFocus())
+        render_key = (
+            vm,
+            self.inp_hotkey.hasFocus(),
+            self.inp_excluded_apps.hasFocus(),
+            self.inp_sync_excluded.hasFocus(),
+            self.inp_sync_allowlist.hasFocus(),
+        )
         if render_key == self._last_render_key:
             return
         self._last_render_key = render_key
@@ -550,6 +805,34 @@ class SettingsView(QWidget):
             self.sw_pattern.setChecked(vm.sensitive_pattern_filter)
             self.sw_redact.setChecked(vm.redact_clipboard_in_logs)
             self.sw_lock.setChecked(vm.pause_on_screen_lock)
+            self.sw_strict_attr.setChecked(vm.strict_attribution_mode)
+            self.sw_priv_record_hist.setChecked(vm.private_copy_record_history)
+            self.sw_priv_log.setChecked(vm.privacy_log_enabled)
+            self.sw_lock_enabled.setChecked(vm.lock_enabled)
+            self.sw_lock_history.setChecked(vm.lock_protects_history)
+            self.sw_lock_devices.setChecked(vm.lock_protects_devices_settings)
+            self.sw_lock_sync.setChecked(vm.lock_suspends_sync)
+            self.lbl_passcode_status.setText(
+                "Passcode: Configured (Scrypt)" if vm.passcode_configured else "Passcode: Not configured"
+            )
+            idx_sa = self.cmb_sensitive_action.findData(vm.sensitive_content_action)
+            if idx_sa >= 0:
+                self.cmb_sensitive_action.setCurrentIndex(idx_sa)
+            idx_pd = self.cmb_priv_duration.findData(vm.private_mode_duration_minutes)
+            if idx_pd >= 0:
+                self.cmb_priv_duration.setCurrentIndex(idx_pd)
+            self._select_nearest_combo(self.cmb_priv_log_days, vm.privacy_log_retention_days)
+            idx_lm = self.cmb_lock_method.findData(vm.lock_method)
+            if idx_lm >= 0:
+                self.cmb_lock_method.setCurrentIndex(idx_lm)
+            if not self.inp_sync_excluded.hasFocus():
+                self.inp_sync_excluded.setText(vm.sync_excluded_apps_text)
+            if not self.inp_sync_allowlist.hasFocus():
+                self.inp_sync_allowlist.setText(vm.sync_app_allowlist_text)
+            if not self.inp_file_excluded.hasFocus():
+                self.inp_file_excluded.setText(vm.file_excluded_apps_text)
+            if not self.inp_file_allowlist.hasFocus():
+                self.inp_file_allowlist.setText(vm.file_app_allowlist_text)
             self.sw_tray.setChecked(vm.hide_to_tray_on_close)
             self.sw_boot.setChecked(vm.start_on_boot)
             self.sw_notif.setChecked(vm.notifications_enabled)
@@ -586,8 +869,13 @@ class SettingsView(QWidget):
 
             self.lbl_staging_info.setText(f"Current staged downloads usage: {vm.staging_usage_text}")
             self._current_fingerprint = vm.cert_fingerprint_sha256
+            cert_exp_line = (
+                f" • Cert expires: {vm.cert_expires_iso[:10]} ({vm.cert_days_remaining}d remaining)"
+                if vm.cert_expires_iso
+                else ""
+            )
             self.lbl_identity.setText(
-                f"Device: {vm.local_device_name} (ID {vm.local_short_id}) • Clipboard Backend: {vm.clipboard_backend_name}\n"
+                f"Device: {vm.local_device_name} (ID {vm.local_short_id}) • Clipboard Backend: {vm.clipboard_backend_name}{cert_exp_line}\n"
                 f"Key Store: {vm.secret_protection_level}\n"
                 f"TLS Cert SHA-256: {vm.cert_fingerprint_sha256}"
             )

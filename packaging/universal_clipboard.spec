@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""Reproducible PyInstaller build spec for Universal Clipboard v0.8.0 (Windows x64)."""
+"""PyInstaller build spec for Universal Clipboard on Windows x64."""
 
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_submodules

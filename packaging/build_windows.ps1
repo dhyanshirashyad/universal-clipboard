@@ -1,35 +1,30 @@
 # Reproducible Windows standalone build & credential-hygiene verification script.
 # Builds dist\UniversalClipboard.exe and a clean portable transfer zip with zero runtime secrets.
 
+param([string]$PythonPath)
+
 $ErrorActionPreference = 'Stop'
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $RepoRoot
 
-$VenvPy = Join-Path $RepoRoot ".venv\Scripts\python.exe"
+$VenvPy = if ($PythonPath) { $PythonPath } else { Join-Path $RepoRoot ".venv\Scripts\python.exe" }
 if (-not (Test-Path $VenvPy)) {
     throw "Project virtual environment not found at $VenvPy"
 }
 
-Write-Host "[1/5] Checking PyInstaller availability..."
-$ErrorActionPreference = 'Continue'
-& $VenvPy -c "import PyInstaller" 2>$null
-$hasPyInstaller = ($LASTEXITCODE -eq 0)
-$ErrorActionPreference = 'Stop'
-if (-not $hasPyInstaller) {
-    Write-Host "Installing PyInstaller (build tool only) into .venv..."
-    & $VenvPy -m pip install "pyinstaller>=6.0,<7.0"
-    if ($LASTEXITCODE -ne 0) { throw "Failed to install PyInstaller" }
-}
+Write-Host "[1/5] Verifying pinned build dependencies..."
+$DistDir = Join-Path $RepoRoot "dist"
+New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
+$InventoryPath = Join-Path $DistDir "windows-build-sbom.json"
+& $VenvPy (Join-Path $RepoRoot "packaging\build_inventory.py") $InventoryPath
+if ($LASTEXITCODE -ne 0) { throw "Install packaging/windows-build-lock.txt in this environment and rebuild" }
 
 Write-Host "[2/5] Generating application icon (packaging/assets/uclip.ico)..."
 & $VenvPy (Join-Path $RepoRoot "packaging\make_icon.py")
 if ($LASTEXITCODE -ne 0) { throw "Failed to generate uclip.ico" }
 
 Write-Host "[3/5] Building standalone Windows executable via PyInstaller..."
-Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $RepoRoot "build\universal_clipboard")
-Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $RepoRoot "dist\UniversalClipboard.exe")
-
 & $VenvPy -m PyInstaller --clean --noconfirm (Join-Path $RepoRoot "packaging\universal_clipboard.spec")
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
 
@@ -39,7 +34,7 @@ if (-not (Test-Path $ExePath)) {
 }
 
 Write-Host "[4/5] Running credential-hygiene audit on build inputs & dist..."
-$ForbiddenPatterns = @("*.dpapi", "*.pem", "*.key", "trusted_peers*", "settings.json", "*.part", "history.db*", "*.uclipenc")
+$ForbiddenPatterns = @("*.dpapi*", "*.secret*", "*.pem", "*.key", "trusted_peers*", "settings.json", "*.part", "history.db*", "*.uclipenc*", "*.uclipbak*")
 $LeakHits = @()
 foreach ($dir in @((Join-Path $RepoRoot "packaging"), (Join-Path $RepoRoot "dist"), (Join-Path $RepoRoot "build\universal_clipboard"))) {
     if (Test-Path $dir) {
@@ -53,13 +48,16 @@ if ($LeakHits.Count -gt 0) {
 Write-Host "Audit passed: 0 private keys, certificates, peer stores, or runtime configs in build/dist."
 
 Write-Host "[5/5] Creating clean portable transfer zip..."
-$StageDir = Join-Path $RepoRoot "dist\UniversalClipboard-v0.8.0-win64"
-$ZipPath  = Join-Path $RepoRoot "dist\UniversalClipboard-v0.8.0-win64-portable.zip"
-Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $StageDir
-Remove-Item -Force -ErrorAction SilentlyContinue $ZipPath
+$Version = (& $VenvPy -c "import runpy; print(runpy.run_path('src/uclip/__init__.py')['__version__'])").Trim()
+if ($LASTEXITCODE -ne 0 -or $Version -notmatch '^\d+\.\d+\.\d+$') {
+    throw "Unable to read the release version"
+}
+$StageDir = Join-Path $RepoRoot "dist\UniversalClipboard-v$Version-win64"
+$ZipPath  = Join-Path $RepoRoot "dist\UniversalClipboard-v$Version-win64-portable.zip"
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
 Copy-Item $ExePath (Join-Path $StageDir "UniversalClipboard.exe")
+Copy-Item $InventoryPath (Join-Path $StageDir "windows-build-sbom.json")
 foreach ($doc in @(
     "README.md",
     "docs\WINDOWS_INSTALLATION_GUIDE.md",
@@ -70,14 +68,20 @@ foreach ($doc in @(
     "docs\FILE_TRANSFER_ARCHITECTURE.md",
     "docs\CLIPBOARD_HISTORY_USER_GUIDE.md",
     "docs\DESIGN_SYSTEM.md",
-    "docs\PERFORMANCE_ENGINEERING.md"
+    "docs\PERFORMANCE_ENGINEERING.md",
+    "docs\PRIVACY_AND_SECURITY_V090.md"
 )) {
     $srcDoc = Join-Path $RepoRoot $doc
     if (Test-Path $srcDoc) {
         Copy-Item $srcDoc (Join-Path $StageDir (Split-Path -Leaf $srcDoc))
     }
 }
-Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipPath -CompressionLevel Optimal
+Compress-Archive -LiteralPath @((Get-ChildItem -LiteralPath $StageDir -File).FullName) -DestinationPath $ZipPath -CompressionLevel Optimal -Force
+$ArtifactHashes = foreach ($Artifact in @($ExePath, $ZipPath, $InventoryPath)) {
+    $Hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Artifact).Hash.ToLowerInvariant()
+    "$Hash  $(Split-Path -Leaf $Artifact)"
+}
+$ArtifactHashes | Set-Content -LiteralPath (Join-Path $RepoRoot "dist\SHA256SUMS.txt") -Encoding ascii
 
 Write-Host "Build complete:"
 Write-Host "  EXE: $ExePath ($([math]::Round((Get-Item $ExePath).Length / 1MB, 2)) MB)"

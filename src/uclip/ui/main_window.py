@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import queue
 import sys
+import threading
 from typing import Callable
 
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt, QTimer, Signal
@@ -15,7 +16,9 @@ from PySide6.QtWidgets import (
     QFrame,
     QGraphicsOpacityEffect,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QStackedWidget,
     QVBoxLayout,
@@ -42,6 +45,8 @@ from uclip.ui.viewmodels import (
     build_blocked_peer_vms,
     build_dashboard_vm,
     build_device_vms,
+    build_pending_sensitive_vms,
+    build_privacy_log_vms,
     build_settings_vm,
     build_transfer_vms,
 )
@@ -54,6 +59,7 @@ class UniversalClipboardWindow(QMainWindow):
 
     _controller_ping = Signal()
     _tray_action_ping = Signal()
+    _hello_result = Signal(bool, str)
 
     def __init__(
         self,
@@ -75,6 +81,7 @@ class UniversalClipboardWindow(QMainWindow):
         self._explicit_exit = False
         self._is_closing = False
         self._hidden_notice_shown = False
+        self._unlock_pending = False
 
         mode = ThemeMode(initial_theme) if initial_theme in ("light", "dark", "system") else ThemeMode.SYSTEM
         self.ds = DesignSystem(mode=mode)
@@ -82,6 +89,7 @@ class UniversalClipboardWindow(QMainWindow):
         self._ui_actions: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         self._tray: WindowsSystemTray | None = None
         self._hotkey_listener: Win32HotkeyListener | None = None
+        self._private_hotkey_listener: Win32HotkeyListener | None = None
         self._quick_history_dialog: QuickHistoryDialog | None = None
         self._last_history_sig: tuple[int, int, int] = (-1, -1, -1)
         self._dev_dialog: DeveloperDialog | None = None
@@ -103,6 +111,7 @@ class UniversalClipboardWindow(QMainWindow):
 
         self._controller_ping.connect(self.refresh, Qt.ConnectionType.QueuedConnection)
         self._tray_action_ping.connect(self._drain_ui_actions, Qt.ConnectionType.QueuedConnection)
+        self._hello_result.connect(self._finish_hello_unlock, Qt.ConnectionType.QueuedConnection)
 
         self.controller.add_ui_listener(lambda: self._controller_ping.emit())
         self.controller.set_system_shutdown_callback(lambda: self._dispatch_ui(self.exit_application))
@@ -231,6 +240,11 @@ class UniversalClipboardWindow(QMainWindow):
         self.dashboard_view.toggle_sync_requested.connect(self._toggle_pause_resume)
         self.dashboard_view.pair_device_requested.connect(self.open_add_device)
         self.dashboard_view.send_files_requested.connect(self._pick_and_send_files)
+        self.dashboard_view.toggle_private_mode_requested.connect(self._toggle_private_mode)
+        self.dashboard_view.arm_private_next_requested.connect(self._arm_private_next)
+        self.dashboard_view.toggle_lock_requested.connect(self._toggle_privacy_lock)
+        self.dashboard_view.approve_sensitive_requested.connect(self._approve_sensitive)
+        self.dashboard_view.dismiss_sensitive_requested.connect(self._dismiss_sensitive)
         self.dashboard_view.navigate_requested.connect(self.navigate_to)
         self.dashboard_view.apply_inbox_requested.connect(self._apply_inbox_item)
         self.dashboard_view.dismiss_inbox_requested.connect(self._dismiss_inbox_item)
@@ -246,10 +260,16 @@ class UniversalClipboardWindow(QMainWindow):
         self.devices_view.block_peer_requested.connect(self._block_peer)
         self.devices_view.unblock_peer_requested.connect(self._unblock_peer)
         self.devices_view.permissions_changed.connect(self._set_peer_permissions)
+        self.devices_view.acl_changed.connect(self._set_peer_acl)
+        self.devices_view.unlock_privacy_requested.connect(self._prompt_unlock_privacy)
 
         # Activity
         self.activity_view.apply_item_requested.connect(self._apply_inbox_item)
         self.activity_view.dismiss_item_requested.connect(self._dismiss_inbox_item)
+        self.activity_view.approve_sensitive_requested.connect(self._approve_sensitive)
+        self.activity_view.dismiss_sensitive_requested.connect(self._dismiss_sensitive)
+        self.activity_view.clear_privacy_log_requested.connect(self._clear_privacy_log)
+        self.activity_view.export_privacy_log_requested.connect(self._export_privacy_log)
         self.activity_view.filter_changed.connect(lambda _mode: self.refresh())
 
         # Transfers
@@ -273,6 +293,9 @@ class UniversalClipboardWindow(QMainWindow):
         self.settings_view.clear_history_category_requested.connect(self._clear_history_category)
         self.settings_view.clear_all_history_requested.connect(self._clear_all_history)
         self.settings_view.copy_fingerprint_requested.connect(self._copy_fingerprint)
+        self.settings_view.set_passcode_requested.connect(self._set_passcode)
+        self.settings_view.rotate_identity_requested.connect(self._rotate_device_identity)
+        self.settings_view.unlock_privacy_requested.connect(self._prompt_unlock_privacy)
 
         # History
         self.history_view.query_changed.connect(lambda q: self._refresh_history(q))
@@ -284,6 +307,9 @@ class UniversalClipboardWindow(QMainWindow):
         self.history_view.create_collection_requested.connect(self._create_history_collection)
         self.history_view.delete_collection_requested.connect(self._delete_history_collection)
         self.history_view.move_to_collection_requested.connect(self._move_history_to_collection)
+        self.history_view.export_backup_requested.connect(self._export_history_backup)
+        self.history_view.restore_backup_requested.connect(self._restore_history_backup)
+        self.history_view.unlock_privacy_requested.connect(self._prompt_unlock_privacy)
 
     def _setup_shortcuts(self) -> None:
         bindings = [
@@ -382,6 +408,9 @@ class UniversalClipboardWindow(QMainWindow):
             on_open_settings=lambda: self._dispatch_ui(self.open_settings),
             on_exit=lambda: self._dispatch_ui(self.exit_application),
             on_quick_history=lambda: self._dispatch_ui(lambda: self.open_quick_history(prev_hwnd=0)),
+            on_toggle_private_mode=lambda: self._dispatch_ui(self._toggle_private_mode),
+            on_arm_private_next=lambda: self._dispatch_ui(self._arm_private_next),
+            on_toggle_lock=lambda: self._dispatch_ui(self._toggle_privacy_lock),
         )
         tray_hwnd = tray.start()
         if tray_hwnd == 0:
@@ -394,27 +423,46 @@ class UniversalClipboardWindow(QMainWindow):
     def _init_hotkey(self) -> None:
         if not (self._enable_hotkey and self._enable_tray and sys.platform == "win32"):
             return
-        if not self.controller.config.history_hotkey_enabled:
-            return
-        listener = Win32HotkeyListener(
-            self.controller.config.history_hotkey,
-            on_triggered=lambda hwnd: self._dispatch_ui(lambda h=hwnd: self.open_quick_history(prev_hwnd=h)),
-        )
-        if listener.start():
-            self._hotkey_listener = listener
-        else:
-            self.controller.logger.warning(
-                "Quick history global hotkey '%s' failed to register (may conflict with another app).",
+        if self.controller.config.history_hotkey_enabled:
+            listener = Win32HotkeyListener(
                 self.controller.config.history_hotkey,
+                on_triggered=lambda hwnd: self._dispatch_ui(lambda h=hwnd: self.open_quick_history(prev_hwnd=h)),
             )
+            if listener.start():
+                self._hotkey_listener = listener
+            else:
+                self.controller.logger.warning(
+                    "Quick history global hotkey '%s' failed to register (may conflict with another app).",
+                    self.controller.config.history_hotkey,
+                )
+        priv_chord = getattr(self.controller.config, "private_copy_hotkey", "").strip()
+        if priv_chord:
+            p_listener = Win32HotkeyListener(
+                priv_chord,
+                on_triggered=lambda _hwnd: self._dispatch_ui(self._arm_private_next),
+            )
+            if p_listener.start():
+                self._private_hotkey_listener = p_listener
+            else:
+                self.controller.logger.warning(
+                    "Private copy hotkey '%s' failed to register (may conflict with another app).",
+                    priv_chord,
+                )
 
     def _reload_hotkey(self) -> None:
         if self._hotkey_listener is not None:
             self._hotkey_listener.stop()
             self._hotkey_listener = None
+        if self._private_hotkey_listener is not None:
+            self._private_hotkey_listener.stop()
+            self._private_hotkey_listener = None
         self._init_hotkey()
 
-    def open_quick_history(self, prev_hwnd: int = 0) -> QuickHistoryDialog:
+    def open_quick_history(self, prev_hwnd: int = 0) -> QuickHistoryDialog | None:
+        if self.controller.is_privacy_locked() and self.controller.config.lock_protects_history:
+            self.show_from_tray()
+            self._prompt_unlock_privacy()
+            return None
         if prev_hwnd == 0:
             prev_hwnd = capture_foreground_hwnd()
         if self._quick_history_dialog is None:
@@ -530,6 +578,9 @@ class UniversalClipboardWindow(QMainWindow):
         if self._hotkey_listener is not None:
             self._hotkey_listener.stop()
             self._hotkey_listener = None
+        if self._private_hotkey_listener is not None:
+            self._private_hotkey_listener.stop()
+            self._private_hotkey_listener = None
         if self._quick_history_dialog is not None:
             self._quick_history_dialog.close()
             self._quick_history_dialog = None
@@ -564,7 +615,10 @@ class UniversalClipboardWindow(QMainWindow):
             level="info",
         )
 
-    def open_add_device(self) -> GuidedPairingDialog:
+    def open_add_device(self) -> GuidedPairingDialog | None:
+        if self.controller.is_privacy_locked() and self.controller.config.lock_protects_devices_settings:
+            self._prompt_unlock_privacy()
+            return None
         dlg = GuidedPairingDialog(self.controller, self.ds, on_done=self.refresh, parent=self)
         self._active_pairing_dialog = dlg
         dlg.finished.connect(lambda _res: setattr(self, "_active_pairing_dialog", None))
@@ -712,7 +766,10 @@ class UniversalClipboardWindow(QMainWindow):
             pass
 
     def _apply_settings_flags(self, flags: dict) -> None:
-        self.controller.set_sync_flags(**flags)
+        try:
+            self.controller.set_sync_flags(**flags)
+        except (PermissionError, ValueError) as exc:
+            self.toast.show_toast(str(exc), level="error")
         self.refresh()
 
     def _apply_history_flags(self, flags: dict) -> None:
@@ -721,6 +778,223 @@ class UniversalClipboardWindow(QMainWindow):
             self._reload_hotkey()
         self._last_history_sig = (-1, -1, -1)
         self.refresh()
+
+    def _toggle_private_mode(self) -> None:
+        snap = self.controller.snapshot()
+        next_state = not snap.private_mode_active
+        self.controller.set_private_mode(next_state)
+        self.refresh()
+        self.toast.show_toast(
+            "Private Copy Mode enabled (copies stay local)" if next_state else "Private Copy Mode exited",
+            level="info",
+        )
+
+    def _arm_private_next(self) -> None:
+        snap = self.controller.snapshot()
+        armed = not snap.private_next_copy_armed
+        self.controller.arm_private_next_copy(armed)
+        self.refresh()
+        self.toast.show_toast(
+            "Next clipboard copy will stay local only" if armed else "Cancelled Next Copy Private",
+            level="info",
+        )
+
+    def _toggle_privacy_lock(self) -> None:
+        if self.controller.is_privacy_locked():
+            self._prompt_unlock_privacy()
+        else:
+            self.controller.lock_privacy()
+            self.refresh()
+            self.toast.show_toast("Locked Privacy Mode engaged", level="info")
+
+    def _prompt_unlock_privacy(self) -> None:
+        if self._unlock_pending or not self.controller.is_privacy_locked():
+            return
+        if self.controller.config.lock_method == "passcode":
+            self._prompt_privacy_passcode()
+            return
+        if not self.isVisible():
+            self.showNormal()
+            self.activateWindow()
+        hwnd = int(self.winId())
+        self._unlock_pending = True
+
+        def verify() -> None:
+            try:
+                ok, detail = self.controller.unlock_privacy(parent_hwnd=hwnd)
+            except Exception:
+                ok, detail = False, "windows_hello_unavailable"
+            self._hello_result.emit(ok, detail)
+
+        threading.Thread(target=verify, name="uclip-windows-hello", daemon=True).start()
+
+    def _finish_hello_unlock(self, ok: bool, detail: str) -> None:
+        self._unlock_pending = False
+        if self._is_closing:
+            return
+        if ok and not self.controller.is_privacy_locked():
+            self._last_history_sig = (-1, -1, -1)
+            self.refresh()
+            self.toast.show_toast("Privacy controls unlocked", level="success")
+        elif detail != "privacy_lock_changed":
+            self._prompt_privacy_passcode()
+
+    def _prompt_privacy_passcode(self) -> None:
+        if self.controller.snapshot().passcode_configured:
+            pw, ok_dlg = QInputDialog.getText(
+                self,
+                "Unlock Privacy Mode",
+                "Enter your Universal Clipboard privacy passcode:",
+                QLineEdit.EchoMode.Password,
+            )
+            if not ok_dlg:
+                return
+            ok, msg = self.controller.unlock_privacy(passcode=pw)
+            if ok:
+                self._last_history_sig = (-1, -1, -1)
+                self.refresh()
+                self.toast.show_toast("Privacy controls unlocked", level="success")
+            else:
+                self.toast.show_toast(
+                    "Wait a moment and try again" if msg == "passcode_retry_later" else "Unlock failed",
+                    level="error",
+                )
+        else:
+            self.toast.show_toast("Windows Hello verification did not complete and no passcode is configured.", level="error")
+
+    def _approve_sensitive(self, approval_id: str) -> None:
+        ok = self.controller.approve_pending_sensitive(approval_id)
+        self.refresh()
+        self.toast.show_toast("Sensitive item approved for sync" if ok else "Approval expired", level="info")
+
+    def _dismiss_sensitive(self, approval_id: str) -> None:
+        self.controller.dismiss_pending_sensitive(approval_id)
+        self.refresh()
+        self.toast.show_toast("Sensitive item discarded", level="info")
+
+    def _set_peer_acl(self, device_id: str, patch: dict) -> None:
+        ok = self.controller.set_peer_permissions(device_id, **patch)
+        self.refresh()
+        if ok:
+            self.toast.show_toast("Updated device privacy rules", level="success")
+        else:
+            self.toast.show_toast("Unlock Privacy Mode to edit device rules", level="error")
+
+    def _set_passcode(self, passcode: str) -> None:
+        try:
+            self.controller.configure_passcode(passcode)
+            self.refresh()
+            self.toast.show_toast("Privacy passcode updated (Scrypt + DPAPI)", level="success")
+        except Exception as exc:
+            self.toast.show_toast(f"Passcode update failed: {exc}", level="error")
+
+    def _rotate_device_identity(self) -> None:
+        try:
+            new_id = self.controller.rotate_device_identity_sync(revoke_peers=True)
+            self.refresh()
+            self.toast.show_toast(
+                f"Keys rotated (new fingerprint {new_id.fingerprint_sha256()[:12]}…)",
+                level="success",
+            )
+        except Exception as exc:
+            self.toast.show_toast(f"Key rotation failed: {exc}", level="error")
+
+    def _clear_privacy_log(self) -> None:
+        if self.controller.is_privacy_locked():
+            self._prompt_unlock_privacy()
+            return
+        n = self.controller.clear_privacy_events()
+        self.refresh()
+        self.toast.show_toast(f"Cleared {n} privacy log event(s)", level="info")
+
+    def _export_privacy_log(self) -> None:
+        if self.controller.is_privacy_locked():
+            self._prompt_unlock_privacy()
+            return
+        dest, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Redacted Privacy Log",
+            "universal-clipboard-privacy-log.json",
+            "JSON Files (*.json)",
+        )
+        if not dest:
+            return
+        try:
+            Path(dest).write_text(self.controller.export_privacy_events_json(), encoding="utf-8")
+            self.toast.show_toast("Exported redacted privacy log", level="success")
+        except Exception as exc:
+            self.toast.show_toast(f"Export failed: {exc}", level="error")
+
+    def _export_history_backup(self) -> None:
+        if self.controller.is_privacy_locked():
+            self._prompt_unlock_privacy()
+            return
+        dest, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Encrypted Clipboard History Backup",
+            "universal-clipboard-history.uclipbak",
+            "Encrypted Clipboard Backup (*.uclipbak)",
+        )
+        if not dest:
+            return
+        pw, ok = QInputDialog.getText(
+            self,
+            "Encrypt History Backup",
+            "Enter a strong backup passphrase (at least 8 characters):",
+            QLineEdit.EchoMode.Password,
+        )
+        if not ok or len(pw) < 8:
+            self.toast.show_toast("Backup cancelled: passphrase must be at least 8 characters.", level="error")
+            return
+        pw2, ok2 = QInputDialog.getText(
+            self,
+            "Confirm Backup Passphrase",
+            "Re-enter backup passphrase:",
+            QLineEdit.EchoMode.Password,
+        )
+        if not ok2 or pw != pw2:
+            self.toast.show_toast("Backup cancelled: passphrases did not match.", level="error")
+            return
+        try:
+            res = self.controller.export_encrypted_history_backup(Path(dest), pw)
+            self.refresh()
+            self.toast.show_toast(
+                f"Exported {res.get('entries', 0)} encrypted entries",
+                level="success",
+            )
+        except Exception as exc:
+            self.toast.show_toast(f"Backup failed: {exc}", level="error")
+
+    def _restore_history_backup(self) -> None:
+        if self.controller.is_privacy_locked():
+            self._prompt_unlock_privacy()
+            return
+        src, _ = QFileDialog.getOpenFileName(
+            self,
+            "Restore Encrypted Clipboard History Backup",
+            "",
+            "Encrypted Clipboard Backup (*.uclipbak)",
+        )
+        if not src:
+            return
+        pw, ok = QInputDialog.getText(
+            self,
+            "Decrypt History Backup",
+            "Enter the backup passphrase:",
+            QLineEdit.EchoMode.Password,
+        )
+        if not ok or not pw:
+            return
+        try:
+            res = self.controller.restore_encrypted_history_backup(Path(src), pw)
+            self._last_history_sig = (-1, -1, -1)
+            self.refresh()
+            self.toast.show_toast(
+                f"Restored {res.get('entries_restored', 0)} entry/entries",
+                level="success",
+            )
+        except Exception as exc:
+            self.toast.show_toast(f"Restore failed: {exc}", level="error")
 
     def _refresh_history(self, query: HistorySearchQuery | None = None) -> None:
         q = query or self.history_view.build_query()
@@ -825,10 +1099,39 @@ class UniversalClipboardWindow(QMainWindow):
         filtered_act_vms = build_activity_vms(snap, filter_mode=self.activity_view.filter_mode)
         transfer_vms = build_transfer_vms(snap)
         settings_vm = build_settings_vm(snap, self.ds.mode.value)
+        pend_sens_vms = build_pending_sensitive_vms(snap)
+        priv_log_vms = (
+            build_privacy_log_vms(self.controller.list_privacy_events(limit=150))
+            if self.activity_view.filter_mode == "privacy"
+            else []
+        )
 
-        self.dashboard_view.update_state(dash_vm, dev_vms, all_act_vms, transfer_vms)
+        lock_hist = snap.privacy_locked and snap.lock_protects_history
+        lock_dev_set = snap.privacy_locked and snap.lock_protects_devices_settings
+        if lock_hist:
+            if self._quick_history_dialog is not None and self._quick_history_dialog.isVisible():
+                self._quick_history_dialog.close()
+                self._quick_history_dialog.set_results([])
+            self._last_history_sig = (-1, -1, -1)
+        if lock_dev_set and self._active_pairing_dialog is not None:
+            self._active_pairing_dialog.close()
+        self.history_view.set_privacy_locked(lock_hist)
+        self.devices_view.set_privacy_locked(lock_dev_set)
+        self.settings_view.set_privacy_locked(lock_dev_set)
+
+        self.dashboard_view.update_state(
+            dash_vm,
+            dev_vms,
+            all_act_vms,
+            transfer_vms,
+            pending_sensitive=pend_sens_vms,
+        )
         self.devices_view.update_devices(dev_vms, blocked_peers=blocked_vms)
-        self.activity_view.update_items(filtered_act_vms)
+        self.activity_view.update_items(
+            filtered_act_vms,
+            pending_sensitive=pend_sens_vms,
+            privacy_events=priv_log_vms,
+        )
         self.transfers_view.update_transfers(
             transfer_vms,
             staging_usage_text=dash_vm.staging_usage_text,
@@ -842,7 +1145,7 @@ class UniversalClipboardWindow(QMainWindow):
             stats.total_bytes if stats is not None else 0,
             len(snap.history_collections or ()),
         )
-        if hist_sig != self._last_history_sig:
+        if not lock_hist and hist_sig != self._last_history_sig:
             self._last_history_sig = hist_sig
             self._refresh_history()
 

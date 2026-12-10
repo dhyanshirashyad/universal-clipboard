@@ -1,5 +1,5 @@
-"""Universal Clipboard V0.8.0 high-performance encrypted LAN multi-device sync & history package."""
+"""Universal Clipboard encrypted LAN synchronization and local history."""
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 PROTOCOL_VERSION = 1
 SERVICE_TYPE = "_uclip._tcp.local."

@@ -86,6 +86,11 @@ class MdnsDiscoveryService:
     def discovered_peers(self) -> list[DiscoveredPeer]:
         return sorted(self._peers.values(), key=lambda p: p.device_name.lower())
 
+    async def update_identity(self, device_id: str, listen_port: int) -> bool:
+        await self.stop()
+        self._device_id = device_id
+        return await self.start(listen_port)
+
     async def refresh(self, listen_port: int) -> bool:
         """Restart mDNS advertisements/browser cleanly (e.g. after Wi-Fi switch or wake)."""
         await self.stop()

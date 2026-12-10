@@ -15,12 +15,14 @@ from uclip.network import PeerConnectionState
 if TYPE_CHECKING:
     from uclip.app.controller import AppStatusSnapshot
     from uclip.history.models import HistoryEntry
+    from uclip.storage.privacy_log import PrivacyEvent
 
 
 PRIVACY_HEURISTIC_NOTE = (
-    "Heuristic secret filtering checks clipboard text, HTML, and RTF for common API keys, "
-    "tokens, private keys, and authorization headers. It cannot catch every password or secret; "
-    "use Manual Approval mode if you routinely copy highly sensitive credentials."
+    "Local-only heuristic secret filtering checks clipboard text, HTML, and RTF for API keys, "
+    "tokens, private keys, Luhn-verified credit cards, recovery codes, and password assignments. "
+    "No heuristic can detect all secrets or eliminate false positives; use Private Copy Mode or "
+    "Manual Approval for critical secrets."
 )
 
 
@@ -128,6 +130,38 @@ class DashboardVM:
     suspended_count: int = 0
     blocked_count: int = 0
     wire_cache_saves: int = 0
+    private_mode_active: bool = False
+    private_mode_remaining_text: str = ""
+    private_next_copy_armed: bool = False
+    privacy_locked: bool = False
+    lock_enabled: bool = False
+    pending_sensitive_count: int = 0
+    cert_days_remaining: int = 0
+    cert_expires_iso: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class PendingSensitiveVM:
+    approval_id: str
+    reason: str
+    summary_label: str
+    content_type: str
+    byte_length: int
+    age_text: str
+    source_app: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class PrivacyEventVM:
+    event_id: str
+    timestamp_iso: str
+    category: str
+    action: str
+    outcome: str
+    peer_id: str
+    peer_name: str
+    detail: str
+    tone: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +192,18 @@ class DeviceItemVM:
     is_degraded: bool = False
     queue_depth: int = 0
     active_transfer_summary: str = ""
+    allow_text: bool = True
+    allow_rich: bool = True
+    allow_images: bool = True
+    allow_files: bool = True
+    allow_folders: bool = True
+    require_approval_for_incoming: bool = False
+    trust_mode_label: str = "Bidirectional"
+    trust_expires_at_ms: int | None = None
+    trust_expiry_label: str = "Permanent"
+    trust_expired: bool = False
+    excluded_apps_text: str = ""
+    key_epoch: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,6 +310,25 @@ class SettingsVM:
     history_usage_text: str = "0 B"
     history_total_count: int = 0
     privacy_limitation_note: str = PRIVACY_HEURISTIC_NOTE
+    sensitive_content_action: str = "block"
+    sync_excluded_apps_text: str = ""
+    sync_app_allowlist_text: str = ""
+    file_excluded_apps_text: str = ""
+    file_app_allowlist_text: str = ""
+    strict_attribution_mode: bool = False
+    private_mode_duration_minutes: int = 15
+    private_copy_record_history: bool = False
+    private_copy_hotkey: str = "Ctrl+Alt+X"
+    privacy_log_enabled: bool = True
+    privacy_log_retention_days: int = 30
+    lock_enabled: bool = False
+    lock_method: str = "windows_hello_or_passcode"
+    lock_protects_history: bool = True
+    lock_protects_devices_settings: bool = True
+    lock_suspends_sync: bool = False
+    passcode_configured: bool = False
+    cert_expires_iso: str = ""
+    cert_days_remaining: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -335,6 +400,8 @@ def build_history_item_vm(entry: HistoryEntry, now_ms: int | None = None) -> His
         sync_label = "From Peer"
     elif sync_val == "pending_sync":
         sync_label = "Syncing"
+    elif sync_val == "private":
+        sync_label = "Private"
     else:
         sync_label = "Local"
 
@@ -398,7 +465,39 @@ def build_dashboard_vm(snap: AppStatusSnapshot) -> DashboardVM:
         st.state == PeerConnectionState.AUTH_FAILED for st in snap.peer_states.values()
     )
 
-    if snap.system_suspended:
+    private_mode_active = bool(getattr(snap, "private_mode_active", False))
+    private_expires_ms = getattr(snap, "private_mode_expires_at_ms", None)
+    private_remaining_text = ""
+    if private_mode_active:
+        if private_expires_ms is not None:
+            rem_s = max(0, int((int(private_expires_ms) - int(time.time() * 1000)) // 1000))
+            mins, secs = divmod(rem_s, 60)
+            private_remaining_text = f"{mins}m {secs:02d}s left" if mins else f"{secs}s left"
+        else:
+            private_remaining_text = "Manual"
+    private_next_armed = bool(getattr(snap, "private_next_copy_armed", False))
+    privacy_locked = bool(getattr(snap, "privacy_locked", False))
+    lock_enabled = bool(getattr(snap, "lock_enabled", False))
+    pending_sensitive = list(getattr(snap, "pending_sensitive_approvals", None) or [])
+
+    if privacy_locked and getattr(snap, "lock_suspends_sync", False):
+        sync_state_tone = "warning"
+        sync_state_label = "Privacy Locked"
+        sync_headline = "Locked Privacy Mode Active"
+        sync_subtext = "Clipboard sync and sensitive views are locked until you authenticate."
+        alert_tone = "warning"
+        alert_title = "Locked Privacy Mode"
+        alert_message = "Unlock with Windows Hello or your passcode to access history and devices."
+    elif private_mode_active:
+        sync_state_tone = "warning"
+        sync_state_label = "Private Copy"
+        sync_headline = "Private Copy Mode Active"
+        rem_part = f" ({private_remaining_text})" if private_remaining_text and private_remaining_text != "Manual" else ""
+        sync_subtext = f"Local copies stay on this PC and are not synced or replayed{rem_part}."
+        alert_tone = "accent"
+        alert_title = "Private Copy Mode enabled"
+        alert_message = "Copies made now stay local only. Exit Private Copy Mode to resume sharing new copies."
+    elif snap.system_suspended:
         sync_state_tone = "warning"
         sync_state_label = "Suspended"
         sync_headline = "Synchronization on Standby"
@@ -494,6 +593,14 @@ def build_dashboard_vm(snap: AppStatusSnapshot) -> DashboardVM:
         suspended_count=suspended_count,
         blocked_count=blocked_count,
         wire_cache_saves=wire_cache_saves,
+        private_mode_active=private_mode_active,
+        private_mode_remaining_text=private_remaining_text,
+        private_next_copy_armed=private_next_armed,
+        privacy_locked=privacy_locked,
+        lock_enabled=lock_enabled,
+        pending_sensitive_count=len(pending_sensitive),
+        cert_days_remaining=int(getattr(snap, "cert_days_remaining", 0) or 0),
+        cert_expires_iso=str(getattr(snap, "cert_expires_iso", "") or ""),
     )
 
 
@@ -557,6 +664,23 @@ def build_device_vms(snap: AppStatusSnapshot) -> list[DeviceItemVM]:
             or peer.device_id in snap.temporarily_disconnected_peer_ids
         )
 
+        is_expired = peer.is_trust_expired() if hasattr(peer, "is_trust_expired") else False
+        sec_rem = peer.seconds_until_expiry() if hasattr(peer, "seconds_until_expiry") else None
+        if is_expired:
+            expiry_label = "Expired"
+        elif sec_rem is None:
+            expiry_label = "Permanent"
+        elif sec_rem >= 86400:
+            expiry_label = f"Expires in {sec_rem // 86400}d"
+        elif sec_rem >= 3600:
+            expiry_label = f"Expires in {sec_rem // 3600}h"
+        else:
+            expiry_label = f"Expires in {max(1, sec_rem // 60)}m"
+
+        mode_label = peer.trust_mode_label() if hasattr(peer, "trust_mode_label") else "Bidirectional"
+        if is_expired:
+            state_label, state_tone = ("Trust Expired", "danger")
+
         items.append(
             DeviceItemVM(
                 device_id=peer.device_id,
@@ -585,6 +709,18 @@ def build_device_vms(snap: AppStatusSnapshot) -> list[DeviceItemVM]:
                 is_degraded=is_degraded,
                 queue_depth=queue_depth,
                 active_transfer_summary=active_xfers_by_peer.get(peer.device_id, ""),
+                allow_text=bool(getattr(peer, "allow_text", True)),
+                allow_rich=bool(getattr(peer, "allow_rich", True)),
+                allow_images=bool(getattr(peer, "allow_images", True)),
+                allow_files=bool(getattr(peer, "allow_files", True)),
+                allow_folders=bool(getattr(peer, "allow_folders", True)),
+                require_approval_for_incoming=bool(getattr(peer, "require_approval_for_incoming", False)),
+                trust_mode_label=mode_label,
+                trust_expires_at_ms=getattr(peer, "trust_expires_at_ms", None),
+                trust_expiry_label=expiry_label,
+                trust_expired=is_expired,
+                excluded_apps_text=", ".join(getattr(peer, "excluded_apps", ()) or ()),
+                key_epoch=int(getattr(peer, "key_epoch", 1) or 1),
             )
         )
     items.sort(key=lambda d: (0 if d.is_connected else 1, d.device_name.lower()))
@@ -807,4 +943,72 @@ def build_settings_vm(snap: AppStatusSnapshot, saved_theme: str) -> SettingsVM:
         history_direct_paste=getattr(snap, "history_direct_paste", False),
         history_usage_text=f"{format_bytes(hist_bytes)} ({hist_count} items)",
         history_total_count=hist_count,
+        sensitive_content_action=getattr(snap, "sensitive_content_action", "block"),
+        sync_excluded_apps_text=", ".join(getattr(snap, "sync_excluded_apps", ()) or ()),
+        sync_app_allowlist_text=", ".join(getattr(snap, "sync_app_allowlist", ()) or ()),
+        file_excluded_apps_text=", ".join(snap.file_excluded_apps),
+        file_app_allowlist_text=", ".join(snap.file_app_allowlist),
+        strict_attribution_mode=bool(getattr(snap, "strict_attribution_mode", False)),
+        private_mode_duration_minutes=int(getattr(snap, "private_mode_duration_minutes", 15) or 15),
+        private_copy_record_history=bool(getattr(snap, "private_copy_record_history", False)),
+        private_copy_hotkey=str(getattr(snap, "private_copy_hotkey", "Ctrl+Alt+X") or "Ctrl+Alt+X"),
+        privacy_log_enabled=bool(getattr(snap, "privacy_log_enabled", True)),
+        privacy_log_retention_days=int(getattr(snap, "privacy_log_retention_days", 30) or 30),
+        lock_enabled=bool(getattr(snap, "lock_enabled", False)),
+        lock_method=str(getattr(snap, "lock_method", "windows_hello_or_passcode") or "windows_hello_or_passcode"),
+        lock_protects_history=bool(getattr(snap, "lock_protects_history", True)),
+        lock_protects_devices_settings=bool(getattr(snap, "lock_protects_devices_settings", True)),
+        lock_suspends_sync=bool(getattr(snap, "lock_suspends_sync", False)),
+        passcode_configured=bool(getattr(snap, "passcode_configured", False)),
+        cert_expires_iso=str(getattr(snap, "cert_expires_iso", "") or ""),
+        cert_days_remaining=int(getattr(snap, "cert_days_remaining", 0) or 0),
     )
+
+
+def build_pending_sensitive_vms(snap: AppStatusSnapshot) -> list[PendingSensitiveVM]:
+    now = time.monotonic()
+    items = getattr(snap, "pending_sensitive_approvals", None) or []
+    result: list[PendingSensitiveVM] = []
+    for item in reversed(items):
+        ctype = item.bundle.content_type.value if hasattr(item.bundle.content_type, "value") else str(item.bundle.content_type)
+        summary = item.bundle.summary_label or f"{ctype} ({format_bytes(item.bundle.byte_length)})"
+        result.append(
+            PendingSensitiveVM(
+                approval_id=item.approval_id,
+                reason=item.reason,
+                summary_label=summary,
+                content_type=ctype,
+                byte_length=item.bundle.byte_length,
+                age_text=format_age(item.created_monotonic, now),
+                source_app=item.source_app,
+            )
+        )
+    return result
+
+
+def build_privacy_log_vms(events: list[PrivacyEvent]) -> list[PrivacyEventVM]:
+    out: list[PrivacyEventVM] = []
+    for ev in reversed(events):
+        outcome_l = (ev.outcome or "").lower()
+        if any(k in outcome_l for k in ("blocked", "denied", "failed", "expired", "revoked", "rejected")):
+            tone = "danger"
+        elif any(k in outcome_l for k in ("warn", "pending", "locked", "private")):
+            tone = "warning"
+        elif any(k in outcome_l for k in ("allowed", "approved", "paired", "unlocked", "rotated")):
+            tone = "success"
+        else:
+            tone = "neutral"
+        out.append(
+            PrivacyEventVM(
+                event_id=ev.event_id,
+                timestamp_iso=ev.timestamp_iso,
+                category=ev.category,
+                action=ev.action,
+                outcome=ev.outcome,
+                peer_id=ev.peer_id,
+                peer_name=ev.peer_name,
+                detail=ev.detail,
+                tone=tone,
+            )
+        )
+    return out

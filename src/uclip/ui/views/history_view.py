@@ -233,10 +233,14 @@ class HistoryView(QWidget):
     delete_collection_requested = Signal(str)
     move_to_collection_requested = Signal(list, str)  # item_ids, collection_id
     item_selected = Signal(str)
+    export_backup_requested = Signal()
+    restore_backup_requested = Signal()
+    unlock_privacy_requested = Signal()
 
     def __init__(self, ds: DesignSystem, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._ds = ds
+        self._privacy_locked = False
         self._entries_by_id: dict[str, HistoryEntry] = {}
         self._collections: list[HistoryCollection] = []
         self._selected_item_id: str = ""
@@ -259,6 +263,16 @@ class HistoryView(QWidget):
             "Clipboard History",
             "Search, organize, pin, and recall text, rich formatting, links, images, and files.",
         )
+        self.btn_export_bak = ActionButton("Encrypted Backup", variant="secondary", icon_name="lock")
+        self.btn_export_bak.setAccessibleName("Export passphrase-encrypted clipboard history backup")
+        self.btn_export_bak.clicked.connect(self.export_backup_requested.emit)
+        self.header.actions_layout.addWidget(self.btn_export_bak)
+
+        self.btn_restore_bak = ActionButton("Restore", variant="ghost", icon_name="refresh")
+        self.btn_restore_bak.setAccessibleName("Restore encrypted clipboard history backup")
+        self.btn_restore_bak.clicked.connect(self.restore_backup_requested.emit)
+        self.header.actions_layout.addWidget(self.btn_restore_bak)
+
         self.btn_new_snippet = ActionButton("New Snippet", variant="secondary", icon_name="tag")
         self.btn_new_snippet.setAccessibleName("Create reusable clipboard snippet")
         self.btn_new_snippet.clicked.connect(self._on_new_snippet)
@@ -271,8 +285,24 @@ class HistoryView(QWidget):
         self.header.actions_layout.addWidget(self.btn_delete_selected)
         outer.addWidget(self.header)
 
+        self._lock_card = SurfaceCard(padding=(24, 22, 24, 22))
+        self._lock_card.hide()
+        hl_title = QLabel("Clipboard History Vault Locked")
+        hl_title.setProperty("role", "heading")
+        hl_sub = QLabel("Unlock with Windows Hello or your passcode to inspect, search, paste, or back up history.")
+        hl_sub.setProperty("role", "muted")
+        hl_sub.setWordWrap(True)
+        self.btn_unlock_hist = ActionButton("Unlock Clipboard History", variant="primary", icon_name="lock")
+        self.btn_unlock_hist.setAccessibleName("Unlock Clipboard History")
+        self.btn_unlock_hist.clicked.connect(self.unlock_privacy_requested.emit)
+        self._lock_card.body_layout.addWidget(hl_title)
+        self._lock_card.body_layout.addWidget(hl_sub)
+        self._lock_card.body_layout.addWidget(self.btn_unlock_hist, 0, Qt.AlignmentFlag.AlignLeft)
+        outer.addWidget(self._lock_card)
+
         # Search & filters bar
-        filter_card = SurfaceCard()
+        self._filter_card = SurfaceCard()
+        filter_card = self._filter_card
         top_search = QHBoxLayout()
         top_search.setSpacing(8)
         self.inp_search = QLineEdit()
@@ -353,7 +383,8 @@ class HistoryView(QWidget):
         outer.addWidget(filter_card)
 
         # Split pane: Virtualized List (left) + Safe Preview & Inspector (right)
-        splitter = QSplitter(Qt.Horizontal)
+        self._splitter = QSplitter(Qt.Horizontal)
+        splitter = self._splitter
         splitter.setHandleWidth(10)
         splitter.setStyleSheet("QSplitter::handle { background: transparent; }")
         splitter.setChildrenCollapsible(False)
@@ -518,6 +549,18 @@ class HistoryView(QWidget):
         sc_find.activated.connect(self.focus_search)
 
         self._set_inspector_enabled(False)
+
+    def set_privacy_locked(self, locked: bool) -> None:
+        self._privacy_locked = bool(locked)
+        self._lock_card.setVisible(self._privacy_locked)
+        self._filter_card.setVisible(not self._privacy_locked)
+        self._splitter.setVisible(not self._privacy_locked)
+        self.btn_export_bak.setEnabled(not self._privacy_locked)
+        self.btn_restore_bak.setEnabled(not self._privacy_locked)
+        self.btn_new_snippet.setEnabled(not self._privacy_locked)
+        if self._privacy_locked:
+            self.list_model.set_items([])
+            self._entries_by_id.clear()
 
     def focus_search(self) -> None:
         self.inp_search.setFocus()
@@ -844,6 +887,9 @@ class HistoryView(QWidget):
         c = self._ds.colors
         self.empty_panel.refresh_theme(c)
         for btn in (
+            self.btn_export_bak,
+            self.btn_restore_bak,
+            self.btn_unlock_hist,
             self.btn_new_snippet,
             self.btn_delete_selected,
             self.btn_filter_pinned,

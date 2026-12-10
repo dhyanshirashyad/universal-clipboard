@@ -61,10 +61,11 @@ Because keys and secrets are protected by Windows **DPAPI** (`CryptProtectData`)
 Developers who want to rebuild `UniversalClipboard.exe` cleanly from source:
 
 ```powershell
+.\.venv\Scripts\python.exe -m pip install -r .\packaging\windows-build-lock.txt
 powershell -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1
 ```
 
-This script generates `packaging/assets/uclip.ico`, compiles `dist/UniversalClipboard.exe` with PyInstaller, verifies zero secret or partial transfer files exist in `build/` or `dist/`, and builds `dist/UniversalClipboard-v0.4.0-win64-portable.zip`.
+The script builds the standalone executable and versioned portable ZIP in `dist/`, scans for app secrets and partial transfers, and writes SHA-256 checksums and a build dependency inventory.
 
 ---
 

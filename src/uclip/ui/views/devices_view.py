@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import time
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -40,6 +44,8 @@ class DevicesView(QWidget):
     block_peer_requested = Signal(str)
     unblock_peer_requested = Signal(str)
     permissions_changed = Signal(str, bool, bool)
+    acl_changed = Signal(str, dict)
+    unlock_privacy_requested = Signal()
 
     def __init__(self, ds: DesignSystem, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -49,6 +55,7 @@ class DevicesView(QWidget):
         self._last_devices: list[DeviceItemVM] = []
         self._last_blocked: list[BlockedPeerVM] = []
         self._last_render_key: object = None
+        self._privacy_locked: bool = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -87,6 +94,26 @@ class DevicesView(QWidget):
         trust_card.body_layout.addLayout(trow)
         self._root.addWidget(trust_card)
 
+        # Locked Privacy overlay card
+        self._lock_card = SurfaceCard(padding=(20, 18, 20, 18))
+        self._lock_card.hide()
+        ltitle = QLabel("Trusted Devices Protected by Privacy Lock")
+        ltitle.setProperty("role", "heading")
+        lsub = QLabel("Unlock with Windows Hello or your passcode to view, edit permissions, or pair devices.")
+        lsub.setProperty("role", "muted")
+        lsub.setWordWrap(True)
+        self.btn_unlock_devices = ActionButton("Unlock Privacy Mode", variant="primary", icon_name="lock")
+        self.btn_unlock_devices.clicked.connect(self.unlock_privacy_requested.emit)
+        self._lock_card.body_layout.addWidget(ltitle)
+        self._lock_card.body_layout.addWidget(lsub)
+        self._lock_card.body_layout.addWidget(self.btn_unlock_devices, 0, Qt.AlignmentFlag.AlignLeft)
+        self._root.addWidget(self._lock_card)
+
+        self._devices_container = QWidget()
+        dc_lay = QVBoxLayout(self._devices_container)
+        dc_lay.setContentsMargins(0, 0, 0, 0)
+        dc_lay.setSpacing(12)
+
         # Fleet overview & search bar (auto-surfaces cleanly when scaling beyond 3 peers)
         self._fleet_bar = QWidget()
         fbar = QHBoxLayout(self._fleet_bar)
@@ -104,11 +131,11 @@ class DevicesView(QWidget):
         self.edit_search.textChanged.connect(self._on_search_changed)
         fbar.addWidget(self.edit_search)
         self._fleet_bar.hide()
-        self._root.addWidget(self._fleet_bar)
+        dc_lay.addWidget(self._fleet_bar)
 
         self._list_layout = QVBoxLayout()
         self._list_layout.setSpacing(12)
-        self._root.addLayout(self._list_layout)
+        dc_lay.addLayout(self._list_layout)
 
         # Blocked devices section (shown only when one or more peers are persistently blocked)
         self._blocked_card = SurfaceCard(padding=(16, 14, 16, 14))
@@ -124,8 +151,9 @@ class DevicesView(QWidget):
         self._blocked_list_layout.setSpacing(8)
         self._blocked_card.body_layout.addLayout(self._blocked_list_layout)
         self._blocked_card.hide()
-        self._root.addWidget(self._blocked_card)
+        dc_lay.addWidget(self._blocked_card)
 
+        self._root.addWidget(self._devices_container)
         self._root.addStretch(1)
 
         self.refresh_theme()
@@ -139,8 +167,15 @@ class DevicesView(QWidget):
         self.btn_refresh.refresh_icon(c)
         self.btn_net_help.refresh_icon(c)
         self.btn_pair.refresh_icon(c)
+        self.btn_unlock_devices.refresh_icon(c)
         self._lbl_shield.setPixmap(render_svg_pixmap("shield_check", color=c.success, size=18))
         self._last_render_key = None
+
+    def set_privacy_locked(self, locked: bool) -> None:
+        self._privacy_locked = bool(locked)
+        self._lock_card.setVisible(self._privacy_locked)
+        self._devices_container.setVisible(not self._privacy_locked)
+        self.btn_pair.setEnabled(not self._privacy_locked)
 
     def update_devices(
         self,
@@ -151,6 +186,11 @@ class DevicesView(QWidget):
         blocked = list(blocked_peers or [])
         self._last_devices = list(devices)
         self._last_blocked = blocked
+        if self._privacy_locked:
+            return
+        focus_w = self.focusWidget()
+        if isinstance(focus_w, QLineEdit) and focus_w is not self.edit_search and self._devices_container.isAncestorOf(focus_w):
+            return
         if self._pending_revoke_id and all(d.device_id != self._pending_revoke_id for d in devices):
             self._pending_revoke_id = None
         if self._pending_block_id and all(d.device_id != self._pending_block_id for d in devices):
@@ -180,6 +220,16 @@ class DevicesView(QWidget):
                     d.can_reconnect,
                     d.last_error,
                     d.is_simulated,
+                    d.allow_text,
+                    d.allow_rich,
+                    d.allow_images,
+                    d.allow_files,
+                    d.allow_folders,
+                    d.require_approval_for_incoming,
+                    d.trust_mode_label,
+                    d.trust_expiry_label,
+                    d.excluded_apps_text,
+                    d.key_epoch,
                 )
                 for d in devices
             ],
@@ -281,6 +331,17 @@ class DevicesView(QWidget):
                 title_row.addWidget(name_lbl)
                 if dev.is_simulated:
                     title_row.addWidget(make_badge_label("Simulated Peer", fg=c.sim_fg, bg=c.sim_bg))
+                if dev.trust_mode_label != "Bidirectional":
+                    title_row.addWidget(make_badge_label(dev.trust_mode_label, fg=c.accent_soft_fg, bg=c.accent_soft_bg))
+                if dev.trust_expiry_label != "Permanent":
+                    title_row.addWidget(
+                        make_badge_label(
+                            dev.trust_expiry_label,
+                            fg=c.danger if dev.trust_expired else c.warning,
+                            bg=c.danger_bg if dev.trust_expired else c.warning_bg,
+                        )
+                    )
+                title_row.addWidget(make_badge_label(f"Key v{dev.key_epoch}", fg=c.text_secondary, bg=c.card_alt_bg))
                 if dev.queue_depth > 0:
                     title_row.addWidget(make_badge_label(f"Queue {dev.queue_depth}", fg=c.warning, bg=c.warning_bg))
                 title_row.addStretch(1)
@@ -352,6 +413,62 @@ class DevicesView(QWidget):
                 toggles_row.addWidget(lbl_susp)
                 toggles_row.addStretch(1)
                 card.body_layout.addLayout(toggles_row)
+
+                # Row 2b: V0.9 Content-Type ACLs, Incoming Approval, Trust TTL & Peer Exclusions
+                acl_row = QHBoxLayout()
+                acl_row.setSpacing(10)
+                lbl_types = QLabel("Allowed types:")
+                lbl_types.setProperty("role", "muted")
+                acl_row.addWidget(lbl_types)
+                for acl_key, acl_lbl, acl_val in (
+                    ("allow_text", "Text", dev.allow_text),
+                    ("allow_rich", "Rich/HTML", dev.allow_rich),
+                    ("allow_images", "Images", dev.allow_images),
+                    ("allow_files", "Files", dev.allow_files),
+                    ("allow_folders", "Folders", dev.allow_folders),
+                    ("require_approval_for_incoming", "Approve Incoming", dev.require_approval_for_incoming),
+                ):
+                    chk = QCheckBox(acl_lbl)
+                    chk.setChecked(acl_val)
+                    chk.setAccessibleName(f"{acl_lbl} permission for {dev.device_name}")
+                    chk.toggled.connect(
+                        lambda on, did=dev.device_id, k=acl_key: self.acl_changed.emit(did, {k: bool(on)})
+                    )
+                    acl_row.addWidget(chk)
+                acl_row.addStretch(1)
+                card.body_layout.addLayout(acl_row)
+
+                ttl_row = QHBoxLayout()
+                ttl_row.setSpacing(8)
+                lbl_ttl = QLabel("Trust window:")
+                lbl_ttl.setProperty("role", "muted")
+                cmb_ttl = QComboBox()
+                cmb_ttl.setAccessibleName(f"Trust window for {dev.device_name}")
+                cmb_ttl.addItem("Keep current (" + dev.trust_expiry_label + ")", "keep")
+                cmb_ttl.addItem("Permanent", "permanent")
+                cmb_ttl.addItem("Expire in 1 hour", "1h")
+                cmb_ttl.addItem("Expire in 24 hours", "24h")
+                cmb_ttl.addItem("Expire in 7 days", "7d")
+                cmb_ttl.activated.connect(
+                    lambda idx, box=cmb_ttl, did=dev.device_id: self._apply_ttl_choice(did, str(box.itemData(idx)))
+                )
+                lbl_excl = QLabel("Device app exclusions:")
+                lbl_excl.setProperty("role", "muted")
+                inp_excl = QLineEdit(dev.excluded_apps_text)
+                inp_excl.setPlaceholderText("e.g. keepass.exe, terminal.exe")
+                inp_excl.setAccessibleName(f"Excluded apps for {dev.device_name}")
+                btn_save_excl = ActionButton("Save Apps", variant="ghost")
+                btn_save_excl.clicked.connect(
+                    lambda _chk=False, did=dev.device_id, box=inp_excl: self.acl_changed.emit(
+                        did, {"excluded_apps": [a.strip().lower() for a in box.text().split(",") if a.strip()]}
+                    )
+                )
+                ttl_row.addWidget(lbl_ttl)
+                ttl_row.addWidget(cmb_ttl)
+                ttl_row.addWidget(lbl_excl)
+                ttl_row.addWidget(inp_excl, 1)
+                ttl_row.addWidget(btn_save_excl)
+                card.body_layout.addLayout(ttl_row)
 
                 # Row 2b: Connection / Block / Revoke actions
                 actions_row = QHBoxLayout()
@@ -443,6 +560,17 @@ class DevicesView(QWidget):
             btn_unblock.clicked.connect(lambda _chk=False, did=b.device_id: self.unblock_peer_requested.emit(did))
             row.addWidget(btn_unblock)
             self._blocked_list_layout.addLayout(row)
+
+    def _apply_ttl_choice(self, device_id: str, choice: str) -> None:
+        if choice == "keep":
+            return
+        if choice == "permanent":
+            self.acl_changed.emit(device_id, {"trust_expires_at_ms": None})
+            return
+        now_ms = int(time.time() * 1000)
+        deltas = {"1h": 3_600_000, "24h": 86_400_000, "7d": 7 * 86_400_000}
+        if choice in deltas:
+            self.acl_changed.emit(device_id, {"trust_expires_at_ms": now_ms + deltas[choice]})
 
     def _ask_revoke(self, device_id: str, devices: list[DeviceItemVM]) -> None:
         self._pending_block_id = None

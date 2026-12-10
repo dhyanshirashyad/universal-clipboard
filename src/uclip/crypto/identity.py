@@ -81,6 +81,7 @@ class DeviceIdentity:
 
     _KEY_SECRET_NAME = "device_ed25519_pkcs8"
     _CERT_FILE_NAME = "device_cert.pem"
+    _BUNDLED_IDENTITY_PREFIX = b"UCLIP-ID2\n"
 
     def __init__(
         self,
@@ -101,6 +102,42 @@ class DeviceIdentity:
         self.short_id: str = self.device_id[:12]
         self.cert_der: bytes = certificate.public_bytes(serialization.Encoding.DER)
         self.cert_fingerprint_sha256: str = hashlib.sha256(self.cert_der).hexdigest()
+        self.not_valid_after_iso: str = certificate.not_valid_after_utc.isoformat()
+
+    def days_until_expiry(self) -> int:
+        delta = self._certificate.not_valid_after_utc - datetime.now(timezone.utc)
+        return max(0, int(delta.total_seconds() // 86400))
+
+    @classmethod
+    def rotate_identity(cls, data_dir: Path, secret_store: SecretStore) -> "DeviceIdentity":
+        """Explicitly rotate long-term Ed25519 keypair + X.509 cert (invalidates prior trust)."""
+        data_dir = Path(data_dir)
+        data_dir.mkdir(parents=True, exist_ok=True)
+        cert_path = data_dir / cls._CERT_FILE_NAME
+        private_key = Ed25519PrivateKey.generate()
+        key_pem = private_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+        cert = cls._build_self_signed_cert(private_key)
+        cert_pem = cert.public_bytes(serialization.Encoding.PEM)
+        secret_store.save_secret(cls._KEY_SECRET_NAME, cls._BUNDLED_IDENTITY_PREFIX + key_pem + cert_pem)
+        cls._write_certificate_cache(cert_path, cert_pem)
+        return cls(private_key, cert, cert_path)
+
+    @staticmethod
+    def _write_certificate_cache(path: Path, cert_pem: bytes) -> None:
+        tmp = path.with_suffix(".pem.tmp")
+        try:
+            tmp.write_bytes(cert_pem)
+            os.replace(tmp, path)
+        except OSError:
+            # The protected record and in-memory certificate are authoritative after rotation.
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     @classmethod
     def load_or_create(cls, data_dir: Path, secret_store: SecretStore) -> "DeviceIdentity":
@@ -118,6 +155,13 @@ class DeviceIdentity:
 
         raw_key_pem = secret_store.load_secret(cls._KEY_SECRET_NAME)
         if raw_key_pem is not None:
+            bundled_cert: bytes | None = None
+            if raw_key_pem.startswith(cls._BUNDLED_IDENTITY_PREFIX):
+                bundle = raw_key_pem[len(cls._BUNDLED_IDENTITY_PREFIX):]
+                boundary = bundle.find(b"-----BEGIN CERTIFICATE-----")
+                if boundary <= 0:
+                    raise IdentityError("Protected device identity is missing its bundled certificate")
+                raw_key_pem, bundled_cert = bundle[:boundary], bundle[boundary:]
             try:
                 loaded_key = serialization.load_pem_private_key(raw_key_pem, password=None)
             except Exception as exc:
@@ -129,6 +173,21 @@ class DeviceIdentity:
             expected_pub = loaded_key.public_key().public_bytes(
                 serialization.Encoding.Raw, serialization.PublicFormat.Raw
             )
+            if bundled_cert is not None:
+                try:
+                    cert = x509.load_pem_x509_certificate(bundled_cert)
+                    cert_pub = cert.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+                    if cert_pub != expected_pub:
+                        raise ValueError("Protected certificate has a different key")
+                    cert.verify_directly_issued_by(cert)
+                except Exception as exc:
+                    raise IdentityError("Protected device certificate is invalid") from exc
+                if datetime.now(timezone.utc) >= cert.not_valid_after_utc:
+                    cert = cls._build_self_signed_cert(loaded_key)
+                    bundled_cert = cert.public_bytes(serialization.Encoding.PEM)
+                    secret_store.save_secret(cls._KEY_SECRET_NAME, cls._BUNDLED_IDENTITY_PREFIX + raw_key_pem + bundled_cert)
+                cls._write_certificate_cache(cert_path, bundled_cert)
+                return cls(loaded_key, cert, cert_path)
 
             if cert_path.exists():
                 try:
@@ -282,8 +341,9 @@ class DeviceIdentity:
                 pass
             with os.fdopen(fd, "wb") as f:
                 f.write(key_pem)
+                f.write(self._certificate.public_bytes(serialization.Encoding.PEM))
                 f.flush()
-            ctx.load_cert_chain(certfile=str(self._cert_pem_path), keyfile=tmp_path)
+            ctx.load_cert_chain(certfile=tmp_path)
         finally:
             # Best-effort scrub & removal of ephemeral key material (RAM + temp file).
             key_len = len(key_pem)

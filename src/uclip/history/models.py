@@ -26,6 +26,7 @@ class HistoryAvailability(str, Enum):
 
 class HistorySyncState(str, Enum):
     LOCAL_ONLY = "local_only"
+    PRIVATE = "private"
     SYNCED = "synced"
     REMOTE = "remote"
     PENDING_SYNC = "pending_sync"

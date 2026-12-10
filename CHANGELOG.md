@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.9.0] - Advanced Privacy and Security
+
+- Added tray and hotkey controls for private copying, per-application sharing rules, and local sensitive-content detection with optional approval.
+- Added expiring trust, certificate-bound QR/URI pairing, separate file and folder permissions, and device identity rotation.
+- Added Windows Hello verification on supported Windows 11 systems, a local passcode fallback, and optional Privacy Lock protection for history and device management.
+- Added encrypted history backup and an encrypted security activity log with retention controls.
+- Added standalone artifact checksums and a pinned Windows build dependency inventory. See [V0.9 verification and limitations](docs/PRIVACY_AND_SECURITY_V090.md).
+
 ## [0.8.0] - 2026-12-10
 
 ### Comprehensive Performance Engineering

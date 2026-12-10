@@ -1,5 +1,9 @@
 """Universal Clipboard V0.7 Persistent Encrypted Clipboard History & Content Management."""
 
+from uclip.history.backup import (
+    export_encrypted_history_backup,
+    restore_encrypted_history_backup,
+)
 from uclip.history.crypto_vault import (
     HistoryCryptoError,
     HistoryCryptoVault,
@@ -34,6 +38,8 @@ __all__ = [
     "HistoryStoreError",
     "HistorySyncState",
     "SCHEMA_VERSION",
+    "export_encrypted_history_backup",
     "load_or_create_history_master_key",
     "make_png_thumbnail",
+    "restore_encrypted_history_backup",
 ]

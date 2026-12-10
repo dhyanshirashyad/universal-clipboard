@@ -67,6 +67,9 @@ _CMD_TOGGLE_PAUSE = 1002
 _CMD_SETTINGS = 1003
 _CMD_EXIT = 1004
 _CMD_QUICK_HISTORY = 1005
+_CMD_PRIVATE_MODE = 1006
+_CMD_PRIVATE_NEXT = 1007
+_CMD_TOGGLE_LOCK = 1008
 
 
 _WNDPROC = ctypes.WINFUNCTYPE(
@@ -154,6 +157,13 @@ class TrayStatusModel:
     devices_header: str
     device_lines: tuple[str, ...]
     sync_enabled: bool
+    private_mode_active: bool = False
+    private_next_copy_armed: bool = False
+    privacy_locked: bool = False
+    lock_enabled: bool = False
+    private_label: str = "Enable Private Copy Mode"
+    private_next_label: str = "Make Next Copy Private"
+    lock_label: str = "Lock Privacy Mode"
 
 
 def show_window_message_name(data_dir: Path) -> str:
@@ -198,7 +208,22 @@ def build_tray_status_model(snap: AppStatusSnapshot) -> TrayStatusModel:
         for p in snap.paired_peers
     )
 
-    if not snap.sync_enabled:
+    if snap.privacy_locked:
+        visual_state = "paused"
+        status_label = "Privacy Locked"
+        tooltip = f"Universal Clipboard — Privacy Locked ({snap.device_name})"
+        toggle_label = "Resume Synchronization" if not snap.sync_enabled else "Pause Synchronization"
+    elif snap.private_mode_active:
+        visual_state = "paused"
+        status_label = "Private Copy Mode Active (Local Only)"
+        tooltip = f"Universal Clipboard — Private Copy Mode ({snap.device_name})"
+        toggle_label = "Resume Synchronization" if not snap.sync_enabled else "Pause Synchronization"
+    elif snap.private_next_copy_armed:
+        visual_state = "connected" if connected_count > 0 else "ready"
+        status_label = f"Next Copy Private Armed ({connected_count}/{paired_count} online)"
+        tooltip = f"Universal Clipboard — Next Copy Private ({snap.device_name})"
+        toggle_label = "Pause Synchronization"
+    elif not snap.sync_enabled:
         visual_state = "paused"
         status_label = "Synchronization Paused"
         tooltip = f"Universal Clipboard — Paused ({snap.device_name})"
@@ -241,6 +266,11 @@ def build_tray_status_model(snap: AppStatusSnapshot) -> TrayStatusModel:
         device_lines.append(f"{peer.device_name}{sim_tag} — {st_text}")
 
     devices_header = f"Connected Devices ({connected_count}/{paired_count})"
+    private_label = "Exit Private Copy Mode" if snap.private_mode_active else "Enable Private Copy Mode"
+    private_next_label = (
+        "Cancel Next Copy Private" if snap.private_next_copy_armed else "Make Next Copy Private"
+    )
+    lock_label = "Unlock Privacy Mode..." if snap.privacy_locked else "Lock Privacy Mode"
     return TrayStatusModel(
         visual_state=visual_state,
         tooltip=tooltip[:127],
@@ -249,6 +279,13 @@ def build_tray_status_model(snap: AppStatusSnapshot) -> TrayStatusModel:
         devices_header=devices_header,
         device_lines=tuple(device_lines),
         sync_enabled=snap.sync_enabled,
+        private_mode_active=snap.private_mode_active,
+        private_next_copy_armed=snap.private_next_copy_armed,
+        privacy_locked=snap.privacy_locked,
+        lock_enabled=snap.lock_enabled,
+        private_label=private_label,
+        private_next_label=private_next_label,
+        lock_label=lock_label,
     )
 
 
@@ -366,6 +403,9 @@ class WindowsSystemTray:
         on_open_settings: Callable[[], None],
         on_exit: Callable[[], None],
         on_quick_history: Callable[[], None] | None = None,
+        on_toggle_private_mode: Callable[[], None] | None = None,
+        on_arm_private_next: Callable[[], None] | None = None,
+        on_toggle_lock: Callable[[], None] | None = None,
     ) -> None:
         self._model = initial_model
         self._data_dir = Path(data_dir)
@@ -374,6 +414,9 @@ class WindowsSystemTray:
         self._on_open_settings = on_open_settings
         self._on_exit = on_exit
         self._on_quick_history = on_quick_history
+        self._on_toggle_private_mode = on_toggle_private_mode
+        self._on_arm_private_next = on_arm_private_next
+        self._on_toggle_lock = on_toggle_lock
 
         self._lock = threading.Lock()
         self._notify_queue: queue.SimpleQueue[tuple[str, str, str]] = queue.SimpleQueue()
@@ -593,6 +636,12 @@ class WindowsSystemTray:
 
             self._u32.AppendMenuW(hmenu, _MF_SEPARATOR, 0, None)
             self._u32.AppendMenuW(hmenu, _MF_STRING, _CMD_TOGGLE_PAUSE, model.toggle_label)
+            if self._on_toggle_private_mode is not None:
+                self._u32.AppendMenuW(hmenu, _MF_STRING, _CMD_PRIVATE_MODE, model.private_label)
+            if self._on_arm_private_next is not None and not model.private_mode_active:
+                self._u32.AppendMenuW(hmenu, _MF_STRING, _CMD_PRIVATE_NEXT, model.private_next_label)
+            if self._on_toggle_lock is not None and model.lock_enabled:
+                self._u32.AppendMenuW(hmenu, _MF_STRING, _CMD_TOGGLE_LOCK, model.lock_label)
             self._u32.AppendMenuW(hmenu, _MF_STRING, _CMD_SETTINGS, "Settings...")
             self._u32.AppendMenuW(hmenu, _MF_SEPARATOR, 0, None)
             self._u32.AppendMenuW(hmenu, _MF_STRING, _CMD_EXIT, "Exit Universal Clipboard")
@@ -609,6 +658,12 @@ class WindowsSystemTray:
                 self._on_quick_history()
             elif cmd == _CMD_TOGGLE_PAUSE:
                 self._on_toggle_pause()
+            elif cmd == _CMD_PRIVATE_MODE and self._on_toggle_private_mode is not None:
+                self._on_toggle_private_mode()
+            elif cmd == _CMD_PRIVATE_NEXT and self._on_arm_private_next is not None:
+                self._on_arm_private_next()
+            elif cmd == _CMD_TOGGLE_LOCK and self._on_toggle_lock is not None:
+                self._on_toggle_lock()
             elif cmd == _CMD_SETTINGS:
                 self._on_open_settings()
             elif cmd == _CMD_EXIT:

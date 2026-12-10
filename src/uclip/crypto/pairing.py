@@ -20,9 +20,12 @@ import base64
 from dataclasses import dataclass
 import hashlib
 import hmac
+import re
 import secrets
 import threading
 import time
+from typing import Any
+from urllib.parse import parse_qs, urlencode, urlparse
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import (
@@ -37,6 +40,63 @@ from uclip.storage.trust_store import PairedPeer
 
 class PairingError(RuntimeError):
     """Raised when pairing fails due to bad PIN, expiry, lockout, or MITM check."""
+
+
+def build_pairing_uri(
+    *,
+    host: str,
+    port: int,
+    pin: str,
+    short_id: str,
+    cert_fp_prefix: str = "",
+) -> str:
+    """Build a compact verified QR / URI pairing token (`uclip-pair://v1?...`)."""
+    params = {
+        "h": str(host).strip(),
+        "p": str(int(port)),
+        "pin": str(pin).strip(),
+        "id": str(short_id).strip()[:16],
+    }
+    if cert_fp_prefix.strip():
+        params["fp"] = cert_fp_prefix.strip()[:16].lower()
+    return f"uclip-pair://v1?{urlencode(params)}"
+
+
+def parse_pairing_uri(raw_uri: str) -> dict[str, Any]:
+    """Validate and parse an imported `uclip-pair://v1?...` QR/URI string."""
+    text = str(raw_uri or "").strip()
+    if len(text) > 512:
+        raise PairingError("Pairing URI is too long")
+    try:
+        parsed = urlparse(text)
+        qs = parse_qs(parsed.query, strict_parsing=True, max_num_fields=5)
+    except ValueError as exc:
+        raise PairingError("Malformed pairing URI") from exc
+    if (
+        parsed.scheme.lower() != "uclip-pair" or parsed.netloc.lower() != "v1"
+        or parsed.path or parsed.fragment or parsed.params
+    ):
+        raise PairingError("Unsupported pairing URI scheme/version")
+    if set(qs) != {"h", "p", "pin", "id", "fp"} or any(len(entries) != 1 for entries in qs.values()):
+        raise PairingError("Pairing URI requires one endpoint, PIN, device ID, and certificate fingerprint")
+    host = (qs.get("h") or [""])[0].strip()
+    port_s = (qs.get("p") or [""])[0].strip()
+    pin = (qs.get("pin") or [""])[0].strip()
+    dev_id = (qs.get("id") or [""])[0].strip()
+    fp = (qs.get("fp") or [""])[0].strip().lower()
+    if not host or len(host) > 128 or not re.fullmatch(r"[A-Za-z0-9.:%_-]+", host):
+        raise PairingError("Invalid host in pairing URI")
+    try:
+        port = int(port_s)
+    except ValueError as exc:
+        raise PairingError("Invalid port in pairing URI") from exc
+    if not (1 <= port <= 65535):
+        raise PairingError("Out-of-range port in pairing URI")
+    if not re.fullmatch(r"[0-9]{4,12}", pin):
+        raise PairingError("Invalid PIN in pairing URI")
+    if not re.fullmatch(r"[0-9a-f]{12}", dev_id) or not re.fullmatch(r"[0-9a-f]{16}", fp):
+        raise PairingError("Invalid device ID or certificate fingerprint in pairing URI")
+    return {"host": host, "port": port, "pin": pin, "short_id": dev_id, "cert_fp_prefix": fp}
 
 
 @dataclass(slots=True)
@@ -185,6 +245,12 @@ class PairingManager:
         self._lock = threading.Lock()
         self._active_challenge: PairingChallenge | None = None
         self._last_completed_sas_by_peer: dict[str, tuple[str, str]] = {}
+
+    def replace_identity(self, identity: DeviceIdentity) -> None:
+        with self._lock:
+            self._identity = identity
+            self._active_challenge = None
+            self._last_completed_sas_by_peer.clear()
 
     def start_challenge(self, custom_pin: str | None = None) -> PairingChallenge:
         """Create a fresh one-time 6-digit pairing challenge."""

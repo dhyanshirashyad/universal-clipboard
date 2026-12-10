@@ -44,6 +44,22 @@ SETTINGS_KEYS: tuple[str, ...] = (
     "history_hotkey_enabled",
     "history_hotkey",
     "history_direct_paste",
+    "sensitive_content_action",
+    "sync_excluded_apps",
+    "sync_app_allowlist",
+    "file_excluded_apps",
+    "file_app_allowlist",
+    "strict_attribution_mode",
+    "private_mode_duration_minutes",
+    "private_copy_record_history",
+    "private_copy_hotkey",
+    "privacy_log_enabled",
+    "privacy_log_retention_days",
+    "lock_enabled",
+    "lock_method",
+    "lock_protects_history",
+    "lock_protects_devices_settings",
+    "lock_suspends_sync",
 )
 
 
@@ -92,10 +108,22 @@ class SettingsStore:
             elif key == "history_dedupe_mode":
                 if val in ("promote", "skip", "allow"):
                     out[key] = val
-            elif key in ("history_excluded_apps", "history_excluded_types"):
+            elif key == "sensitive_content_action":
+                if val in ("block", "require_approval", "warn_only"):
+                    out[key] = val
+            elif key == "lock_method":
+                if val in ("windows_hello_or_passcode", "passcode"):
+                    out[key] = val
+            elif key in ("private_mode_duration_minutes", "privacy_log_retention_days"):
+                if isinstance(val, int) and not isinstance(val, bool) and 0 <= val <= 3650:
+                    out[key] = val
+            elif key in (
+                "history_excluded_apps", "history_excluded_types", "sync_excluded_apps", "sync_app_allowlist",
+                "file_excluded_apps", "file_app_allowlist",
+            ):
                 if isinstance(val, (list, tuple)):
-                    out[key] = tuple(str(x).strip() for x in val if str(x).strip())[:128]
-            elif key == "history_hotkey":
+                    out[key] = tuple(x.strip() for x in val if isinstance(x, str) and x.strip())[:128]
+            elif key in ("history_hotkey", "private_copy_hotkey"):
                 if isinstance(val, str) and len(val.strip()) <= 40:
                     out[key] = val.strip()
             elif isinstance(val, bool):

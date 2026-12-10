@@ -12,6 +12,7 @@ Grounded in Research Part II.5 & Part V Stage 4:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 import re
 import time
 
@@ -61,7 +62,68 @@ _SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("url_embedded_credential", re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp|https?)://[^\s:/?#]+:[^\s/@]{6,}@[^\s/]+")),
     ("webhook_secret_url", re.compile(r"https://(?:hooks\.slack\.com/services|discord(?:app)?\.com/api/webhooks)/[A-Za-z0-9/_-]{16,}")),
     ("jwt_token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
+    (
+        "password_assignment",
+        re.compile(
+            r"(?i)\b(?:password|passwd|passphrase|pwd|master_password)\b\s*(?:=|:)\s*['\"]?(?!example\b|changeme\b|your[_-]?password\b|\*{4,})([^\s'\"\r\n]{6,})['\"]?"
+        ),
+    ),
+    (
+        "recovery_code",
+        re.compile(
+            r"(?:(?i:\b(?:recovery|backup|seed)\s*(?:code|phrase|key)s?\s*[:=]\s*[^\s\r\n]{6,})|\b[A-Z2-9]{4}(?:-[A-Z2-9]{4}){3,5}\b|\b[A-Z2-9]{5}(?:-[A-Z2-9]{5}){3,5}\b)"
+        ),
+    ),
 )
+
+_CARD_CANDIDATE_RE = re.compile(r"(?<![0-9])(?:[0-9][ -]?){12,18}[0-9](?![0-9])")
+
+
+def _luhn_valid(digits: str) -> bool:
+    if not (13 <= len(digits) <= 19) or not digits.isdigit():
+        return False
+    # Common card BIN prefixes (Visa 4, MC 51-55 / 2221-2720, Amex 34/37, Discover 6011/65)
+    p2 = int(digits[:2])
+    p4 = int(digits[:4])
+    if not (
+        digits.startswith("4")
+        or 51 <= p2 <= 55
+        or 2221 <= p4 <= 2720
+        or digits.startswith(("34", "37", "6011", "65"))
+    ):
+        return False
+    total = 0
+    rev = digits[::-1]
+    for idx, ch in enumerate(rev):
+        d = ord(ch) - 48
+        if idx % 2 == 1:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return (total % 10) == 0
+
+
+def evaluate_source_app_privacy(
+    source_app: str | None,
+    *,
+    excluded_apps: tuple[str, ...],
+    app_allowlist: tuple[str, ...],
+    strict_attribution: bool,
+) -> PolicyDecision:
+    """Enforce app-specific exclusions, allowlists, and strict attribution uncertainty gate."""
+    clean_app = os.path.basename(source_app).strip().lower() if source_app else ""
+    if not clean_app:
+        if strict_attribution or app_allowlist:
+            return PolicyDecision(False, "uncertain_source_attribution")
+        return PolicyDecision(True, "ok")
+    for ex in excluded_apps:
+        if ex.strip() and os.path.basename(ex).strip().lower() == clean_app:
+            return PolicyDecision(False, f"excluded_app:{clean_app}")
+    clean_allow = tuple(os.path.basename(a).strip().lower() for a in app_allowlist if a.strip())
+    if clean_allow and clean_app not in clean_allow:
+        return PolicyDecision(False, f"not_in_app_allowlist:{clean_app}")
+    return PolicyDecision(True, "ok")
 
 
 class SharingPolicy:
@@ -69,6 +131,22 @@ class SharingPolicy:
 
     def __init__(self, config: AppConfig) -> None:
         self._config = config
+
+    def evaluate_source(self, source_app: str, *, files: bool = False) -> PolicyDecision:
+        decision = evaluate_source_app_privacy(
+            source_app,
+            excluded_apps=self._config.sync_excluded_apps,
+            app_allowlist=self._config.sync_app_allowlist,
+            strict_attribution=self._config.strict_attribution_mode,
+        )
+        if files and decision.allowed:
+            return evaluate_source_app_privacy(
+                source_app,
+                excluded_apps=self._config.file_excluded_apps,
+                app_allowlist=self._config.file_app_allowlist,
+                strict_attribution=self._config.strict_attribution_mode,
+            )
+        return decision
 
     @staticmethod
     def sensitive_reason(text: str) -> str | None:
@@ -78,6 +156,10 @@ class SharingPolicy:
         for label, pattern in _SENSITIVE_PATTERNS:
             if pattern.search(text):
                 return f"sensitive_heuristic:{label}"
+        for m in _CARD_CANDIDATE_RE.finditer(text):
+            digits = m.group(0).replace(" ", "").replace("-", "")
+            if _luhn_valid(digits):
+                return "sensitive_heuristic:credit_card_luhn"
         return None
 
     def evaluate_outgoing(self, text: str) -> PolicyDecision:
