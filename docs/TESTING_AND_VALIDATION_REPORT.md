@@ -1,4 +1,4 @@
-# Testing and Validation Report (Versions 0.1.0 – 0.2.3)
+# Testing and Validation Report (Versions 0.1.0 – 0.3.0)
 
 This report records actual test executions observed on **Windows 11 (`win32`, Python `3.13.17`, OpenSSL `3.5.9`)** after the final code edit. Every test used **synthetic clipboard strings only** (no personal clipboard contents or credentials were accessed or transmitted).
 
@@ -8,22 +8,27 @@ This report records actual test executions observed on **Windows 11 (`win32`, Py
 
 | Verification Layer | What Was Executed Here | What Remains Unverified / Simulated |
 | :--- | :--- | :--- |
-| **Native Windows OS Integration** | Live Win32 `HWND_MESSAGE`, `AddClipboardFormatListener`, `WM_CLIPBOARDUPDATE`, `GetClipboardSequenceNumber`, `CF_UNICODETEXT`, Win11 privacy formats (`ExcludeClipboardContentFromMonitorProcessing`, `CanUploadToCloudClipboard`), and Windows DPAPI `CryptProtectData` on real Windows 11 host (`BypassSandbox: true`). | Multi-PC physical Wi-Fi testing across two separate Windows machines; Windows Cloud Clipboard / Phone Link simultaneous interference. |
+| **Native Windows OS Integration** | Live Win32 `HWND_MESSAGE`, `AddClipboardFormatListener`, `WM_CLIPBOARDUPDATE`, `GetClipboardSequenceNumber`, multi-format atomic `CF_UNICODETEXT` + `HTML Format` + `Rich Text Format` + `PNG` + `CF_DIBV5` + `CF_DIB` round-trips, Win11 privacy formats (`ExcludeClipboardContentFromMonitorProcessing`, `CanUploadToCloudClipboard`), and Windows DPAPI `CryptProtectData` on real Windows 11 host (`BypassSandbox: true`). | Multi-PC physical Wi-Fi testing across two separate Windows laptops; interactive pasting inside Microsoft Word, Excel, PowerPoint, Edge, Chrome, Paint, Snipping Tool, Google Docs, Google Sheets, VS Code, and File Explorer; Windows Cloud Clipboard simultaneous interference. |
 | **Independent Process & Loopback Network** | Two separate Python OS processes (`uclip daemon`) and two async controllers over real TLS 1.3 TCP sockets (`127.0.0.1`), plus live `AsyncZeroconf` mDNS discovery on host NIC (`10.2.201.133`). | Physical cross-router Wi-Fi, AP client isolation, and multi-subnet packet loss. |
 | **Simulated / Virtual Peer Clipboard** | `VirtualClipboardAdapter` used for deterministic fault injection (`BUSY_LOCKED`), multi-node dual-process testing on one PC, and unit tests. | Physical macOS (`NSPasteboard`), Linux (`X11` / `Wayland`), Android, iOS, and iPadOS devices (`UNTESTED`). |
 
 ---
 
-## 2. Suite Summary (Observed After Final v0.2.3 Edit)
+## 2. Suite Summary (Version 0.3.0)
 
-- **Host Windows Session (`.\.venv\Scripts\pytest.exe tests -v -s -rs`)**: Executed across all **39** automated test items (`test_background_tray_v023.py` + all v0.1–v0.2.2 modules): **`39 passed in 31.58s`** (`0` failed, `0` skipped, `0` warnings; final verification re-run follows documentation edits).
-- **Packaged V0.2.3 Background Tray Benchmark (`bench_v023.py`, `dist/UniversalClipboard.exe`, `gui --background`)**:
-  - Size: **`17,622,859` bytes (`16.81 MiB`)**, zero secrets bundled (`build_windows.ps1` audit passed).
-  - `--background` startup to ready `.instance_window.json` with `tray_hwnd_recorded=True` (2 trials): `[4633.79 ms, 2965.34 ms]`.
-  - Duplicate `.exe` launch while `--background` tray instance active: exited **`0`** in **`1765.01 ms`**, process tree stayed at `count = 2` (bootloader + existing instance; zero duplicate engines spawned).
-  - 8 s idle `--background` process-tree memory (4 samples): **`69.27 MiB RSS` median**, **`36.18 MiB` Private Bytes median**; **idle CPU `0.0%`**.
-- **Previous Checkpoints**: v0.2.2 (`36 passed in 23.43s`, 50-item burst `p50=1.61 ms` / `p95=13.84 ms`, 15.91 s soak `+0.04 MiB` Private), v0.2.1 (`27 passed`, OSV.dev 19 packages `0` advisories), v0.2.0 (`22 passed`), v0.1.1 (`18 passed`), v0.1.0 (`17 passed`).
-- **Two Physical Windows PC Cross-Machine Execution**: **NOT EXECUTED HERE** (V0.2.3 background/tray/autostart physical validation awaits user execution on both laptops using [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md)).
+- **Targeted V0.3.0 Multi-Format Suite (`.\.venv\Scripts\pytest.exe tests/test_multiformat_v030.py -v`)**: **`4 passed in 2.08s`** (pure-stdlib PNG/CF_DIBV5/CF_DIB RGB+RGBA+bomb defense, HTML/RTF sanitization + policy, end-to-end TLS 1.3 multi-format + chunked >150 KiB RGBA PNG + bomb rejection + interrupted chunk cleanup + GUI Inbox, and live Windows 11 `WindowsClipboardAdapter` 6-format atomic round-trip).
+- **Full Regression Suite (`.\.venv\Scripts\pytest.exe tests -v -s -rs`)**: Covers all **43** tests across V0.1.0 – V0.3.0 modules; executed after documentation edits in the release validation step below.
+- **V0.3.0 Multi-Format & Large-Image Benchmark (`bench_v030.py`, loopback TLS 1.3)**:
+  - `1920x1080` synthetic PNG payload: **`329,943` bytes** vs uncompressed `CF_DIBV5` (**`8,294,524` bytes**) and `CF_DIB` 24-bpp (**`6,220,840` bytes**).
+  - Pure-stdlib PNG <-> Win32 DIB conversion (`1920x1080`): `png_to_win32_dibs = 693.72 ms`, `dib24_to_png = 98.09 ms`.
+  - Multi-format Rich Text (`12,026` bytes raw `text+HTML+RTF` -> **`1,397` bytes** zlib wire payload, **`8.61x`** compression ratio): 15-trial TLS 1.3 loopback latency **`p50 = 5.09 ms`**, **`p95 = 8.11 ms`**.
+  - HD PNG (`152,634` bytes, chunked at `64 KiB` threshold / `clipboard_event_chunk`): 5-trial TLS 1.3 loopback latency **`p50 = 13.82 ms`**, **worst `15.01 ms`**.
+- **Packaged V0.3.0 Windows EXE (`dist/UniversalClipboard.exe`, `gui --background` smoke test)**:
+  - Standalone EXE: **`17,706,088` bytes (`16.89 MiB`)** (`SHA256: aa9daa63240e235f0591b00599c642127688edcbf0e223a93b6a7f8260656808`), portable ZIP: **`17,466,386` bytes (`16.66 MiB`)** (`SHA256: 87364736490106d52b21cac067a6304a5ed74bdc4d5f67088c24b46993459b98`).
+  - Zero-secrets build audit passed (`0` private keys, certificates, peer stores, or runtime configs in `build/` or `dist/`).
+  - Isolated `--data-dir` `--background` boot check: **`5309 ms`** to ready tray (`tray_hwnd > 0`), process tree `2` (bootloader + app), **`72.57 MiB` RSS / `38.39 MiB` Private Bytes**, independent `device_cert.pem` + DPAPI `.dpapi` private key created on launch.
+- **Previous Checkpoints**: v0.2.3 (`39 passed in 31.58s`, packaged `--background` startup `[4633.79, 2965.34] ms`, idle `69.27 MiB` RSS / `36.18 MiB` Private), v0.2.2 (`36 passed in 23.43s`), v0.2.1 (`27 passed`, OSV.dev 19 packages `0` advisories), v0.2.0 (`22 passed`), v0.1.1 (`18 passed`), v0.1.0 (`17 passed`).
+- **Two Physical Windows PC & Desktop App Compatibility Execution**: **NOT EXECUTED HERE** (V0.3.0 multi-app rich-text/image physical validation awaits user execution on both laptops using [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md)).
 
 ---
 
@@ -192,3 +197,24 @@ This report records actual test executions observed on **Windows 11 (`win32`, Py
 - **Expected Result**: Startup entry formats `"<exe>" gui --background`, cleans up cleanly, and packaged background EXE boots with `tray_hwnd > 0`, blocks duplicates, and holds low idle CPU.
 - **Actual Result**: Passed (`bg_startup=[4633.79, 2965.34] ms`, `tray_hwnd_recorded=True`, `dup_rc=0` in `1765.01 ms`, `bg_idle_rss=69.27 MiB`, `bg_idle_priv=36.18 MiB`, `cpu=0.0%`). Actual Windows sign-in reboot execution remains **PENDING USER VALIDATION**.
 - **Status**: **PASS (Isolated Registry + Packaged `--background` EXE) / PENDING (Real Windows Sign-In Reboot)**
+
+### TC-23: v0.3.0 Pure-Stdlib PNG <-> Win32 `CF_DIBV5`/`CF_DIB` Lossless Image Codec & Decompression-Bomb Defense (`test_multiformat_v030.py`)
+- **Objective**: Verify pixel-exact lossless round-trip encoding/decoding across RGB `24-bpp CF_DIB` and transparent RGBA `32-bpp BI_BITFIELDS CF_DIBV5` + `PNG`, including top-down/bottom-up DIB headers and decompression-bomb rejection.
+- **Procedure**: Run `test_image_codec_lossless_rgb_rgba_and_bomb_protection`, inspecting synthetic transparent PNG dimensions/alpha bytes, converting `PNG -> (CF_DIBV5, CF_DIB) -> PNG`, testing negative-height top-down DIBs, and probing forged `99,999x99,999` IHDR PNG and oversized `biWidth/biHeight` DIB headers.
+- **Expected Result**: Pixel RGBA bytes match losslessly; oversized dimensions and corrupted CRCs raise `ValueError` immediately before allocating pixel buffers.
+- **Actual Result**: Passed (`4 passed in 2.08s`). Zero external imaging dependency required.
+- **Status**: **PASS**
+
+### TC-24: v0.3.0 HTML/RTF Sanitization, Sensitive-Content Policy & Native Windows 11 6-Format Atomic Round-Trip (`test_multiformat_v030.py`)
+- **Objective**: Verify `HTML Format` active-script/handler removal with valid 10-digit UTF-8 byte offsets, RTF structural brace enforcement, rich-text password/token redaction scanning, and live Win32 `WindowsClipboardAdapter` capture/apply of `CF_UNICODETEXT` + `HTML Format` + `Rich Text Format` + `PNG` + `CF_DIBV5` + `CF_DIB`.
+- **Procedure**: Run `test_rich_text_sanitization_and_secret_policy` and `test_live_windows_win32_multiformat_roundtrip` on the Windows 11 host clipboard (`hwnd` message loop).
+- **Expected Result**: `<script>`, `<iframe>`, `onload=`, and `javascript:` URIs are stripped while bold/italic/underline/font-color/lists/tables/hyperlinks survive with accurate `StartHTML`/`EndFragment` byte offsets; malformed RTF (`{{{\rtf1`) is rejected; Win32 captures and rewrites multi-format rich text and PNG/DIB bundles atomically with working `Win11` privacy format detection and `LoopGuard` suppression.
+- **Actual Result**: Passed on real Windows 11 clipboard (`BypassSandbox: true`). Live visual pasting into desktop GUI apps (Word/Excel/Paint/Chrome) remains **UNTESTED here**.
+- **Status**: **PASS (Native Win32 APIs) / PENDING (Third-Party App UI Pasting)**
+
+### TC-25: v0.3.0 TLS 1.3 Chunked Image Transfer, Security Rejections, Interrupted Assembly Cleanup & Non-Rendering Inbox (`test_multiformat_v030.py`)
+- **Objective**: Verify bidirectional TLS 1.3 rich-text synchronization (`zlib+b64`), AEAD-authenticated 256 KiB chunked transfer (`clipboard_event_chunk`) for a `>150 KiB` RGBA PNG, security rejection of wire decompression bombs, immediate buffer cleanup on interrupted mid-stream socket closes, and safe Inbox display (no raw HTML/image rendering).
+- **Procedure**: Run `test_e2e_rich_text_chunked_large_png_and_security_rejections` with `chunk_size_bytes = 65_536`, testing rich-text transfer, chunked RGBA PNG delivery, injected bomb payload rejection, abrupt mid-chunk TCP drop, and `UniversalClipboardGUI` Inbox staging.
+- **Expected Result**: Both multi-format bundles sync byte-accurately; tampered/bomb payloads fail closed; mid-chunk disconnect frees `_pending_chunks` (`len == 0`); Inbox rows display concise badges (`Rich Text + Plain` / `Image + Plain`) without executing markup.
+- **Actual Result**: Passed over live loopback TLS 1.3 sockets (`4 passed in 2.08s`); cross-router physical Wi-Fi transfers remain **PENDING USER VALIDATION**.
+- **Status**: **PASS (Loopback TLS 1.3 + GUI Inbox) / PENDING (Physical Two-Laptop Wi-Fi)**

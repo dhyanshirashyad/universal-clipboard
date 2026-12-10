@@ -737,7 +737,7 @@ class UniversalClipboardGUI:
         if not pending:
             tk.Label(
                 self.inbox_container,
-                text="No items waiting for manual approval.\nIncoming text is applied automatically unless paused or held to protect a fresh local copy.",
+                text="No items waiting for manual approval.\nIncoming text, formatted text, and images apply automatically unless paused or held to protect a fresh local copy.",
                 font=FONT_SMALL,
                 fg=p.muted,
                 bg=p.card_bg,
@@ -767,9 +767,18 @@ class UniversalClipboardGUI:
                 fg=p.text,
                 bg=p.card_alt_bg,
             ).pack(side=tk.LEFT)
+            size_label = (
+                f"{len(ev.text)} chars"
+                if not ev.representations or ev.format_ids() == ("text/plain",)
+                else (
+                    f"{ev.display_summary()} · {ev.byte_length / 1024:.1f} KiB"
+                    if ev.byte_length >= 1024
+                    else f"{ev.display_summary()} · {ev.byte_length} B"
+                )
+            )
             tk.Label(
                 top,
-                text=f"{len(ev.text)} chars",
+                text=size_label,
                 font=FONT_SMALL,
                 fg=p.muted,
                 bg=p.card_alt_bg,

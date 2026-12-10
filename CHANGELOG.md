@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.0] - 2026-12-09
+
+### Rich Text, Lossless Images & Multi-Format Synchronization
+- **Extensible Multi-Format Clipboard Architecture (`src/uclip/clipboard/base.py`, `windows_win32.py`, `virtual.py`, `src/uclip/sync/models.py`)**: Replaced single-string assumptions with `ClipboardRepresentation` bundles supporting simultaneous `text/plain` (`CF_UNICODETEXT`), `text/html` (`HTML Format`), `application/rtf` (`Rich Text Format`), and `image/png` (`PNG` / `CF_DIBV5` / `CF_DIB`) while preserving `ClipboardEvent.create_text` wire compatibility, atomic Win32 delayed-rendering safety, and canonical bundle hashing in `LoopGuard`.
+- **HTML & RTF Sanitization, Offsets & Policy Inspection (`src/uclip/clipboard/rich_text.py`, `src/uclip/sync/policy.py`)**: Added `build_cf_html` / `normalize_cf_html` (recomputing 10-digit UTF-8 byte offsets cleanly and stripping `<script>`, `<iframe>`, `<object>`, `<embed>`, `on*=`, and dangerous URI schemes while keeping bold/italic/underline, colors, font sizes, hyperlinks, lists, and tables), structural RTF `{\rtf` / brace-balance validator (`validate_rtf`), and `extract_policy_inspection_text` so secrets inside rich markup still trigger sensitive heuristics.
+- **Pure-Stdlib Lossless PNG <-> Win32 DIB Codec (`src/uclip/clipboard/image_codec.py`)**: Captures `"PNG"` verbatim when present and converts `CF_DIBV5` / `CF_DIB` (`BITMAPINFOHEADER` / `BITMAPV4HEADER` / `BITMAPV5HEADER`, top-down and bottom-up, 32-bpp alpha & 24/16/8/4/1-bpp modes) losslessly to/from PNG while defending against oversized pixel/decompression bombs (`16,384×16,384` max, `36M` pixels cap, bounded `zlib` decompress). On receive, publishes `PNG` + `CF_DIBV5` + `CF_DIB` atomically so both browsers/Office and classic Paint accept paste cleanly.
+- **Lossless Zlib Compression & AEAD Chunked Transfer (`src/uclip/config.py`, `src/uclip/network/transport.py`)**: Enabled `zlib` level-6 compression on text/HTML/RTF representations (`8.61×` on dense HTML/RTF tables), raised raw payload limit to `16 MiB`, and added `clipboard_event_chunk` streaming (256 KiB slices individually AEAD-authenticated via `ChaCha20-Poly1305` and cleared immediately on interrupted disconnects or buffer caps).
+- **UI Safety, Diagnostics, Tests & Documentation**: Updated Inbox badges to display format summaries & sizes without rendering HTML/RTF, added rich/image counters in Developer Mode, added [docs/CLIPBOARD_FORMATS_AND_COMPATIBILITY.md](docs/CLIPBOARD_FORMATS_AND_COMPATIBILITY.md), fixed `ApplicationController.stop_background_thread()` when driven on caller loops, and verified **`43` automated tests** plus 1080p codec & chunked transfer benchmarks.
+
 ## [0.2.3] - 2026-12-09
 
 ### Background Operation, Windows System Tray & Sign-In Startup

@@ -28,19 +28,38 @@ import uuid
 from uclip.clipboard.base import (
     AdapterCapabilities,
     ClipboardAdapter,
+    ClipboardBundleReadResult,
     ClipboardChangeCallback,
+    ClipboardFormatKind,
     ClipboardReadResult,
     ClipboardReadStatus,
+    ClipboardRepresentation,
     ClipboardWriteResult,
 )
+from uclip.clipboard.image_codec import ImageCodecError, dib_to_png, inspect_png, png_to_win32_dibs
+from uclip.clipboard.rich_text import RichTextFormatError, normalize_cf_html, validate_rtf
 
 # Win32 constants
 _WM_DESTROY = 0x0002
 _WM_CLOSE = 0x0010
 _WM_CLIPBOARDUPDATE = 0x031D
+_CF_TEXT = 1
+_CF_BITMAP = 2
+_CF_DIB = 8
 _CF_UNICODETEXT = 13
+_CF_HDROP = 15
+_CF_DIBV5 = 17
 _GMEM_MOVEABLE = 0x0002
 _HWND_MESSAGE = wintypes.HWND(-3)
+
+_STD_FORMAT_NAMES: dict[int, str] = {
+    _CF_TEXT: "CF_TEXT",
+    _CF_BITMAP: "CF_BITMAP",
+    _CF_DIB: "CF_DIB",
+    _CF_UNICODETEXT: "CF_UNICODETEXT",
+    _CF_HDROP: "CF_HDROP",
+    _CF_DIBV5: "CF_DIBV5",
+}
 
 _WNDPROC = ctypes.WINFUNCTYPE(
     ctypes.c_ssize_t,
@@ -113,6 +132,11 @@ class WindowsClipboardAdapter(ClipboardAdapter):
         self._cf_can_upload_cloud_alt = self._user32.RegisterClipboardFormatW(
             "CanUploadClipboardDataToCloud"
         )
+
+        # Register rich-text & lossless image formats (V0.3).
+        self._cf_html = self._user32.RegisterClipboardFormatW("HTML Format")
+        self._cf_rtf = self._user32.RegisterClipboardFormatW("Rich Text Format")
+        self._cf_png = self._user32.RegisterClipboardFormatW("PNG")
 
         self._io_lock = threading.Lock()
         self._on_change: ClipboardChangeCallback | None = None
@@ -198,6 +222,9 @@ class WindowsClipboardAdapter(ClipboardAdapter):
         u32.EnumClipboardFormats.argtypes = [wintypes.UINT]
         u32.EnumClipboardFormats.restype = wintypes.UINT
 
+        u32.GetClipboardFormatNameW.argtypes = [wintypes.UINT, wintypes.LPWSTR, ctypes.c_int]
+        u32.GetClipboardFormatNameW.restype = ctypes.c_int
+
         u32.GetClipboardData.argtypes = [wintypes.UINT]
         u32.GetClipboardData.restype = wintypes.HANDLE
 
@@ -229,7 +256,13 @@ class WindowsClipboardAdapter(ClipboardAdapter):
             change_detection="event_listener",
             supports_privacy_markers=True,
             verified_in_current_env=True,
-            notes="Native Win32 HWND_MESSAGE + AddClipboardFormatListener + CF_UNICODETEXT",
+            notes="Native Win32 HWND_MESSAGE + AddClipboardFormatListener (Text, HTML, RTF, PNG/DIBV5/DIB)",
+            supported_formats=(
+                ClipboardFormatKind.PLAIN_TEXT.value,
+                ClipboardFormatKind.HTML.value,
+                ClipboardFormatKind.RTF.value,
+                ClipboardFormatKind.IMAGE_PNG.value,
+            ),
         )
 
     def start(self, on_change: ClipboardChangeCallback) -> None:
@@ -424,6 +457,269 @@ class WindowsClipboardAdapter(ClipboardAdapter):
                 return label
         return None
 
+    def _read_raw_format(self, fmt: int, max_bytes: int) -> bytes | None:
+        if not fmt or not self._user32.IsClipboardFormatAvailable(fmt):
+            return None
+        handle = self._user32.GetClipboardData(fmt)
+        if not handle:
+            return None
+        byte_len = int(self._kernel32.GlobalSize(handle))
+        if byte_len <= 0 or byte_len > max_bytes:
+            return None
+        ptr = self._kernel32.GlobalLock(handle)
+        if not ptr:
+            return None
+        try:
+            return ctypes.string_at(ptr, byte_len)
+        finally:
+            self._kernel32.GlobalUnlock(handle)
+
+    def _enumerate_format_names(self) -> tuple[str, ...]:
+        names: list[str] = []
+        fmt = self._user32.EnumClipboardFormats(0)
+        buf = ctypes.create_unicode_buffer(128)
+        while fmt != 0 and len(names) < 64:
+            if fmt in _STD_FORMAT_NAMES:
+                names.append(_STD_FORMAT_NAMES[fmt])
+            else:
+                n = self._user32.GetClipboardFormatNameW(fmt, buf, 128)
+                names.append(buf.value if n > 0 else f"Format({fmt})")
+            fmt = self._user32.EnumClipboardFormats(fmt)
+        return tuple(names)
+
+    def read_bundle(self, *, max_payload_bytes: int = 16_777_216) -> ClipboardBundleReadResult:
+        """Capture plain text, CF_HTML, RTF, and lossless PNG/DIB representations cleanly."""
+        with self._io_lock:
+            seq = self.get_sequence_number()
+            opened, open_err = self._open_clipboard_with_retry()
+            if not opened:
+                return ClipboardBundleReadResult(
+                    status=ClipboardReadStatus.BUSY_LOCKED,
+                    sequence_number=seq,
+                    detail=f"OpenClipboard busy after retries (winerror={open_err})",
+                )
+            try:
+                excluded_reason = self._is_sensitive_excluded()
+                if excluded_reason is not None:
+                    return ClipboardBundleReadResult(
+                        status=ClipboardReadStatus.SENSITIVE_EXCLUDED,
+                        sequence_number=seq,
+                        detail=excluded_reason,
+                    )
+
+                avail_names = self._enumerate_format_names()
+                if not avail_names:
+                    return ClipboardBundleReadResult(
+                        status=ClipboardReadStatus.EMPTY,
+                        sequence_number=seq,
+                        detail="Clipboard has no formats",
+                    )
+
+                reps: list[ClipboardRepresentation] = []
+
+                # 1. Plain Unicode Text
+                raw_txt = self._read_raw_format(_CF_UNICODETEXT, max_payload_bytes * 2)
+                if raw_txt is not None:
+                    if len(raw_txt) % 2 == 1:
+                        raw_txt = raw_txt[:-1]
+                    decoded = raw_txt.decode("utf-16-le", errors="replace")
+                    nul_idx = decoded.find("\x00")
+                    if nul_idx != -1:
+                        decoded = decoded[:nul_idx]
+                    reps.append(
+                        ClipboardRepresentation(
+                            format_id=ClipboardFormatKind.PLAIN_TEXT.value,
+                            data=decoded.encode("utf-8"),
+                        )
+                    )
+
+                # 2. HTML Format
+                raw_html = self._read_raw_format(self._cf_html, max_payload_bytes)
+                if raw_html is not None:
+                    try:
+                        norm_html = normalize_cf_html(raw_html, max_bytes=max_payload_bytes)
+                        reps.append(
+                            ClipboardRepresentation(
+                                format_id=ClipboardFormatKind.HTML.value,
+                                data=norm_html,
+                            )
+                        )
+                    except RichTextFormatError:
+                        pass
+
+                # 3. Rich Text Format (RTF)
+                raw_rtf = self._read_raw_format(self._cf_rtf, max_payload_bytes)
+                if raw_rtf is not None:
+                    try:
+                        clean_rtf = validate_rtf(raw_rtf, max_bytes=max_payload_bytes)
+                        reps.append(
+                            ClipboardRepresentation(
+                                format_id=ClipboardFormatKind.RTF.value,
+                                data=clean_rtf,
+                            )
+                        )
+                    except RichTextFormatError:
+                        pass
+
+                # 4. Lossless Image: prefer verbatim PNG when published, else CF_DIBV5 -> CF_DIB -> PNG
+                png_bytes: bytes | None = self._read_raw_format(self._cf_png, max_payload_bytes)
+                if png_bytes is None:
+                    raw_dib = self._read_raw_format(_CF_DIBV5, max_payload_bytes * 4)
+                    if raw_dib is None:
+                        raw_dib = self._read_raw_format(_CF_DIB, max_payload_bytes * 4)
+                    if raw_dib is not None:
+                        try:
+                            png_bytes = dib_to_png(raw_dib)
+                        except ImageCodecError:
+                            png_bytes = None
+                if png_bytes is not None:
+                    try:
+                        pinfo = inspect_png(png_bytes, max_bytes=max_payload_bytes)
+                        reps.append(
+                            ClipboardRepresentation(
+                                format_id=ClipboardFormatKind.IMAGE_PNG.value,
+                                data=png_bytes,
+                                width=pinfo.width,
+                                height=pinfo.height,
+                                has_alpha=pinfo.has_alpha,
+                            )
+                        )
+                    except ImageCodecError:
+                        pass
+
+                if not reps:
+                    return ClipboardBundleReadResult(
+                        status=ClipboardReadStatus.UNSUPPORTED_FORMAT,
+                        sequence_number=seq,
+                        available_format_names=avail_names,
+                        detail=f"No syncable formats found (available={','.join(avail_names[:6])})",
+                    )
+
+                return ClipboardBundleReadResult(
+                    status=ClipboardReadStatus.OK,
+                    sequence_number=seq,
+                    representations=tuple(reps),
+                    available_format_names=avail_names,
+                )
+            finally:
+                self._user32.CloseClipboard()
+
+    def _alloc_and_set_clipboard_data(self, fmt: int, payload: bytes) -> str | None:
+        hmem = self._kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(payload))
+        if not hmem:
+            return f"GlobalAlloc failed for format {fmt} (winerror={ctypes.get_last_error()})"
+        ptr = self._kernel32.GlobalLock(hmem)
+        if not ptr:
+            self._kernel32.GlobalFree(hmem)
+            return f"GlobalLock failed for format {fmt} (winerror={ctypes.get_last_error()})"
+        try:
+            ctypes.memmove(ptr, payload, len(payload))
+        finally:
+            self._kernel32.GlobalUnlock(hmem)
+        if not self._user32.SetClipboardData(fmt, hmem):
+            err = ctypes.get_last_error()
+            self._kernel32.GlobalFree(hmem)
+            return f"SetClipboardData({fmt}) failed (winerror={err})"
+        return None
+
+    def write_bundle(self, representations: tuple[ClipboardRepresentation, ...]) -> ClipboardWriteResult:
+        """Reconstruct multiple Win32 native clipboard formats atomically in one snapshot."""
+        if not representations:
+            return ClipboardWriteResult(
+                success=False,
+                sequence_number=self.get_sequence_number(),
+                detail="No representations supplied to write_bundle",
+            )
+
+        prepared: list[tuple[int, bytes]] = []
+        for rep in representations:
+            if rep.format_id == ClipboardFormatKind.PLAIN_TEXT.value:
+                safe_text = rep.data.decode("utf-8", errors="replace").replace("\x00", "")
+                prepared.append((_CF_UNICODETEXT, safe_text.encode("utf-16-le") + b"\x00\x00"))
+            elif rep.format_id == ClipboardFormatKind.HTML.value and self._cf_html:
+                try:
+                    safe_html = normalize_cf_html(rep.data, max_bytes=32_000_000)
+                    prepared.append((self._cf_html, safe_html + b"\x00"))
+                except RichTextFormatError:
+                    pass
+            elif rep.format_id == ClipboardFormatKind.RTF.value and self._cf_rtf:
+                try:
+                    safe_rtf = validate_rtf(rep.data, max_bytes=32_000_000)
+                    prepared.append((self._cf_rtf, safe_rtf + b"\x00"))
+                except RichTextFormatError:
+                    pass
+            elif rep.format_id == ClipboardFormatKind.IMAGE_PNG.value:
+                if self._cf_png:
+                    prepared.append((self._cf_png, rep.data))
+                try:
+                    _info, dibv5, dib = png_to_win32_dibs(rep.data)
+                    prepared.append((_CF_DIBV5, dibv5))
+                    prepared.append((_CF_DIB, dib))
+                except ImageCodecError:
+                    if not self._cf_png:
+                        return ClipboardWriteResult(
+                            success=False,
+                            sequence_number=self.get_sequence_number(),
+                            detail="Invalid PNG image data during write_bundle",
+                        )
+
+        if not prepared:
+            return ClipboardWriteResult(
+                success=False,
+                sequence_number=self.get_sequence_number(),
+                detail="No valid representations remained after sanitization",
+            )
+
+        with self._io_lock:
+            ephemeral_hwnd: wintypes.HWND | None = None
+            owner_hwnd = self._hwnd
+            if not owner_hwnd:
+                ephemeral_hwnd = self._create_ephemeral_owner_hwnd()
+                owner_hwnd = ephemeral_hwnd
+
+            if not owner_hwnd:
+                return ClipboardWriteResult(
+                    success=False,
+                    sequence_number=self.get_sequence_number(),
+                    detail=f"Failed to obtain owner HWND (winerror={ctypes.get_last_error()})",
+                )
+
+            try:
+                opened, open_err = self._open_clipboard_with_retry(owner_hwnd)
+                if not opened:
+                    return ClipboardWriteResult(
+                        success=False,
+                        sequence_number=self.get_sequence_number(),
+                        detail=f"OpenClipboard busy after retries during write (winerror={open_err})",
+                    )
+                written_any = False
+                last_err = ""
+                try:
+                    if not self._user32.EmptyClipboard():
+                        return ClipboardWriteResult(
+                            success=False,
+                            sequence_number=self.get_sequence_number(),
+                            detail=f"EmptyClipboard failed (winerror={ctypes.get_last_error()})",
+                        )
+                    for fmt, blob in prepared:
+                        err = self._alloc_and_set_clipboard_data(fmt, blob)
+                        if err is not None:
+                            last_err = err
+                        else:
+                            written_any = True
+                finally:
+                    self._user32.CloseClipboard()
+                if written_any:
+                    return ClipboardWriteResult(success=True, sequence_number=self.get_sequence_number())
+                return ClipboardWriteResult(
+                    success=False,
+                    sequence_number=self.get_sequence_number(),
+                    detail=last_err or "Failed to write any clipboard format",
+                )
+            finally:
+                if ephemeral_hwnd:
+                    self._user32.DestroyWindow(ephemeral_hwnd)
+
     def read_text(self) -> ClipboardReadResult:
         with self._io_lock:
             seq = self.get_sequence_number()
@@ -496,85 +792,6 @@ class WindowsClipboardAdapter(ClipboardAdapter):
                 self._user32.CloseClipboard()
 
     def write_text(self, text: str) -> ClipboardWriteResult:
-        with self._io_lock:
-            # Strip embedded NUL because Win32 CF_UNICODETEXT is NUL-terminated.
-            safe_text = text.replace("\x00", "")
-            utf16_bytes = safe_text.encode("utf-16-le") + b"\x00\x00"
-
-            # Microsoft Learn [W2]: SetClipboardData fails with ERROR_ACCESS_DENIED
-            # if OpenClipboard(NULL) was called before EmptyClipboard(). Always pass
-            # a valid non-NULL owner HWND when writing.
-            ephemeral_hwnd: wintypes.HWND | None = None
-            owner_hwnd = self._hwnd
-            if not owner_hwnd:
-                ephemeral_hwnd = self._create_ephemeral_owner_hwnd()
-                owner_hwnd = ephemeral_hwnd
-
-            if not owner_hwnd:
-                return ClipboardWriteResult(
-                    success=False,
-                    sequence_number=self.get_sequence_number(),
-                    detail=f"Failed to obtain owner HWND (winerror={ctypes.get_last_error()})",
-                )
-
-            try:
-                opened, open_err = self._open_clipboard_with_retry(owner_hwnd)
-                if not opened:
-                    return ClipboardWriteResult(
-                        success=False,
-                        sequence_number=self.get_sequence_number(),
-                        detail=f"OpenClipboard busy after retries during write (winerror={open_err})",
-                    )
-
-                hmem: wintypes.HGLOBAL | None = None
-                ownership_transferred = False
-                try:
-                    if not self._user32.EmptyClipboard():
-                        return ClipboardWriteResult(
-                            success=False,
-                            sequence_number=self.get_sequence_number(),
-                            detail=f"EmptyClipboard failed (winerror={ctypes.get_last_error()})",
-                        )
-
-                    hmem = self._kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(utf16_bytes))
-                    if not hmem:
-                        return ClipboardWriteResult(
-                            success=False,
-                            sequence_number=self.get_sequence_number(),
-                            detail=f"GlobalAlloc failed (winerror={ctypes.get_last_error()})",
-                        )
-
-                    ptr = self._kernel32.GlobalLock(hmem)
-                    if not ptr:
-                        return ClipboardWriteResult(
-                            success=False,
-                            sequence_number=self.get_sequence_number(),
-                            detail=f"GlobalLock failed (winerror={ctypes.get_last_error()})",
-                        )
-                    try:
-                        ctypes.memmove(ptr, utf16_bytes, len(utf16_bytes))
-                    finally:
-                        self._kernel32.GlobalUnlock(hmem)
-
-                    if not self._user32.SetClipboardData(_CF_UNICODETEXT, hmem):
-                        return ClipboardWriteResult(
-                            success=False,
-                            sequence_number=self.get_sequence_number(),
-                            detail=f"SetClipboardData failed (winerror={ctypes.get_last_error()})",
-                        )
-                    ownership_transferred = True
-                finally:
-                    if hmem and not ownership_transferred:
-                        self._kernel32.GlobalFree(hmem)
-                    self._user32.CloseClipboard()
-                if ownership_transferred:
-                    seq_after = self.get_sequence_number()
-                    return ClipboardWriteResult(success=True, sequence_number=seq_after)
-                return ClipboardWriteResult(
-                    success=False,
-                    sequence_number=self.get_sequence_number(),
-                    detail="Clipboard write failed before completion",
-                )
-            finally:
-                if ephemeral_hwnd:
-                    self._user32.DestroyWindow(ephemeral_hwnd)
+        return self.write_bundle(
+            (ClipboardRepresentation(format_id=ClipboardFormatKind.PLAIN_TEXT.value, data=text.encode("utf-8")),)
+        )

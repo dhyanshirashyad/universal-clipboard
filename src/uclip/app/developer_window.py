@@ -255,6 +255,7 @@ class DeveloperModeWindow:
                 f"Cert SHA256 : {snap.cert_fingerprint_sha256}\n"
                 f"Endpoint    : {snap.listen_host}:{snap.listen_port} (TLS 1.3)\n"
                 f"Adapter     : {snap.capabilities.backend_name} ({snap.capabilities.change_detection})\n"
+                f"Formats     : {', '.join(snap.capabilities.supported_formats)}\n"
                 f"SecretStore : {snap.secret_protection_level}"
             )
         )
@@ -264,7 +265,8 @@ class DeveloperModeWindow:
         self.lbl_sync_mono.config(
             text=(
                 f"Lamport Clock : L={snap.lamport_clock}   |  OS Clipboard Seq : {snap.clipboard_seq}\n"
-                f"Tx Emitted    : {st.local_events_emitted:<5} |  Rx Received      : {st.remote_events_received}\n"
+                f"Tx Emitted    : {st.local_events_emitted:<5} |  Rx Received      : {st.remote_events_received}  "
+                f"(Rich={st.rich_events_synced}, Img={st.image_events_synced})\n"
                 f"Applied to OS : {st.remote_applied_to_os:<5} |  Held in Inbox    : {st.remote_held_in_inbox}\n"
                 f"Echo Suppr.   : {st.suppressed_echoes:<5} |  Dup Suppr.       : {st.suppressed_duplicates}\n"
                 f"Policy Block  : {st.suppressed_policy:<5} |  OS Privacy Skip  : {st.suppressed_sensitive_os}  | Dedup Hits: {st.remote_dedup_hits}\n"
@@ -293,11 +295,20 @@ class DeveloperModeWindow:
                 )
 
         if self.lbl_virtual_val is not None and isinstance(self.controller.clipboard, VirtualClipboardAdapter):
-            rd = self.controller.clipboard.read_text()
-            cur = rd.text if (rd.ok and rd.text is not None) else "<empty>"
-            if len(cur) > 64:
-                cur = cur[:64] + "..."
-            self.lbl_virtual_val.config(text=f"Current Virtual Clipboard: {cur!r}")
+            bundle = self.controller.clipboard.read_bundle()
+            if bundle.ok:
+                if bundle.plain_text is not None:
+                    cur = bundle.plain_text
+                    if len(cur) > 64:
+                        cur = cur[:64] + "..."
+                    fmts = ",".join(r.format_id for r in bundle.representations)
+                    self.lbl_virtual_val.config(text=f"Current Virtual Clipboard [{fmts}]: {cur!r}")
+                else:
+                    fmts = ",".join(r.format_id for r in bundle.representations)
+                    total_b = sum(len(r.data) for r in bundle.representations)
+                    self.lbl_virtual_val.config(text=f"Current Virtual Clipboard [{fmts}]: <{total_b} bytes>")
+            else:
+                self.lbl_virtual_val.config(text="Current Virtual Clipboard: <empty>")
 
         entries = self.controller.trace_entries()
         if len(entries) != self._last_trace_count:

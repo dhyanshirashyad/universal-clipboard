@@ -622,10 +622,12 @@ class ApplicationController:
         return int(result["port"])  # type: ignore[arg-type]
 
     def stop_background_thread(self) -> None:
+        if self._bg_thread is None:
+            return
         loop = self._loop
         if loop is not None and loop.is_running():
             loop.call_soon_threadsafe(loop.stop)
-        if self._bg_thread is not None and self._bg_thread.is_alive():
+        if self._bg_thread.is_alive():
             self._bg_thread.join(timeout=5.0)
         self._bg_thread = None
 

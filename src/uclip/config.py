@@ -44,8 +44,12 @@ class AppConfig:
     enable_mdns: bool = True
 
     # Protocol and payload bounds (prevents memory exhaustion / oversized sync)
-    max_text_bytes: int = 1_048_576  # 1 MiB UTF-8 plain text cap for v0.2
-    max_frame_bytes: int = 2_097_152  # 2 MiB outer TLS frame limit for authenticated sync
+    max_text_bytes: int = 2_097_152  # 2 MiB plain-text cap
+    max_clipboard_payload_bytes: int = 16_777_216  # 16 MiB total raw representations cap (V0.3 rich text & images)
+    max_frame_bytes: int = 2_097_152  # 2 MiB outer TLS frame limit for single authenticated frames
+    chunk_size_bytes: int = 262_144  # 256 KiB slice size when chunking large images/rich payloads
+    max_pending_reassembly_bytes: int = 33_554_432  # 32 MiB incomplete chunk staging cap per session
+    enable_compression: bool = True  # Lossless zlib compression on text/HTML/RTF representations
     max_handshake_frame_bytes: int = 16_384  # 16 KiB strict ceiling before authentication
     max_concurrent_inbound_connections: int = 32
     auth_failure_limit_per_ip: int = 12
@@ -90,8 +94,10 @@ class AppConfig:
         if not self.device_name:
             self.device_name = socket.gethostname() or "uclip-device"
         self.data_dir = Path(self.data_dir)
-        if self.max_text_bytes <= 0 or self.max_text_bytes > self.max_frame_bytes:
-            raise ValueError("max_text_bytes must be positive and <= max_frame_bytes")
+        if self.max_text_bytes <= 0 or self.max_text_bytes > self.max_clipboard_payload_bytes:
+            raise ValueError("max_text_bytes must be positive and <= max_clipboard_payload_bytes")
+        if self.chunk_size_bytes < 1024:
+            raise ValueError("chunk_size_bytes must be at least 1024 bytes")
         if self.default_ttl_seconds < 5:
             raise ValueError("default_ttl_seconds must be at least 5 seconds")
         if self.pairing_max_attempts < 1:

@@ -7,9 +7,13 @@ import sys
 from uclip.clipboard.base import (
     AdapterCapabilities,
     ClipboardAdapter,
+    ClipboardBundleReadResult,
+    ClipboardFormatKind,
     ClipboardReadResult,
     ClipboardReadStatus,
+    ClipboardRepresentation,
     ClipboardWriteResult,
+    compute_bundle_sha256,
 )
 from uclip.clipboard.linux_adapter import LinuxClipboardAdapter
 from uclip.clipboard.macos_adapter import MacOSClipboardAdapter

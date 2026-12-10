@@ -33,6 +33,21 @@ def summarize_text_redacted(text: str, *, redact: bool = True) -> str:
     return f"<debug-preview chars={len(text)} bytes={len(raw)} sha256={digest_prefix} text={preview}{suffix}>"
 
 
+def summarize_event_redacted(
+    *,
+    format_ids: tuple[str, ...],
+    total_bytes: int,
+    sha256_hex: str,
+    summary_label: str = "",
+    redact: bool = True,
+) -> str:
+    """Summarize multi-format clipboard payload for logs without ever writing payload contents."""
+    fmts = ",".join(format_ids) if format_ids else "none"
+    label = f" label={summary_label!r}" if summary_label else ""
+    mode = "redacted" if redact else "meta-only"
+    return f"<{mode} formats=[{fmts}]{label} bytes={total_bytes} sha256={sha256_hex[:12]}>"
+
+
 @dataclass(frozen=True, slots=True)
 class TraceEntry:
     """Single human-readable trace event shown in the UI/CLI diagnostics panel."""

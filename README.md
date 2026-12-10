@@ -1,12 +1,17 @@
-# Universal Clipboard — Windows Prototype (v0.2.3)
+# Universal Clipboard — Windows Prototype (v0.3.0)
 
-An educational, security-first, modular prototype for Windows-to-Windows local-network plain-text clipboard synchronization, grounded directly in the project's foundational research (*Clipboard Project — Foundational Research and Technical Education*, Dec 8, 2026).
+An educational, security-first, modular prototype for Windows-to-Windows local-network encrypted clipboard synchronization (plain text, HTML/RTF rich text, and lossless PNG/DIB images), grounded directly in the project's foundational research (*Clipboard Project — Foundational Research and Technical Education*, Dec 8, 2026).
 
-> **Verified Platform Scope (v0.2.3)**: Native clipboard monitoring, Windows DPAPI key protection, hardened TLS 1.3 + ChaCha20-Poly1305 sync, background Win32 system tray (`Shell_NotifyIconW`) operation, optional per-user Windows sign-in startup (`HKCU\...\Run` with `--background`), nonintrusive Windows notifications, per-user single-instance enforcement (including restoring hidden tray instances), Windows power/sleep/lock-screen lifecycle recovery, explicit 12-state peer reconnection, multi-NIC mDNS discovery, multi-process IPC, simplified Light/Dark Tkinter frontend, V0.2.1 security audit controls, and standalone PyInstaller executable (`dist/UniversalClipboard.exe`) are **tested and verified on Windows 11 (`x86_64`)**. Physical two-laptop validation awaits execution using [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](docs/PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md). Secondary prototype skeletons for Linux/macOS and mobile compatibility notes remain **untested**.
+> **Verified Platform Scope (v0.3.0)**: Native Win32 multi-format capture & reconstruction (`CF_UNICODETEXT`, `HTML Format`, `Rich Text Format`, `PNG`, `CF_DIBV5`, `CF_DIB`), Windows DPAPI key protection, hardened TLS 1.3 + ChaCha20-Poly1305 AEAD sync with 256 KiB chunked streaming and zlib lossless compression, background Win32 system tray (`Shell_NotifyIconW`) operation, optional per-user Windows sign-in startup (`HKCU\...\Run` with `--background`), per-user single-instance enforcement, Windows power/sleep/lock-screen lifecycle recovery, explicit 12-state peer reconnection, simplified Light/Dark Tkinter frontend, and standalone PyInstaller executable (`dist/UniversalClipboard.exe`) are **tested and verified on Windows 11 (`x86_64`)**. Live third-party desktop app pasting (Microsoft Word/Excel/PowerPoint, Chrome/Edge, Google Docs, Paint, Snipping Tool) and two-laptop physical Wi-Fi validation await user verification using the 25-point checklist in [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](docs/PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md). Secondary prototype skeletons for Linux/macOS and mobile compatibility notes remain **untested**.
 
 ---
 
-## Key Capabilities (v0.2.3)
+## Key Capabilities (v0.3.0)
+
+- **Multi-Format Rich Text & Lossless Image Sync (New in v0.3.0)**:
+  - **Formatted Rich Text (`HTML Format` & `Rich Text Format`)**: Preserves bold, italic, underline, font sizes/colors, hyperlinks, lists, tables, and paragraphs alongside `CF_UNICODETEXT` fallback; strips `<script>`, `<iframe>`, `on*=`, and unsafe URIs, rebuilds exact 10-digit UTF-8 `CF_HTML` byte offsets, validates RTF braces, and scans extracted visible text against sensitive heuristics.
+  - **Lossless Images & Screenshots (`PNG`, `CF_DIBV5`, `CF_DIB`)**: Captures `"PNG"` verbatim when present and losslessly converts `CF_DIBV5`/`CF_DIB` via pure-stdlib [image_codec.py](src/uclip/clipboard/image_codec.py) (`max 16,384×16,384` / `36M` pixels). Publishes `PNG` + `CF_DIBV5` + `CF_DIB` atomically on receive so both modern browsers/editors (with alpha transparency) and classic GDI apps like Paint paste cleanly.
+  - **Lossless Compression & AEAD Chunked Streaming**: Compresses text/HTML/RTF representations (`zlib`, e.g., **`8.61×`** on styled HTML/RTF tables) and automatically splits large encrypted payloads (`<= 16 MiB` raw limit) across AEAD-authenticated **256 KiB** chunks (`clipboard_event_chunk`) with zero temporary disk writes and immediate cleanup on dropped connections.
 
 - **Background Operation, Native System Tray & Autostart (New in v0.2.3)**:
   - **Continuous Background Sync (`hide_to_tray_on_close`)**: Minimizing or clicking `X` hides Universal Clipboard cleanly into the Windows notification area while keeping TLS 1.3 sessions, `AddClipboardFormatListener`, and automatic reconnection live without restarting the sync engine. Double-click the tray icon (or launch the app again) to bring back the main window; use **Exit App** (footer) or **Exit Universal Clipboard** (tray menu) for full termination.
@@ -51,7 +56,7 @@ powershell -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1
 ```
 Output artifacts (ignored by Git, audited for zero bundled secrets):
 - `dist\UniversalClipboard.exe` (`--onefile --windowed`, launches GUI cleanly on double-click; supports `gui --background` for silent tray start)
-- `dist\UniversalClipboard-v0.2.3-win64-portable.zip` (`.exe` + installation, pairing, security & reliability guides)
+- `dist\UniversalClipboard-v0.3.0-win64-portable.zip` (`.exe` + installation, pairing, formats, security & reliability guides)
 
 ---
 
@@ -71,7 +76,7 @@ $env:PYTHONPATH = "$PWD\src"
 ```powershell
 .\.venv\Scripts\pytest.exe tests -v -s -rs
 ```
-Expected result in a standard Windows desktop session: **`39 passed`** (all v0.1–v0.2.2 suites + 3 V0.2.3 background/tray/startup/notification tests). *(Inside restricted sandboxes, `test_windows_win32_clipboard_adapter_live` skips cleanly with `winerror=5`.)*
+Expected result in a standard Windows desktop session: **`43 passed`** (all v0.1–v0.2.3 suites + 4 V0.3 rich-text, lossless PNG/DIB, chunking, security & Win32 live round-trip tests). *(Inside restricted sandboxes, Win32 clipboard write tests skip cleanly with `winerror=5`.)*
 
 ### 3. Run the Self-Contained Dual-Instance Loopback Demo
 ```powershell
@@ -115,7 +120,7 @@ Type `help` in the daemon console for commands (`pair`, `peers`, `inbox`, `apply
   - `config.py`, `logging_setup.py`, `__main__.py`
   - `storage/` — `secret_store.py` (Win32 DPAPI), `trust_store.py`, `settings_store.py`
   - `crypto/` — `identity.py`, `pairing.py`, `e2ee.py`
-  - `clipboard/` — `base.py`, `windows_win32.py`, `virtual.py`, `linux_adapter.py`, `macos_adapter.py`, `factory.py`
+  - `clipboard/` — `base.py`, `windows_win32.py`, `image_codec.py`, `rich_text.py`, `virtual.py`, `linux_adapter.py`, `macos_adapter.py`, `factory.py`
   - `sync/` — `models.py`, `policy.py`, `loop_guard.py`, `engine.py`
   - `discovery/` — `mdns.py`, `network_info.py`
   - `network/` — `framing.py`, `state_machine.py`, `transport.py`
@@ -123,8 +128,9 @@ Type `help` in the daemon console for commands (`pair`, `peers`, `inbox`, `apply
 - **Windows Packaging (`packaging/`)**:
   - `make_icon.py`, `win_entry.py`, `universal_clipboard.spec`, `file_version_info.txt`, `build_windows.ps1`, `assets/uclip.ico`
 - **Automated Tests (`tests/`)**:
-  - `test_crypto_and_storage.py`, `test_sync_engine.py`, `test_network_and_e2e.py`, `test_multiprocess_ipc.py`, `test_gui_v011.py`, `test_v02_networking_and_packaging.py`, `test_security_audit_v021.py`, `test_reliability_v022.py`, `test_background_tray_v023.py`
+  - `test_crypto_and_storage.py`, `test_sync_engine.py`, `test_network_and_e2e.py`, `test_multiprocess_ipc.py`, `test_gui_v011.py`, `test_v02_networking_and_packaging.py`, `test_security_audit_v021.py`, `test_reliability_v022.py`, `test_background_tray_v023.py`, `test_multiformat_v030.py`
 - **Deliverable Documentation (`docs/`)**:
+  - [CLIPBOARD_FORMATS_AND_COMPATIBILITY.md](docs/CLIPBOARD_FORMATS_AND_COMPATIBILITY.md) — Supported formats, PNG<->DIB & CF_HTML internals, delayed rendering notes & app compatibility matrix
   - [RELIABILITY_ENGINEERING.md](docs/RELIABILITY_ENGINEERING.md) — Educational guide & Mermaid diagrams for single-instance mutexes, Win32 power/lock hooks, 12-state lifecycle, jittered backoff & 3-node loop freedom
   - [MASTER_FEATURE_BACKLOG.md](docs/MASTER_FEATURE_BACKLOG.md) — Persistent catalog across all long-term desktop, rich-content, security & cross-platform areas
   - [SECURITY_ARCHITECTURE.md](docs/SECURITY_ARCHITECTURE.md) — Complete educational security guide + Mermaid diagrams for trust, pairing, TLS 1.3 + AEAD & revocation

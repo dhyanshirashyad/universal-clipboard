@@ -5,7 +5,17 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
+import hashlib
 from typing import Callable
+
+
+class ClipboardFormatKind(str, Enum):
+    """Canonical cross-platform representation identifiers synced in V0.3."""
+
+    PLAIN_TEXT = "text/plain"
+    HTML = "text/html"
+    RTF = "application/rtf"
+    IMAGE_PNG = "image/png"
 
 
 class ClipboardReadStatus(str, Enum):
@@ -21,8 +31,32 @@ class ClipboardReadStatus(str, Enum):
 
 
 @dataclass(frozen=True, slots=True)
+class ClipboardRepresentation:
+    """One encoded representation captured from or written to the OS clipboard."""
+
+    format_id: str
+    data: bytes
+    width: int = 0
+    height: int = 0
+    has_alpha: bool = False
+
+
+def compute_bundle_sha256(representations: tuple[ClipboardRepresentation, ...]) -> str:
+    """Deterministic SHA-256 over ordered representations (matches plain UTF-8 sha256 for plain-only)."""
+    if len(representations) == 1 and representations[0].format_id == ClipboardFormatKind.PLAIN_TEXT.value:
+        return hashlib.sha256(representations[0].data).hexdigest()
+    h = hashlib.sha256()
+    for rep in sorted(representations, key=lambda r: r.format_id):
+        rep_hash = hashlib.sha256(rep.data).hexdigest().encode("ascii")
+        h.update(f"{rep.format_id}:{len(rep.data)}:".encode("utf-8"))
+        h.update(rep_hash)
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
 class ClipboardReadResult:
-    """Result of inspecting the local OS (or virtual) clipboard."""
+    """Result of inspecting plain text on the local OS (or virtual) clipboard."""
 
     status: ClipboardReadStatus
     sequence_number: int
@@ -35,8 +69,36 @@ class ClipboardReadResult:
 
 
 @dataclass(frozen=True, slots=True)
+class ClipboardBundleReadResult:
+    """Result of capturing all supported representations from one OS clipboard snapshot."""
+
+    status: ClipboardReadStatus
+    sequence_number: int
+    representations: tuple[ClipboardRepresentation, ...] = ()
+    available_format_names: tuple[str, ...] = ()
+    detail: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.status == ClipboardReadStatus.OK and len(self.representations) > 0
+
+    @property
+    def plain_text(self) -> str | None:
+        for rep in self.representations:
+            if rep.format_id == ClipboardFormatKind.PLAIN_TEXT.value:
+                return rep.data.decode("utf-8", errors="replace")
+        return None
+
+    @property
+    def bundle_sha256(self) -> str:
+        if not self.representations:
+            return hashlib.sha256(b"").hexdigest()
+        return compute_bundle_sha256(self.representations)
+
+
+@dataclass(frozen=True, slots=True)
 class ClipboardWriteResult:
-    """Result of writing text to the local OS (or virtual) clipboard."""
+    """Result of writing content to the local OS (or virtual) clipboard."""
 
     success: bool
     sequence_number: int
@@ -53,6 +115,7 @@ class AdapterCapabilities:
     supports_privacy_markers: bool
     verified_in_current_env: bool
     notes: str = ""
+    supported_formats: tuple[str, ...] = (ClipboardFormatKind.PLAIN_TEXT.value,)
 
 
 ClipboardChangeCallback = Callable[[int], None]
@@ -84,3 +147,35 @@ class ClipboardAdapter(ABC):
     @abstractmethod
     def write_text(self, text: str) -> ClipboardWriteResult:
         """Write UTF-8/Unicode plain text to the clipboard and return new sequence_number."""
+
+    def read_bundle(self) -> ClipboardBundleReadResult:
+        """Capture all supported formats; default delegates to `read_text()` for plain adapters."""
+        res = self.read_text()
+        if not res.ok or res.text is None:
+            return ClipboardBundleReadResult(
+                status=res.status,
+                sequence_number=res.sequence_number,
+                detail=res.detail,
+            )
+        return ClipboardBundleReadResult(
+            status=ClipboardReadStatus.OK,
+            sequence_number=res.sequence_number,
+            representations=(
+                ClipboardRepresentation(
+                    format_id=ClipboardFormatKind.PLAIN_TEXT.value,
+                    data=res.text.encode("utf-8"),
+                ),
+            ),
+            available_format_names=("CF_UNICODETEXT",),
+        )
+
+    def write_bundle(self, representations: tuple[ClipboardRepresentation, ...]) -> ClipboardWriteResult:
+        """Write multi-format representations; default falls back cleanly to plain text."""
+        for rep in representations:
+            if rep.format_id == ClipboardFormatKind.PLAIN_TEXT.value:
+                return self.write_text(rep.data.decode("utf-8", errors="replace"))
+        return ClipboardWriteResult(
+            success=False,
+            sequence_number=self.get_sequence_number(),
+            detail="Adapter supports plain text only and payload contains no plain text fallback",
+        )

@@ -10,9 +10,14 @@ import threading
 import time
 from typing import Callable
 
-from uclip.clipboard.base import ClipboardAdapter, ClipboardReadStatus
+from uclip.clipboard.base import (
+    ClipboardAdapter,
+    ClipboardFormatKind,
+    ClipboardReadStatus,
+    ClipboardRepresentation,
+)
 from uclip.config import AppConfig
-from uclip.logging_setup import summarize_text_redacted
+from uclip.logging_setup import summarize_event_redacted, summarize_text_redacted
 from uclip.sync.loop_guard import LoopGuard
 from uclip.sync.models import ClipboardEvent, EventOutcome, InboxItem, SyncReceipt
 from uclip.sync.policy import SharingPolicy
@@ -31,6 +36,8 @@ class SyncStats:
     remote_held_in_inbox: int = 0
     remote_dedup_hits: int = 0
     remote_rejected: int = 0
+    rich_events_synced: int = 0
+    image_events_synced: int = 0
     last_local_apply_latency_ms: float | None = None
     last_receipt_rtt_ms: float | None = None
     last_receipt_peer_id: str | None = None
@@ -128,30 +135,39 @@ class SyncEngine:
                 )
                 return None
 
-        read_res = self.clipboard.read_text()
-        if read_res.status == ClipboardReadStatus.SENSITIVE_EXCLUDED:
+        bundle = self.clipboard.read_bundle()
+        if bundle.status == ClipboardReadStatus.SENSITIVE_EXCLUDED:
             with self._lock:
                 self.stats.suppressed_sensitive_os += 1
             self.logger.info(
                 "Stage 2 Retrieve: skipped OS-marked sensitive clipboard (%s)",
-                read_res.detail,
+                bundle.detail,
                 extra={"stage": "retrieve"},
             )
             self._notify_state_change()
             return None
 
-        if not read_res.ok or read_res.text is None:
+        if not bundle.ok or not bundle.representations:
             self.logger.debug(
                 "Stage 2 Retrieve: skipped clipboard (%s: %s)",
-                read_res.status.value,
-                read_res.detail,
+                bundle.status.value,
+                bundle.detail,
                 extra={"stage": "retrieve"},
             )
             return None
 
-        seq = read_res.sequence_number if observed_seq is None else observed_seq
-        raw_bytes = read_res.text.encode("utf-8")
-        content_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        seq = bundle.sequence_number if observed_seq is None else observed_seq
+        content_sha256 = bundle.bundle_sha256
+        plain_fallback = bundle.plain_text
+        if plain_fallback is not None and len(bundle.representations) == 1:
+            log_summary = summarize_text_redacted(plain_fallback, redact=self.config.redact_clipboard_in_logs)
+        else:
+            log_summary = summarize_event_redacted(
+                format_ids=tuple(r.format_id for r in bundle.representations),
+                total_bytes=sum(len(r.data) for r in bundle.representations),
+                sha256_hex=content_sha256,
+                redact=self.config.redact_clipboard_in_logs,
+            )
 
         if self.loop_guard.is_own_write_echo(seq, content_sha256):
             with self._lock:
@@ -159,7 +175,7 @@ class SyncEngine:
             self.logger.debug(
                 "Stage 1/LoopGuard: suppressed own-write echo seq=%s %s",
                 seq,
-                summarize_text_redacted(read_res.text, redact=self.config.redact_clipboard_in_logs),
+                log_summary,
                 extra={"stage": "loop_guard"},
             )
             return None
@@ -169,24 +185,25 @@ class SyncEngine:
                 self.stats.suppressed_duplicates += 1
             self.logger.debug(
                 "Stage 3 Dedup: suppressed rapid duplicate capture %s",
-                summarize_text_redacted(read_res.text, redact=self.config.redact_clipboard_in_logs),
+                log_summary,
                 extra={"stage": "dedup"},
             )
             return None
 
-        decision = self.policy.evaluate_outgoing(read_res.text)
+        decision = self.policy.evaluate_outgoing_bundle(bundle)
         if not decision.allowed:
             with self._lock:
                 self.stats.suppressed_policy += 1
             self.logger.info(
                 "Stage 4 Policy: blocked outgoing capture (%s) %s",
                 decision.reason,
-                summarize_text_redacted(read_res.text, redact=self.config.redact_clipboard_in_logs),
+                log_summary,
                 extra={"stage": "policy"},
             )
             self._notify_state_change()
             return None
 
+        fmt_ids = {r.format_id for r in bundle.representations}
         with self._lock:
             self._lamport_clock += 1
             self._origin_seq += 1
@@ -195,13 +212,20 @@ class SyncEngine:
             self._last_local_copy_monotonic = time.monotonic()
             self._last_local_copy_lamport = clock
             self.stats.local_events_emitted += 1
+            if ClipboardFormatKind.IMAGE_PNG.value in fmt_ids:
+                self.stats.image_events_synced += 1
+            elif (
+                ClipboardFormatKind.HTML.value in fmt_ids
+                or ClipboardFormatKind.RTF.value in fmt_ids
+            ):
+                self.stats.rich_events_synced += 1
 
-        event = ClipboardEvent.create_text(
+        event = ClipboardEvent.create_bundle(
             origin_device_id=self.device_id,
             origin_device_name=self.device_name,
             lamport_clock=clock,
             origin_seq=origin_seq,
-            text=read_res.text,
+            representations=bundle.representations,
             ttl_seconds=self.config.default_ttl_seconds,
         )
         self.logger.info(
@@ -209,7 +233,7 @@ class SyncEngine:
             event.event_id[:8],
             event.lamport_clock,
             seq,
-            summarize_text_redacted(event.text, redact=self.config.redact_clipboard_in_logs),
+            log_summary,
             extra={"stage": "capture"},
         )
         if self._on_outgoing_event is not None:
@@ -393,16 +417,26 @@ class SyncEngine:
                     "Stage 7/10 Reconcile: held event=%s in Inbox (%s) %s",
                     event.event_id[:8],
                     hold_reason,
-                    summarize_text_redacted(event.text, redact=self.config.redact_clipboard_in_logs),
+                    summarize_event_redacted(
+                        format_ids=event.format_ids(),
+                        total_bytes=event.byte_length,
+                        sha256_hex=event.content_sha256,
+                        summary_label=event.display_summary(),
+                        redact=self.config.redact_clipboard_in_logs,
+                    ),
                     extra={"stage": "reconcile"},
                 )
                 self._notify_state_change()
                 return receipt
 
-        # Stage 10: Apply to OS clipboard with own-write provenance registered BEFORE write.
-        write_ok, write_detail = self._apply_with_loop_guard(event.text, event.content_sha256)
+        # Stage 10: Apply all representations to OS clipboard with own-write provenance registered BEFORE write.
+        write_ok, write_detail = self._apply_with_loop_guard(
+            event.effective_representations(),
+            event.content_sha256,
+        )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
+        fmt_ids = set(event.format_ids())
         with self._lock:
             if write_ok:
                 self._last_remote_order_by_origin[event.origin_device_id] = (
@@ -412,6 +446,13 @@ class SyncEngine:
                 )
                 self.stats.remote_applied_to_os += 1
                 self.stats.last_local_apply_latency_ms = elapsed_ms
+                if ClipboardFormatKind.IMAGE_PNG.value in fmt_ids:
+                    self.stats.image_events_synced += 1
+                elif (
+                    ClipboardFormatKind.HTML.value in fmt_ids
+                    or ClipboardFormatKind.RTF.value in fmt_ids
+                ):
+                    self.stats.rich_events_synced += 1
                 outcome = EventOutcome.APPLIED_TO_OS
                 reason = "applied"
             else:
@@ -435,12 +476,23 @@ class SyncEngine:
             reason=reason,
         )
         self.loop_guard.record_processed_receipt(event.origin_device_id, receipt)
+        log_msg = (
+            summarize_text_redacted(event.text, redact=self.config.redact_clipboard_in_logs)
+            if not event.representations or event.format_ids() == (ClipboardFormatKind.PLAIN_TEXT.value,)
+            else summarize_event_redacted(
+                format_ids=event.format_ids(),
+                total_bytes=event.byte_length,
+                sha256_hex=event.content_sha256,
+                summary_label=event.display_summary(),
+                redact=self.config.redact_clipboard_in_logs,
+            )
+        )
         self.logger.info(
             "Stage 10 Apply: event=%s outcome=%s (%.2f ms) %s",
             event.event_id[:8],
             outcome.value,
             elapsed_ms,
-            summarize_text_redacted(event.text, redact=self.config.redact_clipboard_in_logs),
+            log_msg,
             extra={"stage": "apply"},
         )
         self._notify_state_change()
@@ -457,7 +509,10 @@ class SyncEngine:
         if target is None:
             return False
 
-        ok, detail = self._apply_with_loop_guard(target.event.text, target.event.content_sha256)
+        ok, detail = self._apply_with_loop_guard(
+            target.event.effective_representations(),
+            target.event.content_sha256,
+        )
         with self._lock:
             if ok:
                 target.applied_manually = True
@@ -505,13 +560,17 @@ class SyncEngine:
             self._notify_state_change()
         return count
 
-    def _apply_with_loop_guard(self, text: str, content_sha256: str) -> tuple[bool, str]:
+    def _apply_with_loop_guard(
+        self,
+        representations: tuple[ClipboardRepresentation, ...],
+        content_sha256: str,
+    ) -> tuple[bool, str]:
         self.loop_guard.begin_own_write(content_sha256)
         seq_after: int | None = None
         success = False
         detail = ""
         try:
-            res = self.clipboard.write_text(text)
+            res = self.clipboard.write_bundle(representations)
             success = res.success
             seq_after = res.sequence_number
             detail = res.detail

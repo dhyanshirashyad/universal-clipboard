@@ -15,8 +15,10 @@ from dataclasses import dataclass
 import re
 import time
 
+from uclip.clipboard.base import ClipboardBundleReadResult, ClipboardFormatKind
+from uclip.clipboard.rich_text import extract_policy_inspection_text
 from uclip.config import AppConfig
-from uclip.sync.models import ClipboardEvent
+from uclip.sync.models import BUNDLE_CONTENT_TYPE, TEXT_CONTENT_TYPE, ClipboardEvent
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +61,57 @@ class SharingPolicy:
                     return PolicyDecision(False, f"sensitive_heuristic:{label}")
         return PolicyDecision(True, "ok")
 
+    def evaluate_outgoing_bundle(self, bundle: ClipboardBundleReadResult) -> PolicyDecision:
+        if not self._config.sync_enabled:
+            return PolicyDecision(False, "sync_paused")
+        if not self._config.send_enabled:
+            return PolicyDecision(False, "send_disabled")
+        if not bundle.representations:
+            return PolicyDecision(False, "empty_clipboard")
+
+        total_bytes = sum(len(rep.data) for rep in bundle.representations)
+        if total_bytes <= 0:
+            return PolicyDecision(False, "empty_clipboard")
+
+        # Preserve strict max_text_bytes when clipboard contains only plain text;
+        # use max_clipboard_payload_bytes for rich-text and image payloads.
+        if (
+            len(bundle.representations) == 1
+            and bundle.representations[0].format_id == ClipboardFormatKind.PLAIN_TEXT.value
+        ):
+            if total_bytes > self._config.max_text_bytes:
+                return PolicyDecision(
+                    False,
+                    f"exceeds_max_text_bytes ({total_bytes} > {self._config.max_text_bytes})",
+                )
+        elif total_bytes > self._config.max_clipboard_payload_bytes:
+            return PolicyDecision(
+                False,
+                f"exceeds_max_clipboard_payload_bytes ({total_bytes} > {self._config.max_clipboard_payload_bytes})",
+            )
+
+        if self._config.sensitive_pattern_filter:
+            plain_t: str | None = None
+            html_b: bytes | None = None
+            rtf_b: bytes | None = None
+            for rep in bundle.representations:
+                if rep.format_id == ClipboardFormatKind.PLAIN_TEXT.value:
+                    plain_t = rep.data.decode("utf-8", errors="replace")
+                elif rep.format_id == ClipboardFormatKind.HTML.value:
+                    html_b = rep.data
+                elif rep.format_id == ClipboardFormatKind.RTF.value:
+                    rtf_b = rep.data
+            inspectable = extract_policy_inspection_text(
+                plain_text=plain_t,
+                cf_html_bytes=html_b,
+                rtf_bytes=rtf_b,
+            )
+            if inspectable:
+                for label, pattern in _SENSITIVE_PATTERNS:
+                    if pattern.search(inspectable):
+                        return PolicyDecision(False, f"sensitive_heuristic:{label}")
+        return PolicyDecision(True, "ok")
+
     def evaluate_incoming(
         self,
         event: ClipboardEvent,
@@ -69,9 +122,13 @@ class SharingPolicy:
             return PolicyDecision(False, "sync_paused")
         if not self._config.receive_enabled:
             return PolicyDecision(False, "receive_disabled")
-        if event.content_type != "text/plain;charset=utf-8":
+        if event.content_type == TEXT_CONTENT_TYPE:
+            max_allowed = self._config.max_text_bytes
+        elif event.content_type == BUNDLE_CONTENT_TYPE:
+            max_allowed = self._config.max_clipboard_payload_bytes
+        else:
             return PolicyDecision(False, f"unsupported_content_type:{event.content_type}")
-        if event.byte_length <= 0 or event.byte_length > self._config.max_text_bytes:
+        if event.byte_length <= 0 or event.byte_length > max_allowed:
             return PolicyDecision(False, f"invalid_byte_length:{event.byte_length}")
 
         current_ms = int(time.time() * 1000) if now_ms is None else now_ms

@@ -8,6 +8,7 @@ from collections import deque
 from dataclasses import dataclass, field
 import hashlib
 import hmac
+import json
 import logging
 import secrets
 import socket
@@ -80,6 +81,19 @@ def _sync_auth_signature_payload(
 
 
 @dataclass(slots=True)
+class _PendingChunkAssembly:
+    total_chunks: int
+    total_wire_bytes: int
+    wire_sha256: str
+    origin_device_id: str
+    lamport_clock: int
+    created_at_ms: int
+    ttl_seconds: int
+    chunks: dict[int, bytes] = field(default_factory=dict)
+    bytes_buffered: int = 0
+
+
+@dataclass(slots=True)
 class PeerSessionInfo:
     device_id: str
     device_name: str
@@ -125,6 +139,7 @@ class ActivePeerSession:
 
         self._outbound_queue: asyncio.Queue[ClipboardEvent | None] = asyncio.Queue(maxsize=64)
         self._pending_sent_times: dict[str, float] = {}
+        self._pending_chunks: dict[str, _PendingChunkAssembly] = {}
         self._last_rx_monotonic = time.monotonic()
         self._last_ping_sent_monotonic: float | None = None
         self.last_rtt_ms: float | None = None
@@ -166,6 +181,7 @@ class ActivePeerSession:
         if self._closed:
             return
         self._closed = True
+        self._pending_chunks.clear()
         try:
             self._outbound_queue.put_nowait(None)
         except asyncio.QueueFull:
@@ -221,23 +237,62 @@ class ActivePeerSession:
                         oldest = next(iter(self._pending_sent_times))
                         self._pending_sent_times.pop(oldest, None)
                 self._pending_sent_times[item.event_id] = time.perf_counter()
-                envelope = self.cipher.encrypt_json(
-                    msg_type="clipboard_event",
-                    event_id=item.event_id,
-                    origin_device_id=item.origin_device_id,
-                    lamport_clock=item.lamport_clock,
-                    origin_seq=item.origin_seq,
-                    created_at_ms=item.created_at_ms,
-                    ttl_seconds=item.ttl_seconds,
-                    payload=item.to_payload_dict(),
-                )
-                await self._send_raw({"type": "clipboard_event", "envelope": envelope.to_dict()})
-                self.logger.info(
-                    "Stage 5-6 Transmit: sent encrypted event=%s -> %s",
-                    item.event_id[:8],
-                    self.peer.short_id,
-                    extra={"stage": "transmit"},
-                )
+                payload_dict = item.to_payload_dict(enable_compression=self.config.enable_compression)
+                raw_json = json.dumps(payload_dict, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                chunk_size = max(1024, self.config.chunk_size_bytes)
+                # Leave comfortable margin under max_frame_bytes for AEAD + base64 JSON envelope overhead.
+                single_frame_threshold = min(chunk_size, max(65_536, self.config.max_frame_bytes // 2))
+
+                if len(raw_json) <= single_frame_threshold:
+                    envelope = self.cipher.encrypt_json(
+                        msg_type="clipboard_event",
+                        event_id=item.event_id,
+                        origin_device_id=item.origin_device_id,
+                        lamport_clock=item.lamport_clock,
+                        origin_seq=item.origin_seq,
+                        created_at_ms=item.created_at_ms,
+                        ttl_seconds=item.ttl_seconds,
+                        payload=payload_dict,
+                    )
+                    await self._send_raw({"type": "clipboard_event", "envelope": envelope.to_dict()})
+                    self.logger.info(
+                        "Stage 5-6 Transmit: sent encrypted event=%s -> %s",
+                        item.event_id[:8],
+                        self.peer.short_id,
+                        extra={"stage": "transmit"},
+                    )
+                else:
+                    total_chunks = (len(raw_json) + chunk_size - 1) // chunk_size
+                    wire_sha = hashlib.sha256(raw_json).hexdigest()
+                    for chunk_idx in range(total_chunks):
+                        chunk_slice = raw_json[chunk_idx * chunk_size : (chunk_idx + 1) * chunk_size]
+                        chunk_env = self.cipher.encrypt_json(
+                            msg_type="clipboard_event_chunk",
+                            event_id=item.event_id,
+                            origin_device_id=item.origin_device_id,
+                            lamport_clock=item.lamport_clock,
+                            origin_seq=item.origin_seq,
+                            created_at_ms=item.created_at_ms,
+                            ttl_seconds=item.ttl_seconds,
+                            payload={
+                                "event_id": item.event_id,
+                                "chunk_index": chunk_idx,
+                                "total_chunks": total_chunks,
+                                "total_wire_bytes": len(raw_json),
+                                "wire_sha256": wire_sha,
+                                "chunk_b64": base64.b64encode(chunk_slice).decode("ascii"),
+                            },
+                        )
+                        await self._send_raw({"type": "clipboard_event_chunk", "envelope": chunk_env.to_dict()})
+                        await asyncio.sleep(0)
+                    self.logger.info(
+                        "Stage 5-6 Transmit: sent encrypted chunked event=%s (%d chunks, %dB) -> %s",
+                        item.event_id[:8],
+                        total_chunks,
+                        len(raw_json),
+                        self.peer.short_id,
+                        extra={"stage": "transmit"},
+                    )
         except (asyncio.CancelledError, EOFError, ConnectionError, OSError, FrameError):
             pass
         finally:
@@ -265,6 +320,10 @@ class ActivePeerSession:
 
                 if mtype == "clipboard_event":
                     await self._handle_encrypted_event(msg)
+                    continue
+
+                if mtype == "clipboard_event_chunk":
+                    await self._handle_encrypted_event_chunk(msg)
                     continue
 
                 if mtype == "clipboard_receipt":
@@ -298,15 +357,11 @@ class ActivePeerSession:
             if env.origin_device_id != self.peer.device_id:
                 raise CipherError("Envelope origin_device_id spoofing mismatch")
             payload = self.cipher.decrypt_json(env)
-            event = ClipboardEvent.from_payload_dict(payload)
-            if (
-                event.event_id != env.event_id
-                or event.origin_device_id != env.origin_device_id
-                or event.lamport_clock != env.lamport_clock
-                or event.created_at_ms != env.created_at_ms
-                or event.ttl_seconds != env.ttl_seconds
-            ):
-                raise CipherError("Inner ClipboardEvent metadata disagrees with authenticated AAD")
+            event = ClipboardEvent.from_payload_dict(
+                payload,
+                max_payload_bytes=self.config.max_clipboard_payload_bytes,
+            )
+            await self._deliver_verified_event(env, event)
         except (CipherError, ValueError) as exc:
             self.logger.warning(
                 "Stage 9 Security: rejected tampered/invalid event from %s (%s)",
@@ -315,6 +370,16 @@ class ActivePeerSession:
                 extra={"stage": "security"},
             )
             return
+
+    async def _deliver_verified_event(self, env: EncryptedEnvelope, event: ClipboardEvent) -> None:
+        if (
+            event.event_id != env.event_id
+            or event.origin_device_id != env.origin_device_id
+            or event.lamport_clock != env.lamport_clock
+            or event.created_at_ms != env.created_at_ms
+            or event.ttl_seconds != env.ttl_seconds
+        ):
+            raise CipherError("Inner ClipboardEvent metadata disagrees with authenticated AAD")
 
         receipt = await self._on_remote_event(event, self.peer)
         receipt_env = self.cipher.encrypt_json(
@@ -328,6 +393,104 @@ class ActivePeerSession:
             payload=receipt.to_payload_dict(),
         )
         await self._send_raw({"type": "clipboard_receipt", "envelope": receipt_env.to_dict()})
+
+    async def _handle_encrypted_event_chunk(self, msg: dict[str, Any]) -> None:
+        raw_env = msg.get("envelope")
+        if not isinstance(raw_env, dict):
+            return
+        max_wire_bytes = self.config.max_clipboard_payload_bytes * 2 + 65_536
+        try:
+            env = EncryptedEnvelope.from_dict(raw_env)
+            if env.msg_type != "clipboard_event_chunk":
+                raise CipherError("Unexpected chunk envelope msg_type")
+            if env.origin_device_id != self.peer.device_id:
+                raise CipherError("Envelope origin_device_id spoofing mismatch")
+            payload = self.cipher.decrypt_json(env)
+
+            event_id = str(payload.get("event_id", ""))
+            chunk_idx = payload.get("chunk_index")
+            total_chunks = payload.get("total_chunks")
+            total_wire_bytes = payload.get("total_wire_bytes")
+            wire_sha256 = str(payload.get("wire_sha256", ""))
+            chunk_b64 = payload.get("chunk_b64")
+            if event_id != env.event_id:
+                raise CipherError("Chunk event_id mismatch with AAD")
+            if (
+                not isinstance(chunk_idx, int)
+                or not isinstance(total_chunks, int)
+                or not isinstance(total_wire_bytes, int)
+                or not isinstance(chunk_b64, str)
+            ):
+                raise ValueError("Invalid chunk header types")
+            if total_chunks < 2 or total_chunks > 512 or chunk_idx < 0 or chunk_idx >= total_chunks:
+                raise ValueError(f"Chunk index {chunk_idx}/{total_chunks} out of bounds")
+            if total_wire_bytes <= 0 or total_wire_bytes > max_wire_bytes:
+                raise ValueError(f"Chunk total_wire_bytes {total_wire_bytes} exceeds cap")
+
+            chunk_bytes = base64.b64decode(chunk_b64.encode("ascii"), validate=True)
+            total_buffered = sum(a.bytes_buffered for a in self._pending_chunks.values())
+            if total_buffered + len(chunk_bytes) > self.config.max_pending_reassembly_bytes:
+                self._pending_chunks.clear()
+                raise ValueError("Pending chunk reassembly budget exceeded; cleared buffers")
+
+            asm = self._pending_chunks.get(event_id)
+            if asm is None:
+                if len(self._pending_chunks) >= 8:
+                    oldest_id = next(iter(self._pending_chunks))
+                    self._pending_chunks.pop(oldest_id, None)
+                asm = _PendingChunkAssembly(
+                    total_chunks=total_chunks,
+                    total_wire_bytes=total_wire_bytes,
+                    wire_sha256=wire_sha256,
+                    origin_device_id=env.origin_device_id,
+                    lamport_clock=env.lamport_clock,
+                    created_at_ms=env.created_at_ms,
+                    ttl_seconds=env.ttl_seconds,
+                )
+                self._pending_chunks[event_id] = asm
+            else:
+                if (
+                    asm.total_chunks != total_chunks
+                    or asm.total_wire_bytes != total_wire_bytes
+                    or asm.wire_sha256 != wire_sha256
+                    or chunk_idx in asm.chunks
+                ):
+                    self._pending_chunks.pop(event_id, None)
+                    raise ValueError("Inconsistent or duplicate chunk metadata")
+
+            if asm.bytes_buffered + len(chunk_bytes) > asm.total_wire_bytes:
+                self._pending_chunks.pop(event_id, None)
+                raise ValueError("Accumulated chunk bytes exceed declared total_wire_bytes")
+
+            asm.chunks[chunk_idx] = chunk_bytes
+            asm.bytes_buffered += len(chunk_bytes)
+
+            if len(asm.chunks) < asm.total_chunks:
+                return
+
+            self._pending_chunks.pop(event_id, None)
+            full_wire = b"".join(asm.chunks[i] for i in range(asm.total_chunks))
+            if len(full_wire) != asm.total_wire_bytes:
+                raise ValueError("Reassembled wire length mismatch")
+            if hashlib.sha256(full_wire).hexdigest() != asm.wire_sha256:
+                raise ValueError("Reassembled wire SHA-256 mismatch")
+
+            full_payload = json.loads(full_wire.decode("utf-8"))
+            if not isinstance(full_payload, dict):
+                raise ValueError("Reassembled chunk payload must be JSON object")
+            event = ClipboardEvent.from_payload_dict(
+                full_payload,
+                max_payload_bytes=self.config.max_clipboard_payload_bytes,
+            )
+            await self._deliver_verified_event(env, event)
+        except (CipherError, ValueError) as exc:
+            self.logger.warning(
+                "Stage 9 Security: rejected invalid chunked event from %s (%s)",
+                self.peer.short_id,
+                exc,
+                extra={"stage": "security"},
+            )
+            return
 
     async def _handle_encrypted_receipt(self, msg: dict[str, Any]) -> None:
         raw_env = msg.get("envelope")
