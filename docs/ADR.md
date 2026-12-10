@@ -215,3 +215,35 @@ Every major architectural decision for **Universal Clipboard v0.1** is documente
    - *Pros*: Zero new PyPI packages, crisp ClearType rendering via Win32 DPI awareness (`SetProcessDpiAwareness`), instant startup, Light + Dark theme support, strict MVC boundary (`controller.py` never imports `tkinter`).
    - *Cons*: Sharp rectangular button/card borders under stock `ttk`/`tk` compared to SwiftUI/WinUI 3; complex custom animations or native acrylic backdrops are out of scope.
 6. **How it affects future development**: Because all business state flows strictly through `ApplicationController` (`AppStatusSnapshot` + typed methods), a future WinUI 3, SwiftUI, Jetpack Compose, or Tauri UI can drop in without altering `sync/`, `crypto/`, `network/`, or `storage/`.
+
+---
+
+## ADR-15 (v0.2.0): Windows Standalone Packaging Strategy
+
+1. **What was selected**: **PyInstaller `--onefile --windowed`** executable (`UniversalClipboard.exe`) built reproducibly via [packaging/universal_clipboard.spec](file:///C:/Users/dshir/.gemini/antigravity/scratch/universal-clipboard/packaging/universal_clipboard.spec) and [packaging/build_windows.ps1](file:///C:/Users/dshir/.gemini/antigravity/scratch/universal-clipboard/packaging/build_windows.ps1), storing per-user runtime state in `%LOCALAPPDATA%\UniversalClipboard\default`.
+2. **How it works**: Bootloader unpacks bundled Python 3.13 + `cryptography` + `zeroconf` + `ifaddr` + `uclip` + `uclip.ico` into a transient runtime dir, calls `packaging/win_entry.py` (enabling Win32 DPI awareness), and launches `uclip gui` directly when invoked with zero CLI arguments. Private keys (`device_ed25519_pkcs8.dpapi`) and paired peer secrets (`trusted_peers.dpapi`) are generated exclusively on first run on each machine and are never bundled into `dist/`.
+3. **Why selected**: Simplifies physical multi-PC testing — copying a single `UniversalClipboard.exe` file works immediately on any compatible Windows 10/11 machine without Python, Git, Antigravity, or Inno Setup admin prompts.
+4. **Alternatives considered**:
+   - *PyInstaller `--onedir` portable folder*: slightly faster cold boot (~0.3s vs ~1.5s), requires zipping/moving a multi-hundred-file folder instead of a single file.
+   - *Inno Setup / MSIX installer*: best for signed v1.0 consumer rollout (shortcuts, Add/Remove Programs, firewall rule registration during UAC install), premature before physical two-PC testing and Authenticode signing.
+5. **Advantages and disadvantages**:
+   - *Pros*: Single-file transfer (`16.74 MB`), zero prerequisites, zero registry footprint, per-user AppData isolation, automated credential-hygiene verification in build script.
+   - *Cons*: Unsigned `--onefile` executables can trigger Microsoft Defender SmartScreen prompts on first launch; cold startup decompresses payload in `%TEMP%`.
+6. **How it affects future development**: The same `.spec` pipeline can emit `--onedir` inside a signed Inno Setup / MSIX installer in v1.0 once an Authenticode code-signing workflow is added.
+
+---
+
+## ADR-16 (v0.2.0): Session Lamport Alignment & Multi-NIC LAN Selection
+
+1. **What was selected**:
+   - Symmetric Lamport floor exchange inside the encrypted **`sync_ready`** handshake plus **per-origin causal ordering** (`_last_remote_order_by_origin`) replacing global local-copy pollution of `_last_applied_order`.
+   - `ifaddr`-based **LAN interface ranking & subnet matching** (`src/uclip/discovery/network_info.py`) paired with deterministic port **`47831`** (ephemeral fallback on collision) and read-only `netsh` Windows Firewall profile diagnostics.
+2. **How it works**: Unshared local pre-pairing copies still set `_last_local_copy_monotonic` so simultaneous copies within `3.0s` trigger `fresh_local_copy_protected`, but no longer poison `_last_applied_order` against a newly paired or restarted peer (`stale_relative_to_newer_clipboard`). During every `sync_ready` proof, peers align `L = max(L, L_peer)`, and restarting peers cleanly reset their per-origin stale cursor. For networking, mDNS advertisements and peer resolution strip APIPA `169.254.*` addresses and rank physical Wi-Fi/Ethernet subnets above WSL/Hyper-V/VPN tunnels.
+3. **Why selected**: Eliminates two primary blockers observed on physical multi-adapter Windows 11 machines: (a) legitimate post-pairing/post-restart copies being marked `stale_relative_to_newer_clipboard`, and (b) Windows VirtualBox/WSL/`169.254.*` interfaces eclipsing real `192.168.*` Wi-Fi IPs.
+4. **Alternatives considered**:
+   - *Removing `out_of_order_stale` entirely*: weakens protection against out-of-order delayed deliveries from a single peer within an active session.
+   - *Binding a single Wi-Fi IP instead of `0.0.0.0`*: breaks when a user switches Wi-Fi SSIDs or uses loopback testing alongside LAN.
+5. **Advantages and disadvantages**:
+   - *Pros*: First copy after pairing and post-restart copies always sync reliably while keeping 3-second concurrent local protection intact; automatic recovery across DHCP IP changes and Windows sleep/wake.
+   - *Cons*: If two PCs exchange a copy simultaneously *before* pairing while sharing no causal history and outside 3s, last-arriving wins; public Wi-Fi profiles still require user approval in Windows Settings/Firewall.
+6. **How it affects future development**: Provides clean telemetry (`NetworkDiagnostics`) for a future v0.3 tray indicator and NAT-traversal diagnostics.

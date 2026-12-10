@@ -1,0 +1,3 @@
+# Build-only tooling (not required on target computers running UniversalClipboard.exe)
+-r requirements.txt
+pyinstaller>=6.0,<7.0

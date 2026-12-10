@@ -65,7 +65,7 @@ class SyncEngine:
         self._origin_seq = 0
         self._last_local_copy_monotonic: float = 0.0
         self._last_local_copy_lamport: int = 0
-        self._last_applied_order: tuple[int, str, str] | None = None
+        self._last_remote_order_by_origin: dict[str, tuple[int, int, str]] = {}
 
         self._inbox: deque[InboxItem] = deque(maxlen=config.inbox_max_items)
         self.stats = SyncStats()
@@ -170,7 +170,6 @@ class SyncEngine:
             origin_seq = self._origin_seq
             self._last_local_copy_monotonic = time.monotonic()
             self._last_local_copy_lamport = clock
-            self._last_applied_order = (clock, self.device_id, "")
             self.stats.local_events_emitted += 1
 
         event = ClipboardEvent.create_text(
@@ -200,6 +199,17 @@ class SyncEngine:
         if not res.success:
             return None
         return self.handle_local_change(res.sequence_number)
+
+    def on_peer_session_ready(self, peer_device_id: str, peer_lamport_clock: int) -> None:
+        """Align our Lamport floor when a trusted session establishes and clear stale restart state."""
+        with self._lock:
+            if peer_lamport_clock > self._lamport_clock:
+                self._lamport_clock = peer_lamport_clock
+            prior = self._last_remote_order_by_origin.get(peer_device_id)
+            # If the peer restarted cleanly (its logical clock fell behind what we
+            # last saw from it before disconnect), reset its stale baseline on this new session.
+            if prior is not None and peer_lamport_clock < prior[0]:
+                self._last_remote_order_by_origin.pop(peer_device_id, None)
 
     def handle_remote_event(
         self,
@@ -284,7 +294,6 @@ class SyncEngine:
         with self._lock:
             self.stats.remote_events_received += 1
             now_mono = time.monotonic()
-            prior_lamport = self._lamport_clock
             self._lamport_clock = max(self._lamport_clock, event.lamport_clock) + 1
             new_lamport = self._lamport_clock
 
@@ -293,17 +302,18 @@ class SyncEngine:
             # 2. If user copied something locally within `local_copy_guard_seconds`
             #    and the remote event is concurrent/stale relative to that copy ->
             #    protect the fresh local copy and hold the remote item in Inbox.
-            # 3. Deterministic Lamport total order check against last applied tuple.
-            incoming_order = (event.lamport_clock, event.origin_device_id, event.event_id)
+            # 3. Same-origin causal order check: unshared pre-pairing local copies or
+            #    independent peers never poison another peer's fresh copy as stale.
+            incoming_origin_order = (event.lamport_clock, event.origin_seq, event.event_id)
+            prior_origin_order = self._last_remote_order_by_origin.get(event.origin_device_id)
             fresh_local = (
                 self._last_local_copy_monotonic > 0
                 and (now_mono - self._last_local_copy_monotonic) < self.config.local_copy_guard_seconds
                 and event.lamport_clock <= self._last_local_copy_lamport
             )
             out_of_order_stale = (
-                self._last_applied_order is not None
-                and incoming_order < self._last_applied_order
-                and event.lamport_clock <= prior_lamport
+                prior_origin_order is not None
+                and incoming_origin_order < prior_origin_order
             )
 
             hold_reason: str | None = None
@@ -348,7 +358,11 @@ class SyncEngine:
 
         with self._lock:
             if write_ok:
-                self._last_applied_order = (event.lamport_clock, event.origin_device_id, event.event_id)
+                self._last_remote_order_by_origin[event.origin_device_id] = (
+                    event.lamport_clock,
+                    event.origin_seq,
+                    event.event_id,
+                )
                 self.stats.remote_applied_to_os += 1
                 self.stats.last_local_apply_latency_ms = elapsed_ms
                 outcome = EventOutcome.APPLIED_TO_OS

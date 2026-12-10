@@ -37,7 +37,24 @@ This threat model applies the privacy and security principles from **Part II.5**
 
 ## 3. Summary of Explicit Security Caveats for Users
 
-- **Version 0.1 has not undergone an external third-party security audit.**
+- **Version 0.2.0 (building on v0.1.0/v0.1.1) has not undergone an external third-party security audit.**
 - **Local-user compromise**: Any process executing as your own Windows user account has OS permissions to read your clipboard directly (`MITRE ATT&CK T1115 [S6]`) and invoke DPAPI as your user.
 - **Plaintext in memory & Inbox**: Received clipboard items held in the in-memory `Inbox` reside in process RAM until evicted (`max 25` items) or process exit.
-- **Plaintext temp key flash**: Python's stdlib `ssl.SSLContext.load_cert_chain` requires a file path on disk; `identity.py` creates, loads, zero-fills, and deletes a temporary file within milliseconds at startup. (Future versions using `pyOpenSSL`/Rust `rustls` can load keys strictly in memory.)
+- **Plaintext temp key flash**: Python's stdlib `ssl.SSLContext.load_cert_chain` requires a file path on disk; `identity.py` creates, loads, zero-fills, and deletes a temporary file within milliseconds at startup. On NTFS/SSD wear-leveling, zero-overwrite cannot guarantee physical flash erasure. (Future versions using `pyOpenSSL`/Rust `rustls` can load keys strictly in memory.)
+
+---
+
+## 4. V0.2.0 Packaging, Firewall & Networking Security Review
+
+A targeted code-level security review for Windows packaging and multi-machine LAN operation verified the following controls and remaining boundaries:
+
+1. **Pairing Window Enforcement Hardened (`transport.py`)**: Fixed responder pre-allocation in `_handle_incoming_pairing` so inbound `pair_request` connections now fail immediately **before** allocating an ephemeral X25519 keypair or sending `pair_challenge` unless a PIN challenge is actively open.
+2. **Packaging & Credential Hygiene (`build_windows.ps1`, `SettingsStore`)**:
+   - Separate `SettingsStore` (`%LOCALAPPDATA%\UniversalClipboard\default\settings.json`) persists non-secret booleans and UI theme only — never private keys, peer secrets, PINs, or clipboard text.
+   - Build pipeline explicitly excludes `.uclip-data/`, `*.dpapi`, `*.pem`, and `trusted_peers*` and fails the build if any match inside `packaging/`, `build/`, or `dist/`.
+   - First boot on each computer independently generates a fresh Ed25519 keypair under Windows DPAPI.
+3. **Firewall & Network Exposure (`0.0.0.0:47831`)**:
+   - Listening on all interfaces exposes TCP port `47831` on every local subnet (Wi-Fi, Ethernet, VPN, WSL). Any peer failing pinned TLS fingerprint + `Ed25519` signature + `sync_ready` is rejected cleanly (`unpaired_or_untrusted_device`).
+   - Still, **no OS firewall modification is performed automatically**, and unauthenticated TLS handshake floods against `47831` are bounded only by `connect_timeout_seconds = 5.0` and frame ceilings (`2 MiB`), without per-IP rate limiting in v0.2.
+   - **Operational rule**: Always choose **Private networks** (never *Public*) when allowing `UniversalClipboard.exe` in Windows Defender Firewall.
+4. **Unsigned Binary / SmartScreen Trade-off**: Because the V0.2 portable `.exe` is unsigned, users must verify binary provenance locally (e.g., SHA-256 hash or local build) rather than bypassing SmartScreen blindly on arbitrary downloads.

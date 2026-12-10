@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import dataclass
 import logging
 import threading
+import time
 from typing import Callable
 
 from uclip.clipboard import (
@@ -16,10 +17,22 @@ from uclip.clipboard import (
 )
 from uclip.config import AppConfig
 from uclip.crypto import DeviceIdentity, PairingChallenge, PairingManager
-from uclip.discovery import DiscoveredPeer, MdnsDiscoveryService
+from uclip.discovery import (
+    DiscoveredPeer,
+    MdnsDiscoveryService,
+    NetworkDiagnostics,
+    inspect_local_network,
+    list_local_ipv4_interfaces,
+)
 from uclip.logging_setup import TraceEntry, TraceRingBuffer, configure_logging
 from uclip.network import PeerSessionInfo, PeerTransportManager
-from uclip.storage import PairedPeer, SecretStore, TrustedPeerStore, create_secret_store
+from uclip.storage import (
+    PairedPeer,
+    SecretStore,
+    SettingsStore,
+    TrustedPeerStore,
+    create_secret_store,
+)
 from uclip.sync import ClipboardEvent, InboxItem, SyncEngine, SyncReceipt, SyncStats
 
 
@@ -31,6 +44,7 @@ class AppStatusSnapshot:
     device_name: str
     listen_host: str
     listen_port: int
+    local_ipv4_addresses: list[str]
     secret_protection_level: str
     capabilities: AdapterCapabilities
     local_is_simulated: bool
@@ -60,6 +74,7 @@ class ApplicationController:
         *,
         clipboard_adapter: ClipboardAdapter | None = None,
         log_level: int = logging.INFO,
+        load_persisted_settings: bool = True,
     ) -> None:
         self.config = config
         self.config.data_dir.mkdir(parents=True, exist_ok=True)
@@ -67,6 +82,11 @@ class ApplicationController:
             logger_name=f"uclip.{config.device_name}.{id(self)}",
             level=log_level,
         )
+
+        self.settings_store = SettingsStore(config.data_dir)
+        self._saved_theme: str = "light"
+        if load_persisted_settings:
+            self._apply_persisted_settings()
 
         self.secret_store: SecretStore = create_secret_store(config.data_dir / "secrets")
         self.identity: DeviceIdentity = DeviceIdentity.load_or_create(config.data_dir, self.secret_store)
@@ -101,6 +121,8 @@ class ApplicationController:
             on_remote_event=self._handle_remote_event,
             on_receipt=self._handle_receipt,
             on_peers_changed=self._notify_ui,
+            get_lamport_clock=lambda: self.sync_engine.lamport_clock,
+            on_peer_sync_ready=self._on_peer_sync_ready,
             local_is_simulated=local_is_sim,
             local_platform_family=caps.platform_family,
         )
@@ -115,8 +137,62 @@ class ApplicationController:
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._bg_thread: threading.Thread | None = None
+        self._network_watch_task: asyncio.Task[None] | None = None
+        self._cached_lan_ips: list[str] = self._compute_lan_ipv4_list()
         self._ui_callbacks: list[Callable[[], None]] = []
         self._started = False
+
+    def _apply_persisted_settings(self) -> None:
+        saved = self.settings_store.load()
+        if not saved:
+            return
+        if "theme" in saved:
+            self._saved_theme = str(saved["theme"])
+        for attr in (
+            "sync_enabled",
+            "send_enabled",
+            "receive_enabled",
+            "auto_apply_remote",
+            "respect_os_privacy_formats",
+            "sensitive_pattern_filter",
+            "redact_clipboard_in_logs",
+        ):
+            if attr in saved:
+                setattr(self.config, attr, bool(saved[attr]))
+
+    def _persist_settings(self) -> None:
+        self.settings_store.save(
+            {
+                "sync_enabled": self.config.sync_enabled,
+                "send_enabled": self.config.send_enabled,
+                "receive_enabled": self.config.receive_enabled,
+                "auto_apply_remote": self.config.auto_apply_remote,
+                "respect_os_privacy_formats": self.config.respect_os_privacy_formats,
+                "sensitive_pattern_filter": self.config.sensitive_pattern_filter,
+                "redact_clipboard_in_logs": self.config.redact_clipboard_in_logs,
+                "theme": self._saved_theme,
+            }
+        )
+
+    @property
+    def saved_theme(self) -> str:
+        return self._saved_theme
+
+    def set_theme_preference(self, theme_name: str) -> None:
+        if theme_name in ("light", "dark"):
+            self._saved_theme = theme_name
+            self._persist_settings()
+
+    @staticmethod
+    def _compute_lan_ipv4_list() -> list[str]:
+        ifaces = list_local_ipv4_interfaces()
+        lan = [item.ip for item in ifaces if not item.is_virtual_or_vpn]
+        if not lan:
+            lan = [item.ip for item in ifaces]
+        return lan
+
+    def _on_peer_sync_ready(self, peer_device_id: str, peer_lamport_clock: int) -> None:
+        self.sync_engine.on_peer_session_ready(peer_device_id, peer_lamport_clock)
 
     def add_ui_listener(self, callback: Callable[[], None]) -> None:
         self._ui_callbacks.append(callback)
@@ -186,7 +262,12 @@ class ApplicationController:
         self.clipboard.start(self._on_clipboard_changed)
         if self.config.enable_mdns:
             await self.discovery.start(port)
+        self._cached_lan_ips = self._compute_lan_ipv4_list()
         self._started = True
+        self._network_watch_task = asyncio.create_task(
+            self._network_watch_loop(),
+            name="uclip-netwatch",
+        )
         self._notify_ui()
         return port
 
@@ -194,10 +275,77 @@ class ApplicationController:
         if not self._started:
             return
         self._started = False
+        if self._network_watch_task is not None:
+            self._network_watch_task.cancel()
+            try:
+                await self._network_watch_task
+            except asyncio.CancelledError:
+                pass
+            self._network_watch_task = None
         self.clipboard.stop()
         await self.discovery.stop()
         await self.transport.stop()
         self._notify_ui()
+
+    async def _network_watch_loop(self) -> None:
+        """Detect Wi-Fi/LAN IP changes or sleep/wake time jumps and refresh connections."""
+        last_wall = time.time()
+        last_mono = time.monotonic()
+        last_ips = list(self._cached_lan_ips)
+        try:
+            while self._started:
+                await asyncio.sleep(15.0)
+                now_wall = time.time()
+                now_mono = time.monotonic()
+                wall_delta = now_wall - last_wall
+                mono_delta = now_mono - last_mono
+                last_wall, last_mono = now_wall, now_mono
+
+                woke_from_sleep = (wall_delta - mono_delta) > 12.0 or mono_delta > 45.0
+                cur_ips = self._compute_lan_ipv4_list()
+                ips_changed = cur_ips != last_ips
+                if cur_ips != self._cached_lan_ips:
+                    self._cached_lan_ips = cur_ips
+                    self._notify_ui()
+
+                if woke_from_sleep or ips_changed:
+                    last_ips = cur_ips
+                    self.logger.info(
+                        "Network/power change detected (wake=%s, ip_changed=%s); refreshing discovery and peer connections",
+                        woke_from_sleep,
+                        ips_changed,
+                        extra={"stage": "transport"},
+                    )
+                    if self.config.enable_mdns and self.transport.bound_port:
+                        await self.discovery.refresh(self.transport.bound_port)
+                    self.transport.trigger_reconnect_all()
+        except asyncio.CancelledError:
+            return
+
+    def get_network_diagnostics(self) -> NetworkDiagnostics:
+        return inspect_local_network(
+            listen_port=self.transport.bound_port,
+            mdns_active=self.discovery.is_running,
+        )
+
+    def refresh_network_and_reconnect(self, timeout: float = 5.0) -> None:
+        """Manually refresh mDNS & retry connections after Wi-Fi/firewall updates."""
+        self._cached_lan_ips = self._compute_lan_ipv4_list()
+
+        async def _do_refresh() -> None:
+            if self.config.enable_mdns and self.transport.bound_port:
+                await self.discovery.refresh(self.transport.bound_port)
+            self.transport.trigger_reconnect_all()
+            self._notify_ui()
+
+        if self._loop is not None and self._loop.is_running():
+            fut = self.submit_coro(_do_refresh())
+            try:
+                fut.result(timeout=timeout)
+            except Exception:
+                pass
+        else:
+            self._notify_ui()
 
     def start_in_background_thread(self) -> int:
         """Start the asyncio loop in a dedicated daemon thread (ideal for Tkinter GUI)."""
@@ -317,6 +465,7 @@ class ApplicationController:
             self.config.sensitive_pattern_filter = sensitive_pattern_filter
         if redact_clipboard_in_logs is not None:
             self.config.redact_clipboard_in_logs = redact_clipboard_in_logs
+        self._persist_settings()
         self._notify_ui()
 
     def send_synthetic_text(self, text: str) -> None:
@@ -344,6 +493,7 @@ class ApplicationController:
             device_name=self.config.device_name,
             listen_host=self.config.listen_host,
             listen_port=self.transport.bound_port,
+            local_ipv4_addresses=list(self._cached_lan_ips),
             secret_protection_level=self.secret_store.protection_level,
             capabilities=caps,
             local_is_simulated=caps.platform_family == "virtual",

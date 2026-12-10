@@ -9,18 +9,20 @@ from pathlib import Path
 import sys
 import tempfile
 
+from uclip import __version__
 from uclip.app.controller import ApplicationController
 from uclip.clipboard import VirtualClipboardAdapter
-from uclip.config import AppConfig
+from uclip.config import DEFAULT_LISTEN_PORT, AppConfig, default_data_dir
 
 
 def _build_config_from_args(args: argparse.Namespace) -> AppConfig:
-    data_dir = Path(args.data_dir) if args.data_dir else Path(".uclip-data") / (args.name or "default")
+    data_dir = Path(args.data_dir) if args.data_dir else default_data_dir(args.name or "")
+    port = int(args.port) if args.port is not None else (DEFAULT_LISTEN_PORT if args.command == "gui" else 0)
     return AppConfig(
         device_name=args.name or "",
         data_dir=data_dir,
         listen_host=args.host,
-        listen_port=args.port,
+        listen_port=port,
         clipboard_backend=args.backend,
         enable_mdns=not args.no_mdns,
         auto_apply_remote=not getattr(args, "inbox_only", False),
@@ -33,7 +35,11 @@ def _run_gui(args: argparse.Namespace) -> int:
 
     cfg = _build_config_from_args(args)
     controller = ApplicationController(cfg, log_level=logging.INFO)
-    gui = UniversalClipboardGUI(controller, initial_theme=getattr(args, "theme", "light"))
+    if getattr(args, "inbox_only", False):
+        controller.set_sync_flags(auto_apply_remote=False)
+    explicit_theme = getattr(args, "theme", None)
+    initial_theme = explicit_theme if explicit_theme in ("light", "dark") else controller.saved_theme
+    gui = UniversalClipboardGUI(controller, initial_theme=initial_theme)
     gui.run()
     return 0
 
@@ -49,7 +55,7 @@ async def _run_daemon_async(args: argparse.Namespace) -> int:
     controller = ApplicationController(cfg, log_level=logging.INFO)
     port = await controller.start_async()
 
-    print(f"Universal Clipboard v0.1 daemon ready")
+    print(f"Universal Clipboard v{__version__} daemon ready")
     print(f"  Device:    {controller.config.device_name} ({controller.identity.short_id})")
     print(f"  Listening: {controller.config.listen_host}:{port} (TLS 1.3)")
     print(f"  Backend:   {controller.clipboard.capabilities().backend_name}")
@@ -213,16 +219,22 @@ async def _run_demo_sync_async() -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="uclip",
-        description="Universal Clipboard v0.1 preliminary prototype",
+        description=f"Universal Clipboard v{__version__} local-network prototype",
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = parser.add_subparsers(dest="command")
 
     for name in ("gui", "daemon"):
         p = sub.add_parser(name, help=f"Run Universal Clipboard {name}")
         p.add_argument("--name", default="", help="Friendly device name")
         p.add_argument("--data-dir", default="", help="Directory for encrypted device identity & peer store")
         p.add_argument("--host", default="0.0.0.0", help="Bind host (default 0.0.0.0)")
-        p.add_argument("--port", type=int, default=0, help="TCP listen port (0 for OS-assigned)")
+        p.add_argument(
+            "--port",
+            type=int,
+            default=None,
+            help=f"TCP listen port (default {DEFAULT_LISTEN_PORT} for gui, 0 for daemon)",
+        )
         p.add_argument(
             "--backend",
             default="auto",
@@ -233,7 +245,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--inbox-only", action="store_true", help="Hold incoming items in Inbox instead of auto-applying")
         p.add_argument("--unsafe-debug-logs", action="store_true", help="Disable clipboard log redaction (debug only)")
         if name == "gui":
-            p.add_argument("--theme", default="light", choices=["light", "dark"], help="Initial UI theme")
+            p.add_argument("--theme", default=None, choices=["light", "dark"], help="Initial UI theme")
         if name == "daemon":
             p.add_argument("--pair-pin", default="", help="Optional initial pairing PIN to advertise")
 
@@ -242,9 +254,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    effective_argv = list(sys.argv[1:] if argv is None else argv)
+    # Double-clicking the packaged Windows executable passes no subcommand -> launch GUI directly.
+    if not effective_argv:
+        effective_argv = ["gui"]
     parser = build_parser()
-    args = parser.parse_args(argv)
-    if args.command == "gui":
+    args = parser.parse_args(effective_argv)
+    if not args.command or args.command == "gui":
         return _run_gui(args)
     if args.command == "daemon":
         return asyncio.run(_run_daemon_async(args))

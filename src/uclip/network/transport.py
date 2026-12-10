@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import logging
 import secrets
+import socket
 import ssl
 import time
 from typing import Any, Awaitable, Callable
@@ -26,6 +27,21 @@ from uclip.crypto.pairing import PairingError, PairingManager
 from uclip.network.framing import FrameError, read_frame, write_frame
 from uclip.storage.trust_store import PairedPeer, TrustedPeerStore
 from uclip.sync.models import ClipboardEvent, EventOutcome, SyncReceipt
+
+
+def _configure_tcp_socket(writer: asyncio.StreamWriter) -> None:
+    """Enable TCP_NODELAY and OS-level SO_KEEPALIVE on connected TLS sockets."""
+    sock = writer.get_extra_info("socket")
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except OSError:
+        pass
 
 
 class TransportAuthError(RuntimeError):
@@ -336,6 +352,8 @@ class PeerTransportManager:
         on_remote_event: Callable[[ClipboardEvent, PairedPeer], Awaitable[SyncReceipt]],
         on_receipt: Callable[[SyncReceipt, str, float | None], None],
         on_peers_changed: Callable[[], None] | None = None,
+        get_lamport_clock: Callable[[], int] | None = None,
+        on_peer_sync_ready: Callable[[str, int], None] | None = None,
         local_is_simulated: bool = False,
         local_platform_family: str = "unknown",
     ) -> None:
@@ -347,6 +365,8 @@ class PeerTransportManager:
         self._on_remote_event = on_remote_event
         self._on_receipt = on_receipt
         self._on_peers_changed = on_peers_changed
+        self._get_lamport_clock = get_lamport_clock
+        self._on_peer_sync_ready = on_peer_sync_ready
         self._local_is_simulated = local_is_simulated
         self._local_platform_family = local_platform_family
 
@@ -376,12 +396,28 @@ class PeerTransportManager:
         if self._running:
             return self.bound_port
         self._running = True
-        self._server = await asyncio.start_server(
-            self._handle_incoming_connection,
-            host=self._config.listen_host,
-            port=self._config.listen_port,
-            ssl=self._server_ssl,
-        )
+        try:
+            self._server = await asyncio.start_server(
+                self._handle_incoming_connection,
+                host=self._config.listen_host,
+                port=self._config.listen_port,
+                ssl=self._server_ssl,
+            )
+        except OSError as exc:
+            if self._config.listen_port == 0:
+                raise
+            self._logger.warning(
+                "Preferred listen port %d unavailable (%s); falling back to OS-assigned port",
+                self._config.listen_port,
+                exc,
+                extra={"stage": "transport"},
+            )
+            self._server = await asyncio.start_server(
+                self._handle_incoming_connection,
+                host=self._config.listen_host,
+                port=0,
+                ssl=self._server_ssl,
+            )
         sockets = self._server.sockets
         if sockets:
             self.bound_port = int(sockets[0].getsockname()[1])
@@ -439,22 +475,41 @@ class PeerTransportManager:
         self._notify_peers_changed()
         return removed
 
-    def ensure_peer_connection(self, device_id: str, host: str, port: int) -> None:
+    def ensure_peer_connection(
+        self,
+        device_id: str,
+        host: str,
+        port: int,
+        *,
+        force_retry: bool = False,
+    ) -> None:
         """Ensure an active connection or background reconnect loop exists for a paired peer."""
         if not self._running or device_id == self._identity.device_id:
             return
-        if self._trust_store.get(device_id) is None:
+        existing_peer = self._trust_store.get(device_id)
+        if existing_peer is None:
             return
+        endpoint_changed = (existing_peer.last_host != host) or (existing_peer.last_port != port)
         self._trust_store.update_endpoint(device_id, host, port)
         if device_id in self._sessions:
             return
         existing_task = self._reconnect_tasks.get(device_id)
         if existing_task is not None and not existing_task.done():
-            return
+            if not force_retry and not endpoint_changed:
+                return
+            existing_task.cancel()
         self._reconnect_tasks[device_id] = asyncio.create_task(
             self._reconnect_supervisor(device_id, host, port),
             name=f"uclip-reconn-{device_id[:12]}",
         )
+
+    def trigger_reconnect_all(self) -> None:
+        """Immediately wake/retry connections to all paired offline peers."""
+        if not self._running:
+            return
+        for peer in self._trust_store.list_peers():
+            if peer.device_id not in self._sessions and peer.last_host and peer.last_port:
+                self.ensure_peer_connection(peer.device_id, peer.last_host, peer.last_port, force_retry=True)
 
     async def _reconnect_supervisor(self, device_id: str, host: str, port: int) -> None:
         delay = self._config.reconnect_initial_delay_seconds
@@ -506,6 +561,7 @@ class PeerTransportManager:
     ) -> None:
         peer_addr = writer.get_extra_info("peername")
         remote_host = str(peer_addr[0]) if isinstance(peer_addr, tuple) and peer_addr else "unknown"
+        _configure_tcp_socket(writer)
         keep_open = False
         try:
             mode_msg = await read_frame(
@@ -547,6 +603,13 @@ class PeerTransportManager:
         remote_host: str,
         first_msg: dict[str, Any],
     ) -> None:
+        if self._pairing.active_challenge() is None:
+            await write_frame(
+                writer,
+                {"type": "pair_error", "reason": "No active pairing session on this device (open Add Device -> PIN first)"},
+                max_frame_bytes=self._config.max_frame_bytes,
+            )
+            raise PairingError("Rejected pairing attempt while no PIN session is active")
         raw_cert_b64 = first_msg.get("cert_der_b64")
         if not isinstance(raw_cert_b64, str):
             raise PairingError("Missing client cert_der_b64 in pair_request")
@@ -646,6 +709,7 @@ class PeerTransportManager:
             asyncio.open_connection(host, port, ssl=self._client_ssl, server_hostname="localhost"),
             timeout=self._config.connect_timeout_seconds,
         )
+        _configure_tcp_socket(writer)
         try:
             peer_id, _pub, peer_cert_fp = self._extract_verified_tls_peer(writer)
             ssl_obj = writer.get_extra_info("ssl_object")
@@ -843,16 +907,21 @@ class PeerTransportManager:
             session_salt=session_salt,
         )
 
-        # Prove shared pair_root_secret via encrypted ready handshake.
+        # Prove shared pair_root_secret via encrypted ready handshake and align Lamport floor.
+        local_lamport = self._get_lamport_clock() if self._get_lamport_clock is not None else 0
         ready_env = cipher.encrypt_json(
             msg_type="sync_ready",
             event_id=session_id,
             origin_device_id=self._identity.device_id,
-            lamport_clock=0,
+            lamport_clock=local_lamport,
             origin_seq=0,
             created_at_ms=int(time.time() * 1000),
             ttl_seconds=60,
-            payload={"ready": True, "device_id": self._identity.device_id},
+            payload={
+                "ready": True,
+                "device_id": self._identity.device_id,
+                "lamport_clock": local_lamport,
+            },
         )
         await write_frame(
             writer,
@@ -870,6 +939,11 @@ class PeerTransportManager:
         ready_payload = cipher.decrypt_json(peer_ready_env)
         if ready_payload.get("device_id") != peer.device_id or ready_payload.get("ready") is not True:
             raise TransportAuthError("Invalid encrypted sync_ready payload")
+
+        if self._on_peer_sync_ready is not None:
+            raw_peer_lamport = ready_payload.get("lamport_clock", peer_ready_env.lamport_clock)
+            peer_lamport = int(raw_peer_lamport) if isinstance(raw_peer_lamport, int) and raw_peer_lamport >= 0 else 0
+            self._on_peer_sync_ready(peer.device_id, peer_lamport)
 
         return cipher
 
@@ -974,6 +1048,7 @@ class PeerTransportManager:
             asyncio.open_connection(host, port, ssl=self._client_ssl, server_hostname="localhost"),
             timeout=self._config.connect_timeout_seconds,
         )
+        _configure_tcp_socket(writer)
         keep_open = False
         try:
             peer_id, _pub, peer_cert_fp = self._extract_verified_tls_peer(writer)

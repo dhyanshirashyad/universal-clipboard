@@ -7,6 +7,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from uclip.app.controller import ApplicationController
+from uclip.app.network_help_dialog import NetworkHelpDialog
 from uclip.app.theme import (
     FONT_BODY,
     FONT_BODY_BOLD,
@@ -16,6 +17,7 @@ from uclip.app.theme import (
     FONT_SMALL,
     FONT_TITLE,
     ThemePalette,
+    apply_window_icon,
     make_flat_button,
 )
 from uclip.discovery import DiscoveredPeer
@@ -37,9 +39,10 @@ class GuidedPairingDialog:
 
         self.win = tk.Toplevel(parent)
         self.win.title("Add Device — Universal Clipboard")
-        self.win.geometry("540x580")
-        self.win.minsize(480, 540)
+        self.win.geometry("540x610")
+        self.win.minsize(480, 560)
         self.win.configure(bg=palette.bg)
+        apply_window_icon(self.win)
         self.win.transient(parent)
         self.win.grab_set()
 
@@ -219,14 +222,35 @@ class GuidedPairingDialog:
         )
         lbl_timer.pack(pady=(6, 10))
 
-        sim_note = "Simulated Device" if snap.local_is_simulated else "Local Network Address"
+        sim_note = "Simulated Device" if snap.local_is_simulated else "Physical PC"
         tk.Label(
             card,
-            text=f"Device: {snap.device_name} ({sim_note}) · Port {snap.listen_port}",
+            text=f"Device Name: {snap.device_name} ({sim_note})",
             font=FONT_SMALL,
             fg=p.muted,
             bg=p.card_bg,
         ).pack()
+
+        best_ip = snap.local_ipv4_addresses[0] if snap.local_ipv4_addresses else "127.0.0.1"
+        addr_text = f"{best_ip}:{snap.listen_port}"
+        addr_row = tk.Frame(card, bg=p.card_bg)
+        addr_row.pack(pady=(6, 0))
+        tk.Label(
+            addr_row,
+            text=f"Manual Fallback Address:  {addr_text}",
+            font=FONT_MONO,
+            fg=p.text,
+            bg=p.card_bg,
+        ).pack(side=tk.LEFT)
+        make_flat_button(
+            addr_row,
+            text="Copy",
+            command=lambda a=addr_text: (self.win.clipboard_clear(), self.win.clipboard_append(a)),
+            palette=p,
+            font=FONT_SMALL,
+            padx=8,
+            pady=2,
+        ).pack(side=tk.LEFT, padx=(8, 0))
 
         footer = tk.Frame(self.container, bg=p.bg)
         footer.pack(side=tk.BOTTOM, fill=tk.X, pady=(14, 0))
@@ -405,6 +429,13 @@ class GuidedPairingDialog:
             lbl_err.config(text="Select a discovered device above, or open Advanced Manual Entry.")
 
         make_flat_button(footer, text="<- Back", command=self._show_step_choose, palette=p).pack(side=tk.LEFT)
+        make_flat_button(
+            footer,
+            text="Network Help",
+            command=lambda: NetworkHelpDialog(self.win, self.controller, p),
+            palette=p,
+            font=FONT_SMALL,
+        ).pack(side=tk.LEFT, padx=(8, 0))
         make_flat_button(footer, text="Next: Enter PIN ->", command=go_next, palette=p, primary=True).pack(
             side=tk.RIGHT
         )
@@ -485,12 +516,20 @@ class GuidedPairingDialog:
                         ),
                     )
                 except Exception as exc:
-                    err_msg = str(exc)
-                    def on_fail() -> None:
+                    err_msg = str(exc) or exc.__class__.__name__
+                    if isinstance(exc, (TimeoutError, ConnectionRefusedError, OSError)) or "timed out" in err_msg.lower():
+                        friendly = (
+                            f"Could not reach {self._selected_host}:{self._selected_port} ({err_msg}). "
+                            "Make sure Universal Clipboard is open on the other PC, both are on the same Wi-Fi, "
+                            "and Windows Firewall allows Private network access."
+                        )
+                    else:
+                        friendly = f"Verification failed: {err_msg}"
+                    def on_fail(msg_text: str = friendly) -> None:
                         self._pairing_in_flight = False
                         btn_pair.config(state=tk.NORMAL, text="Verify & Pair")
                         btn_back.config(state=tk.NORMAL)
-                        lbl_status.config(text=f"Verification failed: {err_msg}", fg=p.danger)
+                        lbl_status.config(text=msg_text, fg=p.danger)
                     self.win.after(0, on_fail)
 
             threading.Thread(target=worker, daemon=True).start()

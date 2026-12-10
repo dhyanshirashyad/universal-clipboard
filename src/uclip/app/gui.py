@@ -9,6 +9,7 @@ from tkinter import messagebox
 from uclip import __version__
 from uclip.app.controller import AppStatusSnapshot, ApplicationController
 from uclip.app.developer_window import DeveloperModeWindow
+from uclip.app.network_help_dialog import NetworkHelpDialog
 from uclip.app.pairing_dialog import GuidedPairingDialog
 from uclip.app.settings_dialog import SettingsDialog
 from uclip.app.theme import (
@@ -21,6 +22,7 @@ from uclip.app.theme import (
     LIGHT_THEME,
     ThemePalette,
     apply_ttk_theme,
+    apply_window_icon,
     make_flat_button,
 )
 from uclip.sync import EventOutcome, InboxItem
@@ -56,6 +58,7 @@ class UniversalClipboardGUI:
         self.root.title(f"Universal Clipboard — {controller.config.device_name}")
         self.root.geometry("650x720")
         self.root.minsize(560, 560)
+        apply_window_icon(self.root)
 
         self._dev_window: DeveloperModeWindow | None = None
         self._inbox_render_sig: tuple[tuple[str, str, bool], ...] | None = None
@@ -239,6 +242,15 @@ class UniversalClipboardGUI:
             padx=10,
             pady=4,
         ).pack(side=tk.RIGHT)
+        make_flat_button(
+            dev_hdr,
+            text="Network Help",
+            command=self.open_network_help,
+            palette=p,
+            font=FONT_SMALL,
+            padx=8,
+            pady=4,
+        ).pack(side=tk.RIGHT, padx=(0, 6))
 
         self.devices_container = tk.Frame(dev_card, bg=p.card_bg)
         self.devices_container.pack(fill=tk.BOTH, expand=True)
@@ -278,6 +290,7 @@ class UniversalClipboardGUI:
 
     def set_theme(self, theme_name: str) -> None:
         self.palette = DARK_THEME if theme_name == "dark" else LIGHT_THEME
+        self.controller.set_theme_preference(self.palette.name)
         self._build_ui()
         self.refresh()
         if self._dev_window is not None and self._dev_window.win.winfo_exists():
@@ -294,6 +307,9 @@ class UniversalClipboardGUI:
 
     def open_add_device(self) -> GuidedPairingDialog:
         return GuidedPairingDialog(self.root, self.controller, self.palette, on_done=self.refresh)
+
+    def open_network_help(self) -> NetworkHelpDialog:
+        return NetworkHelpDialog(self.root, self.controller, self.palette, on_refreshed=self.refresh)
 
     def open_settings(self) -> SettingsDialog:
         return SettingsDialog(

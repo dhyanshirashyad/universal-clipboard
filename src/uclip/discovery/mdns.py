@@ -22,6 +22,7 @@ from zeroconf import ServiceStateChange
 from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZeroconf
 
 from uclip import PROTOCOL_VERSION, SERVICE_TYPE
+from uclip.discovery.network_info import choose_best_peer_ipv4, list_local_ipv4_interfaces
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,18 +41,10 @@ class DiscoveredPeer:
 
 
 def _collect_local_ipv4_addresses() -> list[bytes]:
-    addrs: list[bytes] = []
-    seen: set[str] = set()
-    try:
-        hostname = socket.gethostname()
-        for info in socket.getaddrinfo(hostname, None, family=socket.AF_INET):
-            ip_str = info[4][0]
-            if ip_str.startswith("127.") or ip_str in seen:
-                continue
-            seen.add(ip_str)
-            addrs.append(ipaddress.IPv4Address(ip_str).packed)
-    except OSError:
-        pass
+    ifaces = list_local_ipv4_interfaces()
+    addrs = [ipaddress.IPv4Address(item.ip).packed for item in ifaces if not item.is_virtual_or_vpn]
+    if not addrs:
+        addrs = [ipaddress.IPv4Address(item.ip).packed for item in ifaces]
     if not addrs:
         addrs.append(ipaddress.IPv4Address("127.0.0.1").packed)
     return addrs
@@ -84,8 +77,17 @@ class MdnsDiscoveryService:
         self._service_name_to_id: dict[str, str] = {}
         self._running = False
 
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
     def discovered_peers(self) -> list[DiscoveredPeer]:
         return sorted(self._peers.values(), key=lambda p: p.device_name.lower())
+
+    async def refresh(self, listen_port: int) -> bool:
+        """Restart mDNS advertisements/browser cleanly (e.g. after Wi-Fi switch or wake)."""
+        await self.stop()
+        return await self.start(listen_port)
 
     async def start(self, listen_port: int) -> bool:
         if self._running:
@@ -201,7 +203,7 @@ class MdnsDiscoveryService:
 
         addresses = info.parsed_scoped_addresses() or info.parsed_addresses()
         ipv4 = [a for a in addresses if "." in a]
-        chosen_host = ipv4[0] if ipv4 else (addresses[0] if addresses else "")
+        chosen_host = choose_best_peer_ipv4(ipv4) if ipv4 else (addresses[0] if addresses else "")
         if not chosen_host:
             return
 

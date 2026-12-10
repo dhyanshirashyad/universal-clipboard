@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.0] - 2026-12-09
+
+### Added
+- **Standalone Windows Executable & Reproducible Build (`packaging/`)**: Added `make_icon.py` (multi-size `packaging/assets/uclip.ico`), `win_entry.py` (Win32 DPI-aware frozen entrypoint defaulting zero-arg launches to `gui`), `universal_clipboard.spec`, `requirements-build.txt`, and `build_windows.ps1` producing `dist/UniversalClipboard.exe` (`16.74 MB`) and `dist/UniversalClipboard-v0.2.0-win64-portable.zip` with automated secret-leakage verification.
+- **Per-User AppData Isolation & Persistent Preferences (`src/uclip/config.py`, `src/uclip/storage/settings_store.py`)**: Frozen Windows builds persist identities/peers under `%LOCALAPPDATA%\UniversalClipboard\default`; non-secret UI/sync toggles and Light/Dark theme persist cleanly in `settings.json`.
+- **Multi-NIC LAN Selection & Read-Only Firewall Diagnostics (`src/uclip/discovery/network_info.py`, `src/uclip/app/network_help_dialog.py`)**: Filtered out APIPA (`169.254.*`) links, ranked physical Wi-Fi/Ethernet LAN subnets above WSL/Hyper-V/VPN adapters in mDNS advertising & peer resolution, added read-only Windows Defender Firewall profile detection (`Public` vs. `Private`), displayed manual fallback `IP:port` on the PIN screen, and added a dedicated **Network Help** window with one-click connection refresh.
+- **Physical Device Guides & Security Review**: Added `docs/WINDOWS_INSTALLATION_GUIDE.md`, `docs/PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md` (with physical two-PC testing checklist), updated `docs/THREAT_MODEL.md` Section 4, `docs/ADR.md` (ADR-15 & ADR-16), and `tests/test_v02_networking_and_packaging.py`.
+
+### Fixed
+- **`stale_relative_to_newer_clipboard` During Initial Pairing & Restarts (`src/uclip/sync/engine.py`, `src/uclip/network/transport.py`)**: Prevented unshared local pre-pairing copies from poisoning `_last_applied_order`, scoped out-of-order staleness checks to per-origin active sessions, and exchanged each peer's Lamport clock inside the encrypted `sync_ready` proof (`on_peer_session_ready`) so newly paired and restarted peers immediately align their logical clock floors without weakening the 3-second `fresh_local_copy_protected` guard.
+- **Resilience & Hardening (`transport.py`, `controller.py`)**: Defaulted desktop GUI to stable port `47831` with graceful fallback to ephemeral port `0` when occupied locally, enabled `TCP_NODELAY` + `SO_KEEPALIVE`, added background wake/IP-change network watcher, restarted exponential backoff immediately when a peer's discovered endpoint changes, and rejected pairing handshakes early unless a PIN window is open.
+
 ## [0.1.1] - 2026-12-09
 
 ### Added

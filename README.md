@@ -1,17 +1,19 @@
-# Universal Clipboard — Preliminary Prototype (v0.1.1)
+# Universal Clipboard — Windows Prototype (v0.2.0)
 
-An educational, security-first, modular prototype for cross-platform local-network plain-text clipboard synchronization, grounded directly in the project's foundational research (*Clipboard Project — Foundational Research and Technical Education*, Dec 8, 2026).
+An educational, security-first, modular prototype for Windows-to-Windows local-network plain-text clipboard synchronization, grounded directly in the project's foundational research (*Clipboard Project — Foundational Research and Technical Education*, Dec 8, 2026).
 
-> **Verified Platform Scope (v0.1.1)**: Native clipboard monitoring, Windows DPAPI key protection, TLS 1.3 + ChaCha20-Poly1305 sync, mDNS discovery, multi-process IPC, and the simplified Light/Dark Tkinter frontend are **tested and verified on Windows 11 (`x86_64`)**. Secondary prototype adapters for **Linux** and **macOS** are included as **untested skeletons**; mobile clients (**Android / iOS / iPadOS**) are documented in the compatibility matrix and roadmap rather than implemented in Python.
+> **Verified Platform Scope (v0.2.0)**: Native clipboard monitoring, Windows DPAPI key protection, TLS 1.3 + ChaCha20-Poly1305 sync, multi-NIC mDNS discovery, multi-process IPC, simplified Light/Dark Tkinter frontend, and standalone PyInstaller executable (`dist/UniversalClipboard.exe`) are **tested and verified on Windows 11 (`x86_64`)**. Physical two-computer cross-machine sync on two separate Windows PCs awaits execution on a second PC using [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](docs/PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md). Secondary prototype skeletons for Linux/macOS and mobile compatibility notes remain documented but **untested**.
 
 ---
 
-## Key Capabilities (v0.1.1)
+## Key Capabilities (v0.2.0)
 
-- **Simplified Light & Dark Desktop Interface (`uclip gui`)**: Minimalist main screen displaying status hero (`Pause Sync` / `Resume Sync`), accurate security indicator (End-to-End Encrypted vs. Waiting for Peer / Offline vs. Sync Paused), paired devices (`Simulated` vs. physical badge), and a clean **Clipboard Inbox** for manual approval.
-- **Guided 3-Step Device Pairing (`+ Add Device`)**: Choose PIN host or joiner, pick from mDNS-discovered LAN devices (with collapsible *Advanced: Enter IP Address & Port Manually* fallback), enter the 6-digit PIN, and confirm matching 6-digit SAS.
-- **Accessible Settings & Privacy Controls (`⚙ Settings`)**: Toggles for automatic sync, sending, receiving, auto-apply incoming items vs. Clipboard Inbox hold, sensitive-content protection (enabled by default, with explicit caveat that detection cannot guarantee catching every secret), Light/Dark theme, and per-device Send/Receive/Remove controls.
-- **Preserved Developer Mode (`>_ Dev`)**: Dedicated 3-tab engineering window exposing Lamport logical clocks, OS clipboard sequence numbers, full device IDs, TLS SHA-256 fingerprints, host/port, `[SIMULATED]` vs. `[PHYSICAL]` markers, Tx/Rx/Echo/Dedup/RTT telemetry, synthetic copy triggers, Virtual Clipboard simulator, and redacted pipeline logs.
+- **Standalone Windows Executable (`UniversalClipboard.exe`)**: Packaged cleanly with custom app icon (`packaging/assets/uclip.ico`), zero external runtime dependencies, zero embedded keys/credentials, automatic `%LOCALAPPDATA%\UniversalClipboard\default` storage, and persistent `settings.json` preferences.
+- **Reliable Physical Two-PC Networking**:
+  - `ifaddr`-powered LAN IPv4 ranking (`discovery/network_info.py`) that skips APIPA (`169.254.*`) links, prioritizes same-subnet Wi-Fi/Ethernet IPs over WSL/Hyper-V/VPN adapters, and adds read-only Windows Defender Firewall profile inspection (*Public* vs. *Private*).
+  - Fixed default listen port **`47831`** with automatic ephemeral fallback if busy locally, plus `TCP_NODELAY`, `SO_KEEPALIVE`, background wake/IP-change detection, and **Network & Firewall Help** dialog.
+- **Session Lamport Alignment (`sync_ready`) & Stale Guard Fix**: Resolved `stale_relative_to_newer_clipboard` false positives triggered during initial pairing (after prior local copies) or peer restarts, while preserving 3-second simultaneous local conflict protection.
+- **Simplified Light & Dark Desktop Interface (`uclip gui`)**: Minimalist main screen (`Pause Sync` / `Resume Sync`, accurate security banner, paired device cards, **Clipboard Inbox**, **Network Help**, **`+ Add Device`** guided 3-step PIN wizard, **`⚙ Settings`**, and **`>_ Dev`** Developer Mode).
 
 - **Native Windows Win32 Clipboard Listener**: Event-driven `HWND_MESSAGE` + `AddClipboardFormatListener` (`WM_CLIPBOARDUPDATE`) using `ctypes`, `OpenClipboard` contention retries, `CF_UNICODETEXT` Unicode preservation, and Windows exclusion marker compliance (`ExcludeClipboardContentFromMonitorProcessing`, `CanUploadToCloudClipboard`, `CanIncludeInClipboardHistory`).
 - **Authenticated Pairing & End-to-End Encryption**:
@@ -27,7 +29,21 @@ An educational, security-first, modular prototype for cross-platform local-netwo
 
 ---
 
-## Quick Start (Windows PowerShell)
+## Standalone Windows Executable (Two Physical PCs — Zero Python Needed)
+
+See **[WINDOWS_INSTALLATION_GUIDE.md](docs/WINDOWS_INSTALLATION_GUIDE.md)** and **[PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](docs/PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md)** for full non-technical instructions!
+
+To rebuild the standalone `.exe` and portable zip from source:
+```powershell
+powershell -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1
+```
+Output artifacts (ignored by Git, audited for zero bundled secrets):
+- `dist\UniversalClipboard.exe` (`--onefile --windowed`, launches GUI cleanly on double-click)
+- `dist\UniversalClipboard-v0.2.0-win64-portable.zip` (`.exe` + installation & pairing guides)
+
+---
+
+## Quick Start for Developers (Windows PowerShell)
 
 ### 1. Create / Activate Virtual Environment & Install Dependencies
 ```powershell
@@ -43,7 +59,7 @@ $env:PYTHONPATH = "$PWD\src"
 ```powershell
 .\.venv\Scripts\pytest.exe tests -v -s -rs
 ```
-Expected result in a standard Windows desktop session: **`18 passed`**. *(Inside restricted sandboxes, `test_windows_win32_clipboard_adapter_live` skips cleanly with `winerror=5`.)*
+Expected result in a standard Windows desktop session: **`22 passed`**. *(Inside restricted sandboxes, `test_windows_win32_clipboard_adapter_live` skips cleanly with `winerror=5`.)*
 
 ### 3. Run the Self-Contained Dual-Instance Loopback Demo
 ```powershell
@@ -67,11 +83,11 @@ Terminal 2 (isolated **Virtual Peer** simulator window in Dark theme so both app
 
 *(Across two separate Windows PCs on the same Wi-Fi, run `--backend windows` on both!)*
 
-### 5. UI Screenshots (v0.1.1)
+### 5. UI Screenshots (v0.2.0)
 
-| Main Window (Light) | Main Window (Dark) | Guided Pairing Wizard | Settings Dialog | Developer Mode |
-| :---: | :---: | :---: | :---: | :---: |
-| [![Main Light](docs/screenshots/01_main_light.png)](docs/screenshots/01_main_light.png) | [![Main Dark](docs/screenshots/02_main_dark.png)](docs/screenshots/02_main_dark.png) | [![Pairing](docs/screenshots/03_pairing_wizard.png)](docs/screenshots/03_pairing_wizard.png) | [![Settings](docs/screenshots/04_settings_dialog.png)](docs/screenshots/04_settings_dialog.png) | [![Dev Mode](docs/screenshots/05_developer_mode.png)](docs/screenshots/05_developer_mode.png) |
+| Main Window (Light) | Main Window (Dark) | Guided Pairing Wizard | Settings Dialog | Developer Mode | Network & Firewall Help |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| [![Main Light](docs/screenshots/01_main_light.png)](docs/screenshots/01_main_light.png) | [![Main Dark](docs/screenshots/02_main_dark.png)](docs/screenshots/02_main_dark.png) | [![Pairing](docs/screenshots/03_pairing_wizard.png)](docs/screenshots/03_pairing_wizard.png) | [![Settings](docs/screenshots/04_settings_dialog.png)](docs/screenshots/04_settings_dialog.png) | [![Dev Mode](docs/screenshots/05_developer_mode.png)](docs/screenshots/05_developer_mode.png) | [![Network Help](docs/screenshots/06_network_help.png)](docs/screenshots/06_network_help.png) |
 
 ### 6. Headless CLI Daemon Mode
 ```powershell
@@ -85,16 +101,20 @@ Type `help` in the daemon console for commands (`pair`, `peers`, `inbox`, `apply
 
 - **Source Code (`src/uclip/`)**:
   - `config.py`, `logging_setup.py`, `__main__.py`
-  - `storage/` — `secret_store.py` (Win32 DPAPI), `trust_store.py`
+  - `storage/` — `secret_store.py` (Win32 DPAPI), `trust_store.py`, `settings_store.py`
   - `crypto/` — `identity.py`, `pairing.py`, `e2ee.py`
   - `clipboard/` — `base.py`, `windows_win32.py`, `virtual.py`, `linux_adapter.py`, `macos_adapter.py`, `factory.py`
   - `sync/` — `models.py`, `policy.py`, `loop_guard.py`, `engine.py`
-  - `discovery/` — `mdns.py`
+  - `discovery/` — `mdns.py`, `network_info.py`
   - `network/` — `framing.py`, `transport.py`
-  - `app/` — `controller.py`, `cli.py`, `gui.py`, `theme.py`, `pairing_dialog.py`, `settings_dialog.py`, `developer_window.py`
+  - `app/` — `controller.py`, `cli.py`, `gui.py`, `theme.py`, `pairing_dialog.py`, `settings_dialog.py`, `developer_window.py`, `network_help_dialog.py`
+- **Windows Packaging (`packaging/`)**:
+  - `make_icon.py`, `win_entry.py`, `universal_clipboard.spec`, `build_windows.ps1`, `assets/uclip.ico`
 - **Automated Tests (`tests/`)**:
-  - `test_crypto_and_storage.py`, `test_sync_engine.py`, `test_network_and_e2e.py`, `test_multiprocess_ipc.py`, `test_gui_v011.py`
+  - `test_crypto_and_storage.py`, `test_sync_engine.py`, `test_network_and_e2e.py`, `test_multiprocess_ipc.py`, `test_gui_v011.py`, `test_v02_networking_and_packaging.py`
 - **Deliverable Documentation (`docs/`)**:
+  - [WINDOWS_INSTALLATION_GUIDE.md](docs/WINDOWS_INSTALLATION_GUIDE.md) — Non-technical installation, first-run firewall, AppData layout & removal
+  - [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](docs/PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md) — Two-PC pairing walkthrough, troubleshooting & printable physical test checklist
   - [DEPENDENCIES_AND_TECH.md](docs/DEPENDENCIES_AND_TECH.md) — Runtime, libraries, licenses, OS APIs, and protocols
   - [ARCHITECTURE.md](docs/ARCHITECTURE.md) — System & Three-Gate Mermaid architecture diagrams + concurrency model
   - [SEQUENCE_DIAGRAMS.md](docs/SEQUENCE_DIAGRAMS.md) — Copy-to-paste, pairing, conflict, and reconnect sequences

@@ -1,10 +1,31 @@
-"""Configuration schema and defaults for the Universal Clipboard v0.1 prototype."""
+"""Configuration schema and defaults for the Universal Clipboard prototype."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import socket
+import sys
+
+
+DEFAULT_LISTEN_PORT = 47831
+
+
+def default_data_dir(profile_name: str = "") -> Path:
+    """Return an appropriate per-user data directory.
+
+    When running as a frozen Windows executable (PyInstaller) — or whenever a
+    standalone Windows user launches without an explicit `--data-dir` — state
+    MUST live under `%LOCALAPPDATA%\\UniversalClipboard` rather than next to the
+    `.exe` (which could be read-only like `Program Files` or a portable USB key).
+    """
+    safe_profile = "".join(ch if (ch.isalnum() or ch in ("-", "_")) else "_" for ch in profile_name).strip("_")
+    if getattr(sys, "frozen", False):
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        base = Path(local_app_data) / "UniversalClipboard" if local_app_data else (Path.home() / "UniversalClipboardData")
+        return base / (safe_profile or "default")
+    return Path(".uclip-data") / (safe_profile or "default")
 
 
 @dataclass(slots=True)
@@ -28,7 +49,7 @@ class AppConfig:
 
     # Ephemeral lifetime & clock bounds
     default_ttl_seconds: int = 120
-    clock_skew_allowance_seconds: int = 60
+    clock_skew_allowance_seconds: int = 120
 
     # Sync & conflict behavior
     sync_enabled: bool = True

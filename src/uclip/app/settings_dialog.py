@@ -6,6 +6,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from uclip.app.controller import ApplicationController
+from uclip.app.network_help_dialog import NetworkHelpDialog
 from uclip.app.theme import (
     FONT_BODY,
     FONT_BODY_BOLD,
@@ -13,6 +14,7 @@ from uclip.app.theme import (
     FONT_SMALL,
     FONT_TITLE,
     ThemePalette,
+    apply_window_icon,
     make_flat_button,
 )
 
@@ -39,6 +41,7 @@ class SettingsDialog:
         self.win.geometry("560x680")
         self.win.minsize(490, 540)
         self.win.configure(bg=palette.bg)
+        apply_window_icon(self.win)
         self.win.transient(parent)
         self.win.grab_set()
 
@@ -65,6 +68,13 @@ class SettingsDialog:
 
         footer = tk.Frame(outer, bg=p.bg)
         footer.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
+        make_flat_button(
+            footer,
+            text="Network & Firewall Help",
+            command=lambda: NetworkHelpDialog(self.win, self.controller, p),
+            palette=p,
+            font=FONT_SMALL,
+        ).pack(side=tk.LEFT)
         make_flat_button(footer, text="Close", command=self._close, palette=p, primary=True).pack(side=tk.RIGHT)
 
         # Scrollable middle container so every setting and device row remains accessible
@@ -233,8 +243,8 @@ class SettingsDialog:
                 bg=p.card_alt_bg,
             ).pack(side=tk.LEFT)
 
-            v_send = tk.BooleanVar(value=peer.allow_send)
-            v_recv = tk.BooleanVar(value=peer.allow_receive)
+            v_send = tk.BooleanVar(master=self.win, value=peer.allow_send)
+            v_recv = tk.BooleanVar(master=self.win, value=peer.allow_receive)
 
             def make_perm_cb(did: str, s_var: tk.BooleanVar, r_var: tk.BooleanVar):
                 return lambda: self.controller.set_peer_permissions(

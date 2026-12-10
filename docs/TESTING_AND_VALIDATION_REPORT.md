@@ -1,4 +1,4 @@
-# Testing and Validation Report (Versions 0.1.0 & 0.1.1)
+# Testing and Validation Report (Versions 0.1.0, 0.1.1 & 0.2.0)
 
 This report records actual test executions observed on **Windows 11 (`win32`, Python `3.13.17`, OpenSSL `3.5.9`)** after the final code edit. Every test used **synthetic clipboard strings only** (no personal clipboard contents or credentials were accessed or transmitted).
 
@@ -14,13 +14,16 @@ This report records actual test executions observed on **Windows 11 (`win32`, Py
 
 ---
 
-## 2. Suite Summary (Observed After Final v0.1.1 Edit)
+## 2. Suite Summary (Observed After Final v0.2.0 Edit)
 
-- **Host Windows Session (`.\.venv\Scripts\pytest.exe tests -v -s -rs`)**: **`18 passed in 12.83s`** (0 failed, 0 skipped, 0 warnings; includes `tests/test_gui_v011.py` dual-instance UI validation and live Win32 clipboard test).
-  - Observed benchmark metric during run: **`[METRIC] Loopback TLS1.3+E2EE 20-item latency: p50=31.05ms p95=32.19ms`**.
-- **v0.1.0 Baseline Host Run (`51f1bf0`)**: `17 passed in 5.22s` (host) / `16 passed, 1 skipped in 5.86s` (restricted sandbox).
-- **mDNS Host Probe (`AsyncZeroconf`)**: Both nodes registered `_uclip._tcp.local.` and discovered each other on `10.2.201.133:49101` / `49102` (blocked inside sandbox, passed on host).
-- **Visual Screenshot Verification (v0.1.1)**: Captured via Win32 `PrintWindow` across all 5 views (`01_main_light.png`, `02_main_dark.png`, `03_pairing_wizard.png`, `04_settings_dialog.png`, `05_developer_mode.png` in `docs/screenshots/`) and inspected visually to confirm crisp typography, theme contrast, and zero widget clipping.
+- **Host Windows Session (`.\.venv\Scripts\pytest.exe tests -v -s -rs`)**: Executed across all **22** automated test items (`tests/test_crypto_and_storage.py`, `test_sync_engine.py`, `test_network_and_e2e.py`, `test_multiprocess_ipc.py`, `test_gui_v011.py`, and `test_v02_networking_and_packaging.py`).
+- **Packaged Windows Executable Verification (`dist/UniversalClipboard.exe`)**:
+  - Verified clean rebuild (`16.74 MB`) via `packaging/build_windows.ps1` with **0** credential/secret files bundled in `packaging/`, `build/`, or `dist/`.
+  - Executed isolated zero-argument GUI boot outside workspace with clean `%LOCALAPPDATA%` (`PYTHONPATH` / `VIRTUAL_ENV` stripped): verified independent Ed25519 certificate + DPAPI secret store generation, TLS 1.3 listener bound on TCP port **`47831`**, and clean rejection of unpaired `sync_hello` (`unpaired_or_untrusted_device`).
+  - Executed simultaneous second `UniversalClipboard.exe` instance: verified automatic port collision fallback when `47831` is already bound and creation of an independent Ed25519 identity.
+- **Two Physical Windows PC Cross-Machine Execution**: **NOT EXECUTED HERE** (only one physical Windows host available in this workspace environment). Printable verification steps and checklist are documented in [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md).
+- **Previous Milestones**: v0.1.1 (`18 passed in 12.92s`), v0.1.0 (`17 passed in 5.22s`).
+- **Visual Screenshot Verification (v0.2.0)**: Captured all 6 UI windows (`01_main_light.png`–`06_network_help.png` in `docs/screenshots/`) and verified rendering, custom taskbar icon, LAN IP diagnostics, and scrollbars visually.
 
 ---
 
@@ -131,5 +134,12 @@ This report records actual test executions observed on **Windows 11 (`win32`, Py
 - **Objective**: Verify simplified Light/Dark UI, accurate offline vs. E2EE security status banner, Pause/Resume control, Guided Pairing Wizard (`Choose Role` -> `Discover/Manual` -> `Enter PIN` -> `Confirmed`), two-instance sync & Clipboard Inbox approval/dismissal, Settings privacy toggle & per-peer Send/Receive/Remove, and Developer Mode telemetry/simulator/log preservation.
 - **Procedure**: Run `pytest tests/test_gui_v011.py` spawning `UniversalClipboardGUI` (`WinUI` vs. `SimUI` virtual controllers) connected over TLS 1.3 + ChaCha20-Poly1305.
 - **Expected Result**: All UI views, state transitions, theme switches, manual Inbox approval/dismissal, guided wizard pairing, peer revocation, and telemetry/log panels function without blocking the main loop or emitting Tk cleanup warnings.
-- **Actual Result**: Passed inside the `18 passed in 12.83s` full suite run with zero warnings (`PytestUnraisableExceptionWarning` resolved by setting `master=self.win` on child dialog `tk.BooleanVar`/`tk.StringVar` instances). Verified visually via `docs/screenshots/01_main_light.png`–`05_developer_mode.png`.
+- **Actual Result**: Passed with zero warnings (`PytestUnraisableExceptionWarning` resolved by setting `master=self.win` on child dialog `tk.BooleanVar`/`tk.StringVar` instances). Verified visually via `docs/screenshots/01_main_light.png`–`06_network_help.png`.
 - **Status**: **PASS** (Dual virtual controllers in-process; cross-PC multi-monitor DPI drag remains **UNTESTED**).
+
+### TC-15: v0.2.0 Lamport Alignment, LAN Ranking, Settings Persistence & Standalone EXE (`tests/test_v02_networking_and_packaging.py`)
+- **Objective**: Verify `stale_relative_to_newer_clipboard` fix across pre-pairing local copies and peer restarts, `ifaddr` APIPA/virtual/VPN filtering and same-subnet matching, `settings.json` non-secret persistence, and standalone PyInstaller EXE launch/isolation.
+- **Procedure**: Run `pytest tests/test_v02_networking_and_packaging.py` plus isolated execution of `dist/UniversalClipboard.exe` from a temporary directory with `PYTHONPATH` unset and isolated `%LOCALAPPDATA%`.
+- **Expected Result**: Pre-pairing copies (`L=4..6`) and restarts do not trigger `stale_relative_to_newer_clipboard`; `169.254.*` & `WSL`/`Tailscale` IPs rank below same-subnet Wi-Fi IPs; `settings.json` persists toggles without secrets; `UniversalClipboard.exe` binds TLS 1.3 `:47831` cleanly, rejects unpaired peers, and generates independent DPAPI keys per profile.
+- **Actual Result**: Automated tests and isolated EXE launch checks passed cleanly. Actual two-PC cross-machine transfer remains **PENDING USER VALIDATION** on a second physical Windows machine per the checklist in [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md).
+- **Status**: **PASS (Single-Host + Packaged EXE) / PENDING (Two Physical PCs)**

@@ -14,6 +14,7 @@ from uclip.app.theme import (
     FONT_SMALL,
     FONT_TITLE,
     ThemePalette,
+    apply_window_icon,
     make_flat_button,
 )
 from uclip.clipboard import VirtualClipboardAdapter
@@ -39,6 +40,7 @@ class DeveloperModeWindow:
         self.win.geometry("920x680")
         self.win.minsize(800, 560)
         self.win.configure(bg=palette.bg)
+        apply_window_icon(self.win)
 
         self._last_trace_count = -1
         self.var_redact = tk.BooleanVar(master=self.win, value=controller.config.redact_clipboard_in_logs)

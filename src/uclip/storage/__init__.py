@@ -7,6 +7,7 @@ from uclip.storage.secret_store import (
     WindowsDpapiSecretStore,
     create_secret_store,
 )
+from uclip.storage.settings_store import SettingsStore
 from uclip.storage.trust_store import PairedPeer, TrustedPeerStore
 
 __all__ = [
@@ -14,6 +15,7 @@ __all__ = [
     "PosixFileSecretStore",
     "SecretStore",
     "SecretStoreError",
+    "SettingsStore",
     "TrustedPeerStore",
     "WindowsDpapiSecretStore",
     "create_secret_store",

@@ -1,8 +1,10 @@
-"""Light and dark visual themes and typography tokens for Universal Clipboard v0.1.1."""
+"""Light and dark visual themes and typography tokens for Universal Clipboard."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
+import sys
 import tkinter as tk
 from tkinter import ttk
 
@@ -175,3 +177,33 @@ def make_flat_button(
         cursor="hand2",
         highlightthickness=0,
     )
+
+
+def find_app_icon_path() -> Path | None:
+    """Locate `uclip.ico` in bundled PyInstaller `_MEIPASS` or source repository."""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "uclip.ico")
+        candidates.append(Path(meipass) / "packaging" / "assets" / "uclip.ico")
+    here = Path(__file__).resolve()
+    # Repository layout: src/uclip/app/theme.py -> repo/packaging/assets/uclip.ico
+    candidates.append(here.parents[3] / "packaging" / "assets" / "uclip.ico")
+    candidates.append(here.parent / "uclip.ico")
+    for p in candidates:
+        if p.exists():
+            return p
+    return None
+
+
+def apply_window_icon(win: tk.Wm) -> None:
+    """Apply the Windows `.ico` icon cleanly if available (never raises if absent)."""
+    if sys.platform != "win32":
+        return
+    ico = find_app_icon_path()
+    if ico is None:
+        return
+    try:
+        win.iconbitmap(default=str(ico))
+    except Exception:
+        pass
