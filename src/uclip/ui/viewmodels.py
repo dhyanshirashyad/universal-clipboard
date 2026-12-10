@@ -1,0 +1,601 @@
+"""Pure presentation ViewModels projecting AppStatusSnapshot into UI-friendly models.
+
+Zero GUI toolkit imports: keeps business state formatting, human-readable wording,
+and UI action availability cleanly testable and decoupled from PySide6 widgets.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import time
+from typing import TYPE_CHECKING
+
+from uclip.network import PeerConnectionState
+
+if TYPE_CHECKING:
+    from uclip.app.controller import AppStatusSnapshot
+
+
+PRIVACY_HEURISTIC_NOTE = (
+    "Heuristic secret filtering checks clipboard text, HTML, and RTF for common API keys, "
+    "tokens, private keys, and authorization headers. It cannot catch every password or secret; "
+    "use Manual Approval mode if you routinely copy highly sensitive credentials."
+)
+
+
+def format_bytes(num_bytes: int) -> str:
+    val = max(0, int(num_bytes))
+    if val < 1024:
+        return f"{val} B"
+    if val < 1024 * 1024:
+        return f"{val / 1024.0:.1f} KB"
+    if val < 1024 * 1024 * 1024:
+        return f"{val / (1024.0 * 1024.0):.1f} MB"
+    return f"{val / (1024.0 * 1024.0 * 1024.0):.2f} GB"
+
+
+def format_speed(speed_bps: float) -> str:
+    if speed_bps <= 0:
+        return "0 KB/s"
+    if speed_bps < 1024 * 1024:
+        return f"{speed_bps / 1024.0:.0f} KB/s"
+    return f"{speed_bps / (1024.0 * 1024.0):.1f} MB/s"
+
+
+def format_eta(seconds: float | None) -> str:
+    if seconds is None or seconds < 0:
+        return ""
+    total = int(round(seconds))
+    if total < 60:
+        return f"{total}s left"
+    mins, secs = divmod(total, 60)
+    if mins < 60:
+        return f"{mins}m {secs}s left"
+    hours, mins = divmod(mins, 60)
+    return f"{hours}h {mins}m left"
+
+
+def format_age(created_monotonic: float, now_monotonic: float | None = None) -> str:
+    now = time.monotonic() if now_monotonic is None else now_monotonic
+    delta = max(0, int(now - created_monotonic))
+    if delta < 5:
+        return "Just now"
+    if delta < 60:
+        return f"{delta}s ago"
+    mins = delta // 60
+    if mins < 60:
+        return f"{mins}m ago"
+    hours = mins // 60
+    return f"{hours}h ago"
+
+
+def state_badge_spec(state: PeerConnectionState | str) -> tuple[str, str]:
+    val = state.value if isinstance(state, PeerConnectionState) else str(state)
+    mapping: dict[str, tuple[str, str]] = {
+        PeerConnectionState.CONNECTED.value: ("Connected", "success"),
+        PeerConnectionState.DISCOVERING.value: ("Discovering", "accent"),
+        PeerConnectionState.CONNECTING.value: ("Connecting", "accent"),
+        PeerConnectionState.AUTHENTICATING.value: ("Authenticating", "accent"),
+        PeerConnectionState.RECONNECTING.value: ("Reconnecting", "warning"),
+        PeerConnectionState.SYNC_PAUSED.value: ("Paused", "warning"),
+        PeerConnectionState.TEMPORARILY_DISCONNECTED.value: ("Disconnected", "neutral"),
+        PeerConnectionState.PEER_UNAVAILABLE.value: ("Offline", "neutral"),
+        PeerConnectionState.DISCONNECTED.value: ("Disconnected", "neutral"),
+        PeerConnectionState.AUTH_FAILED.value: ("Security Rejected", "danger"),
+        PeerConnectionState.TRUST_REVOKED.value: ("Revoked", "danger"),
+        PeerConnectionState.SHUTTING_DOWN.value: ("Closing", "neutral"),
+    }
+    return mapping.get(val, (val.replace("_", " ").title(), "neutral"))
+
+
+def _platform_icon_name(platform_family: str, is_simulated: bool) -> str:
+    if is_simulated or platform_family == "virtual":
+        return "virtual_device"
+    if platform_family in ("ios", "ipados", "android"):
+        return "smartphone"
+    return "laptop"
+
+
+@dataclass(frozen=True, slots=True)
+class DashboardVM:
+    sync_state_tone: str
+    sync_state_label: str
+    sync_headline: str
+    sync_subtext: str
+    pause_resume_label: str
+    pause_resume_icon: str
+    security_pill_label: str
+    security_pill_tone: str
+    security_detail: str
+    alert_tone: str | None
+    alert_title: str
+    alert_message: str
+    connected_count: int
+    paired_count: int
+    pending_inbox_count: int
+    active_transfer_count: int
+    items_sent_count: int
+    items_received_count: int
+    staging_usage_text: str
+    lan_address_text: str
+    local_device_name: str
+    local_short_id: str
+    local_is_simulated: bool
+    file_sync_enabled: bool
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceItemVM:
+    device_id: str
+    device_name: str
+    short_id: str
+    cert_fingerprint_short: str
+    cert_fingerprint_full: str
+    platform_family: str
+    platform_label: str
+    is_simulated: bool
+    is_connected: bool
+    can_reconnect: bool
+    can_disconnect: bool
+    state_value: str
+    state_label: str
+    state_tone: str
+    endpoint_text: str
+    rtt_text: str
+    allow_send: bool
+    allow_receive: bool
+    last_error: str
+    attempt_count: int
+    paired_at_iso: str
+    icon_name: str
+
+
+@dataclass(frozen=True, slots=True)
+class ActivityItemVM:
+    event_id: str
+    origin_device_name: str
+    content_type: str
+    type_badge: str
+    icon_name: str
+    outcome: str
+    outcome_label: str
+    outcome_tone: str
+    summary_label: str
+    preview_text: str
+    byte_size_text: str
+    format_chips: tuple[str, ...]
+    age_text: str
+    can_apply: bool
+    is_pending: bool
+    lamport_clock: int
+    origin_seq: int
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class TransferItemVM:
+    transfer_id: str
+    label: str
+    peer_device_name: str
+    direction: str
+    direction_label: str
+    icon_name: str
+    is_folder: bool
+    file_count: int
+    dir_count: int
+    count_summary: str
+    state: str
+    state_label: str
+    state_tone: str
+    progress_ratio: float
+    progress_percent: int
+    progress_text: str
+    speed_text: str
+    eta_text: str
+    error: str
+    staged_paths: tuple[str, ...]
+    stage_dir: str
+    can_accept: bool
+    can_reject: bool
+    can_cancel: bool
+    can_copy_to_clipboard: bool
+    can_open_folder: bool
+    can_clear: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SettingsVM:
+    sync_enabled: bool
+    send_enabled: bool
+    receive_enabled: bool
+    auto_apply_remote: bool
+    respect_os_privacy_formats: bool
+    sensitive_pattern_filter: bool
+    redact_clipboard_in_logs: bool
+    pause_on_screen_lock: bool
+    hide_to_tray_on_close: bool
+    start_on_boot: bool
+    notifications_enabled: bool
+    file_sync_enabled: bool
+    auto_accept_files: bool
+    max_file_transfer_mib: int
+    staging_usage_text: str
+    saved_theme: str
+    local_device_name: str
+    local_short_id: str
+    cert_fingerprint_sha256: str
+    secret_protection_level: str
+    clipboard_backend_name: str
+    privacy_limitation_note: str = PRIVACY_HEURISTIC_NOTE
+
+
+def build_dashboard_vm(snap: AppStatusSnapshot) -> DashboardVM:
+    connected_count = len(snap.active_sessions)
+    paired_count = len(snap.paired_peers)
+    pending_inbox_count = sum(
+        1 for item in snap.inbox if not item.applied_manually and item.outcome in ("held_in_inbox", "manual_required")
+    )
+    active_transfer_count = sum(
+        1
+        for tr in snap.file_transfers
+        if tr.state in ("queued", "offering", "awaiting_approval", "transferring", "finalizing")
+    )
+
+    alert_tone: str | None = None
+    alert_title = ""
+    alert_message = ""
+    has_auth_error = any(
+        st.state == PeerConnectionState.AUTH_FAILED for st in snap.peer_states.values()
+    )
+
+    if snap.system_suspended:
+        sync_state_tone = "warning"
+        sync_state_label = "Suspended"
+        sync_headline = "Synchronization on Standby"
+        sync_subtext = "Windows is entering sleep; connections will recover automatically on wake."
+        alert_tone = "warning"
+        alert_title = "Windows sleep detected"
+        alert_message = "Clipboard sync pauses safely during system suspend and resumes after wake."
+    elif snap.screen_locked:
+        sync_state_tone = "warning"
+        sync_state_label = "Locked"
+        sync_headline = "Paused While Screen Locked"
+        sync_subtext = "Clipboard monitoring is paused to keep your lock-screen session private."
+        alert_tone = "warning"
+        alert_title = "Session locked"
+        alert_message = "Synchronization will resume automatically as soon as you unlock Windows."
+    elif not snap.sync_enabled:
+        sync_state_tone = "warning"
+        sync_state_label = "Paused"
+        sync_headline = "Synchronization Paused"
+        sync_subtext = "Resume syncing to send and receive clipboard updates with paired devices."
+    elif has_auth_error:
+        sync_state_tone = "danger"
+        sync_state_label = "Attention Needed"
+        sync_headline = "Device Verification Failed"
+        sync_subtext = "A peer failed certificate verification. Check Devices for details."
+        alert_tone = "danger"
+        alert_title = "Security verification warning"
+        alert_message = "One or more paired peers failed TLS identity verification and were blocked."
+    elif connected_count > 0:
+        sync_state_tone = "success"
+        sync_state_label = "Active"
+        noun = "device" if connected_count == 1 else "devices"
+        sync_headline = f"Syncing with {connected_count} {noun}"
+        sync_subtext = (
+            "Copy text, rich formatting, images, or files anywhere on Windows to share automatically."
+            if snap.auto_apply_remote
+            else "Incoming items are held in Activity until you approve them."
+        )
+    elif paired_count > 0:
+        sync_state_tone = "neutral"
+        sync_state_label = "Waiting"
+        sync_headline = "Ready — Waiting for Devices"
+        sync_subtext = "Paired devices are currently offline or on another network. Reconnects automatically."
+    else:
+        sync_state_tone = "accent"
+        sync_state_label = "Setup Ready"
+        sync_headline = "Pair Your First Device"
+        sync_subtext = "Connect another Windows PC on your local Wi-Fi or Ethernet to share clipboards."
+
+    dpapi_active = "dpapi" in snap.secret_protection_level.lower()
+    if snap.local_is_simulated:
+        security_pill_label = "TLS 1.3 Encrypted • Simulated"
+        security_pill_tone = "accent"
+        security_detail = "Running with virtual test clipboard; LAN transport uses Mutual TLS 1.3."
+    elif dpapi_active:
+        security_pill_label = "TLS 1.3 + DPAPI Protected"
+        security_pill_tone = "success"
+        security_detail = "End-to-end authenticated TLS 1.3 transport; device keys sealed via Windows DPAPI."
+    else:
+        security_pill_label = "TLS 1.3 Encrypted"
+        security_pill_tone = "accent"
+        security_detail = f"Mutual TLS 1.3 transport; local credential store ({snap.secret_protection_level})."
+
+    lan_ip = snap.local_ipv4_addresses[0] if snap.local_ipv4_addresses else snap.listen_host
+    lan_address_text = f"{lan_ip}:{snap.listen_port}" if snap.listen_port > 0 else lan_ip
+
+    return DashboardVM(
+        sync_state_tone=sync_state_tone,
+        sync_state_label=sync_state_label,
+        sync_headline=sync_headline,
+        sync_subtext=sync_subtext,
+        pause_resume_label="Pause Sync" if snap.sync_enabled else "Resume Sync",
+        pause_resume_icon="pause" if snap.sync_enabled else "play",
+        security_pill_label=security_pill_label,
+        security_pill_tone=security_pill_tone,
+        security_detail=security_detail,
+        alert_tone=alert_tone,
+        alert_title=alert_title,
+        alert_message=alert_message,
+        connected_count=connected_count,
+        paired_count=paired_count,
+        pending_inbox_count=pending_inbox_count,
+        active_transfer_count=active_transfer_count,
+        items_sent_count=snap.stats.local_events_emitted + snap.files_sent_count,
+        items_received_count=snap.stats.remote_applied_to_os + snap.files_received_count,
+        staging_usage_text=format_bytes(snap.staging_usage_bytes),
+        lan_address_text=lan_address_text,
+        local_device_name=snap.device_name,
+        local_short_id=snap.short_id,
+        local_is_simulated=snap.local_is_simulated,
+        file_sync_enabled=snap.file_sync_enabled,
+    )
+
+
+def build_device_vms(snap: AppStatusSnapshot) -> list[DeviceItemVM]:
+    sessions_by_id = {s.device_id: s for s in snap.active_sessions}
+    items: list[DeviceItemVM] = []
+    for peer in snap.paired_peers:
+        session = sessions_by_id.get(peer.device_id)
+        status = snap.peer_states.get(peer.device_id)
+        state = status.state if status is not None else (
+            PeerConnectionState.CONNECTED if session is not None else PeerConnectionState.DISCONNECTED
+        )
+        state_label, state_tone = state_badge_spec(state)
+        is_connected = session is not None
+        if peer.is_simulated or peer.platform_family == "virtual":
+            platform_label = "Simulated Device"
+        elif peer.platform_family == "windows":
+            platform_label = "Windows PC"
+        else:
+            platform_label = peer.platform_family.title() or "Desktop"
+
+        if session is not None:
+            endpoint_text = f"{session.host}:{session.port}"
+            rtt_text = f"{session.last_rtt_ms:.0f} ms" if session.last_rtt_ms is not None else "Live"
+        elif peer.last_host:
+            endpoint_text = f"{peer.last_host}:{peer.last_port}" if peer.last_port else peer.last_host
+            rtt_text = ""
+        else:
+            endpoint_text = "Auto-discover via mDNS"
+            rtt_text = ""
+
+        can_disconnect = is_connected or state in (
+            PeerConnectionState.CONNECTING,
+            PeerConnectionState.AUTHENTICATING,
+            PeerConnectionState.RECONNECTING,
+        )
+        can_reconnect = (not is_connected) and (
+            state
+            in (
+                PeerConnectionState.TEMPORARILY_DISCONNECTED,
+                PeerConnectionState.PEER_UNAVAILABLE,
+                PeerConnectionState.DISCONNECTED,
+                PeerConnectionState.RECONNECTING,
+                PeerConnectionState.AUTH_FAILED,
+            )
+            or peer.device_id in snap.temporarily_disconnected_peer_ids
+        )
+
+        items.append(
+            DeviceItemVM(
+                device_id=peer.device_id,
+                device_name=peer.device_name,
+                short_id=peer.device_id[:8],
+                cert_fingerprint_short=peer.cert_fingerprint_sha256[:16],
+                cert_fingerprint_full=peer.cert_fingerprint_sha256,
+                platform_family=peer.platform_family,
+                platform_label=platform_label,
+                is_simulated=peer.is_simulated or peer.platform_family == "virtual",
+                is_connected=is_connected,
+                can_reconnect=can_reconnect,
+                can_disconnect=can_disconnect,
+                state_value=state.value,
+                state_label=state_label,
+                state_tone=state_tone,
+                endpoint_text=endpoint_text,
+                rtt_text=rtt_text,
+                allow_send=peer.allow_send,
+                allow_receive=peer.allow_receive,
+                last_error=status.last_error if status is not None else "",
+                attempt_count=status.attempt_count if status is not None else 0,
+                paired_at_iso=peer.paired_at_iso,
+                icon_name=_platform_icon_name(peer.platform_family, peer.is_simulated),
+            )
+        )
+    items.sort(key=lambda d: (0 if d.is_connected else 1, d.device_name.lower()))
+    return items
+
+
+def build_activity_vms(
+    snap: AppStatusSnapshot,
+    filter_mode: str = "all",
+    now_monotonic: float | None = None,
+) -> list[ActivityItemVM]:
+    now = time.monotonic() if now_monotonic is None else now_monotonic
+    vms: list[ActivityItemVM] = []
+    for entry in reversed(snap.inbox):
+        ev = entry.event
+        is_pending = (not entry.applied_manually) and entry.outcome in ("held_in_inbox", "manual_required")
+        if filter_mode == "pending" and not is_pending:
+            continue
+        if filter_mode == "applied" and is_pending:
+            continue
+
+        fids = [(r.format_id or "").lower() for r in (ev.representations or ())]
+        ctype = (ev.content_type or "").lower()
+        if any("image/" in f for f in fids) or "image" in ctype:
+            type_badge = "Image"
+            icon_name = "image"
+        elif any(("html" in f or "rtf" in f) for f in fids) or ctype in ("rich_bundle", "html", "rtf"):
+            type_badge = "Rich Text"
+            icon_name = "rich_text"
+        else:
+            type_badge = "Plain Text"
+            icon_name = "plain_text"
+
+        chips: list[str] = []
+        if ev.representations:
+            fmt_aliases = {
+                "text/plain": "Text",
+                "text/html": "HTML",
+                "text/rtf": "RTF",
+                "image/png": "PNG",
+                "application/x-uclip-files": "Files",
+            }
+            for rep in ev.representations:
+                fid = (rep.format_id or "").lower()
+                fmt = fmt_aliases.get(fid, fid.split("/")[-1].upper() or "Data")
+                if fmt not in chips:
+                    chips.append(fmt)
+        if not chips:
+            chips.append(type_badge)
+
+        if entry.applied_manually or entry.outcome == "applied":
+            outcome_label = "Applied"
+            outcome_tone = "success"
+        elif is_pending:
+            outcome_label = "Pending Approval"
+            outcome_tone = "warning"
+        elif "rejected" in entry.outcome or "blocked" in entry.outcome:
+            outcome_label = "Blocked"
+            outcome_tone = "danger"
+        else:
+            outcome_label = entry.outcome.replace("_", " ").title()
+            outcome_tone = "neutral"
+
+        raw_preview = ev.text.strip() if ev.text else ev.summary_label
+        if not raw_preview:
+            raw_preview = f"{type_badge} item ({format_bytes(ev.byte_length)})"
+        preview_single_line = " ".join(raw_preview.splitlines())
+        if len(preview_single_line) > 140:
+            preview_single_line = preview_single_line[:137] + "..."
+
+        vms.append(
+            ActivityItemVM(
+                event_id=ev.event_id,
+                origin_device_name=ev.origin_device_name or ev.origin_device_id[:8],
+                content_type=ctype,
+                type_badge=type_badge,
+                icon_name=icon_name,
+                outcome=entry.outcome,
+                outcome_label=outcome_label,
+                outcome_tone=outcome_tone,
+                summary_label=ev.summary_label or type_badge,
+                preview_text=preview_single_line,
+                byte_size_text=format_bytes(ev.byte_length),
+                format_chips=tuple(chips[:4]),
+                age_text=format_age(entry.received_monotonic, now),
+                can_apply=is_pending,
+                is_pending=is_pending,
+                lamport_clock=ev.lamport_clock,
+                origin_seq=ev.origin_seq,
+                reason=entry.reason,
+            )
+        )
+    return vms
+
+
+def build_transfer_vms(snap: AppStatusSnapshot) -> list[TransferItemVM]:
+    vms: list[TransferItemVM] = []
+    for tr in reversed(snap.file_transfers):
+        state = tr.state
+        state_map: dict[str, tuple[str, str]] = {
+            "queued": ("Queued", "neutral"),
+            "offering": ("Offering", "accent"),
+            "awaiting_approval": ("Awaiting Approval", "warning"),
+            "transferring": ("Transferring", "accent"),
+            "finalizing": ("Verifying SHA-256", "accent"),
+            "completed": ("Completed", "success"),
+            "cancelled": ("Cancelled", "neutral"),
+            "failed": ("Failed", "danger"),
+            "rejected": ("Declined", "neutral"),
+        }
+        state_label, state_tone = state_map.get(state, (state.title(), "neutral"))
+        ratio = (tr.bytes_transferred / tr.total_bytes) if tr.total_bytes > 0 else (1.0 if state == "completed" else 0.0)
+        ratio = max(0.0, min(1.0, ratio))
+        pct = int(round(ratio * 100))
+
+        is_folder = tr.dir_count > 0 or tr.file_count > 1
+        parts: list[str] = []
+        if tr.file_count > 0:
+            parts.append(f"{tr.file_count} file" if tr.file_count == 1 else f"{tr.file_count} files")
+        if tr.dir_count > 0:
+            parts.append(f"{tr.dir_count} folder" if tr.dir_count == 1 else f"{tr.dir_count} folders")
+        count_summary = ", ".join(parts) if parts else "0 items"
+
+        progress_text = f"{format_bytes(tr.bytes_transferred)} / {format_bytes(tr.total_bytes)}"
+        speed_text = format_speed(tr.speed_bps) if state in ("transferring", "finalizing") else ""
+        eta_text = format_eta(tr.eta_seconds) if state == "transferring" else ""
+        is_incoming = tr.direction == "incoming"
+
+        vms.append(
+            TransferItemVM(
+                transfer_id=tr.transfer_id,
+                label=tr.label or count_summary,
+                peer_device_name=tr.peer_device_name or tr.peer_device_id[:8],
+                direction=tr.direction,
+                direction_label="Incoming" if is_incoming else "Outgoing",
+                icon_name="folder" if is_folder else "file",
+                is_folder=is_folder,
+                file_count=tr.file_count,
+                dir_count=tr.dir_count,
+                count_summary=count_summary,
+                state=state,
+                state_label=state_label,
+                state_tone=state_tone,
+                progress_ratio=ratio,
+                progress_percent=pct,
+                progress_text=progress_text,
+                speed_text=speed_text,
+                eta_text=eta_text,
+                error=tr.error,
+                staged_paths=tuple(tr.staged_paths),
+                stage_dir=tr.stage_dir,
+                can_accept=is_incoming and state == "awaiting_approval",
+                can_reject=is_incoming and state == "awaiting_approval",
+                can_cancel=state in ("queued", "offering", "awaiting_approval", "transferring", "finalizing"),
+                can_copy_to_clipboard=is_incoming and state == "completed" and len(tr.staged_paths) > 0,
+                can_open_folder=is_incoming and state == "completed" and bool(tr.stage_dir),
+                can_clear=state in ("completed", "cancelled", "failed", "rejected"),
+            )
+        )
+    return vms
+
+
+def build_settings_vm(snap: AppStatusSnapshot, saved_theme: str) -> SettingsVM:
+    caps = snap.capabilities
+    return SettingsVM(
+        sync_enabled=snap.sync_enabled,
+        send_enabled=snap.send_enabled,
+        receive_enabled=snap.receive_enabled,
+        auto_apply_remote=snap.auto_apply_remote,
+        respect_os_privacy_formats=snap.respect_os_privacy_formats,
+        sensitive_pattern_filter=snap.sensitive_pattern_filter,
+        redact_clipboard_in_logs=snap.redact_clipboard_in_logs,
+        pause_on_screen_lock=snap.pause_on_screen_lock,
+        hide_to_tray_on_close=snap.hide_to_tray_on_close,
+        start_on_boot=snap.start_on_boot,
+        notifications_enabled=snap.notifications_enabled,
+        file_sync_enabled=snap.file_sync_enabled,
+        auto_accept_files=snap.auto_accept_files,
+        max_file_transfer_mib=max(1, int(round(snap.max_file_transfer_bytes / (1024 * 1024)))),
+        staging_usage_text=format_bytes(snap.staging_usage_bytes),
+        saved_theme=saved_theme if saved_theme in ("light", "dark", "system") else "system",
+        local_device_name=snap.device_name,
+        local_short_id=snap.short_id,
+        cert_fingerprint_sha256=snap.cert_fingerprint_sha256,
+        secret_protection_level=snap.secret_protection_level,
+        clipboard_backend_name=caps.backend_name,
+    )

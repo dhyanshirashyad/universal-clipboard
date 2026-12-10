@@ -4,12 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "universal-clipboard"
-version = "0.4.0"
+version = "0.5.0"
 description = "Educational, security-first preliminary prototype for cross-platform Universal Clipboard synchronization over LAN."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
+    "PySide6>=6.8,<7.0",
     "cryptography>=43.0.0",
     "zeroconf>=0.136.0",
 ]

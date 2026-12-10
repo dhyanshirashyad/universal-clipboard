@@ -21,7 +21,6 @@ from uclip.app.power_monitor import (
     _WTS_SESSION_LOCK,
     _WTS_SESSION_UNLOCK,
 )
-from uclip.app.settings_dialog import SettingsDialog
 from uclip.app.single_instance import SingleInstanceGuard
 from uclip.clipboard import VirtualClipboardAdapter
 from uclip.clipboard.windows_win32 import WindowsClipboardAdapter
@@ -38,7 +37,7 @@ from uclip.sync import EventOutcome
 def _wait_tk(gui: UniversalClipboardGUI, predicate, timeout: float = 4.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        gui.root.update()
+        gui.app.processEvents()
         gui.refresh()
         if predicate():
             return True
@@ -386,25 +385,26 @@ def test_gui_v022_lock_status_settings_and_peer_state_badges(tmp_path):
     cfg_a = AppConfig(device_name="GuiWin", data_dir=tmp_path / "ga", listen_host="127.0.0.1", clipboard_backend="virtual", enable_mdns=False)
     ctrl = ApplicationController(cfg_a, clipboard_adapter=VirtualClipboardAdapter("GuiWin"))
     ctrl.start_in_background_thread()
-    gui = UniversalClipboardGUI(ctrl, initial_theme="light")
+    gui = UniversalClipboardGUI(ctrl, initial_theme="light", enable_tray=False)
     try:
         gui.refresh()
-        assert "Sync Active" in gui.lbl_sync_status.cget("text")
+        dash = gui.window.dashboard_view
+        assert "Setup Ready" in dash.sync_pill._lbl_text.text()  # noqa: SLF001
 
         # Screen lock reflection in GUI banner
         ctrl.power_monitor.handle_session_event_code(_WTS_SESSION_LOCK)
-        assert _wait_tk(gui, lambda: "Screen Locked" in gui.lbl_sync_status.cget("text"))
+        assert _wait_tk(gui, lambda: "Locked" in dash.sync_pill._lbl_text.text())  # noqa: SLF001
 
         # Unlock restores active UI indicator
         ctrl.power_monitor.handle_session_event_code(_WTS_SESSION_UNLOCK)
-        assert _wait_tk(gui, lambda: "Sync Active" in gui.lbl_sync_status.cget("text"))
+        assert _wait_tk(gui, lambda: "Setup Ready" in dash.sync_pill._lbl_text.text())  # noqa: SLF001
 
-        # Settings dialog exposes pause_on_screen_lock toggle and persists cleanly
-        dlg = gui.open_settings()
-        assert dlg.var_lock_pause.get() is True
-        dlg.var_lock_pause.set(False)
-        dlg._save_flags()
-        dlg._close()
+        # Settings view exposes pause_on_screen_lock toggle and persists cleanly
+        gui.open_settings()
+        sv = gui.window.settings_view
+        assert sv.sw_lock.isChecked() is True
+        sv.sw_lock.setChecked(False)
+        gui.app.processEvents()
         assert ctrl.config.pause_on_screen_lock is False
     finally:
-        gui._on_close()
+        gui.exit_application()

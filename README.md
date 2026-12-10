@@ -1,12 +1,23 @@
-# Universal Clipboard — Windows Prototype (v0.4.0)
+# Universal Clipboard — Windows Prototype (v0.5.0)
 
 An educational, security-first, modular prototype for Windows-to-Windows local-network encrypted clipboard synchronization (plain text, HTML/RTF rich text, lossless PNG/DIB images, and streamed files/folders), grounded directly in the project's foundational research (*Clipboard Project — Foundational Research and Technical Education*, Dec 8, 2026).
 
-> **Verified Platform Scope (v0.4.0)**: Native Win32 multi-format & file clipboard capture & reconstruction (`CF_UNICODETEXT`, `HTML Format`, `Rich Text Format`, `PNG`, `CF_DIBV5`, `CF_DIB`, `CF_HDROP` + `Preferred DropEffect = DROPEFFECT_COPY`), dedicated bounded-memory `128 KiB` encrypted file/folder streaming (`uclip.files`, SHA-256 verification, atomic `.incomplete` -> `ready/` staging), Windows DPAPI key protection, hardened TLS 1.3 + ChaCha20-Poly1305 AEAD sync with priority scheduling, background Win32 system tray (`Shell_NotifyIconW`) close-to-tray sync, offline replay prevention, expanded sensitive-token filtering, direct main-window **Revoke Trust** controls, optional per-user Windows sign-in startup (`HKCU\...\Run` with `--background`), per-user single-instance enforcement, Windows power/sleep/lock-screen lifecycle recovery, simplified Light/Dark Tkinter frontend, and end-to-end tested PyInstaller executable (`dist/UniversalClipboard.exe`) are **tested and verified on Windows 11 (`x86_64`)**. Live third-party desktop app pasting and two-laptop physical Wi-Fi Explorer `Ctrl+C`/`Ctrl+V` validation await user verification using the 34-point checklist in [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](docs/PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md). Secondary prototype skeletons for Linux/macOS and mobile compatibility notes remain **untested**.
+> **Verified Platform Scope (v0.5.0)**: Redesigned **PySide6 (`Qt 6.12 Widgets + QtSvg`)** flagship desktop interface with original geometric branding, centralized **Design System (`Light` / `Dark` / `System` auto theme, Windows DWM titlebars, WCAG AA verified tokens, `OutCubic` reduced-motion-aware transitions, UIA/keyboard focus)**, 5 modular views (**Overview**, **Devices**, **Activity & Inbox**, **File Transfers**, **Settings**), Guided 4-step Pairing Wizard, non-modal Developer Console, Network & Firewall Diagnostics, pure ViewModel separation (`src/uclip/ui/viewmodels.py`), Win32 `CF_UNICODETEXT` / `HTML Format` / `RTF` / `PNG` / `CF_DIBV5` / `CF_HDROP` sync, `128 KiB` SHA-256 file streaming, Windows DPAPI + TLS 1.3 + ChaCha20-Poly1305 AEAD, background Win32 system tray, power/sleep/lock lifecycle recovery, and standalone PyInstaller executable (`dist/UniversalClipboard.exe`) are **tested and verified on Windows 11 (`x86_64`)**. Live two-laptop physical Wi-Fi validation and third-party desktop app paste matrix remain pending user testing with the checklist in [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](docs/PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md). Secondary OS adapters (Linux/macOS/mobile) remain **untested**.
 
 ---
 
-## Key Capabilities (v0.4.0)
+## Key Capabilities (v0.5.0)
+
+- **Flagship PySide6 Interface & Design System ([docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md), New in v0.5.0)**:
+  - **Original "Clipboard Continuity" Visual Identity & Cohesive Design Tokens (`src/uclip/ui/`)**: Custom cobalt-to-teal twin-sheet geometric emblem across vector SVG sidebar chrome, regenerated `uclip.ico`, and live state tray icons (`connected`, `ready`, `paused`, `error`). Supports **Light**, **Dark**, and **System** (`AppsUseLightTheme` registry detection) with native Windows 10/11 DWM titlebar synchronization (`dwmapi.dll`) and reduced-motion detection (`SPI_GETCLIENTAREAANIMATION`).
+  - **Five Modular Views + Keyboard Shortcuts (`Ctrl+1..5`, `Ctrl+,`, `Ctrl+P`, `Ctrl+D`)**:
+    - **Overview (`DashboardView`)**: Hero sync status & explicit security posture (`TLS 1.3 + DPAPI Protected`), prominent Pause/Resume CTA, quick Pair/Send Files actions, 3-metric strip, responsive preview cards (`780x540` min width without clipping).
+    - **Devices (`DevicesView`)**: Cryptographic trust guarantee banner, per-device Physical vs Simulated cards, Send/Receive toggle switches, Disconnect/Reconnect, and two-step inline **Revoke Trust -> Confirm Revoke** flow.
+    - **Activity & Inbox (`ActivityView`)**: Filter pills (`All`, `Pending Approval`, `Applied`), format chips (`Text`, `HTML`, `RTF`, `PNG`), safe plaintext preview (zero script execution), Apply/Dismiss approvals.
+    - **File Transfers (`TransfersView`)**: Dedicated queue with smooth `AnimatedProgressBar`, MB/s, MiB progress, ETA, Accept/Decline/Cancel, Copy to Clipboard, Open Staging Folder, Clear Staged cache.
+    - **Settings (`SettingsView`)**: Grouped Appearance (`Light`/`Dark`/`System`), Sync, File Transfer caps, Privacy & Security (with honest heuristic limitation callout), System Tray/Autostart, Notifications, and Device Identity.
+  - **Themed Guided Modals**: 4-step `GuidedPairingDialog` (`Mode -> Locate -> Verify PIN -> Connected + 6-digit SAS + Cert Fingerprint`), `DeveloperDialog` (telemetry, synthetic testing, filterable redacted logs), and `NetworkHelpDialog`.
+  - **Pure MVVM Boundary (`src/uclip/ui/viewmodels.py`)**: Projects `AppStatusSnapshot` cleanly with zero Qt dependencies.
 
 - **Encrypted Streaming File & Folder Transfers (`CF_HDROP`, New in v0.4.0)**:
   - **Native Explorer Copy & Paste**: Captures single files, multi-file selections, nested folders, empty folders, zero-byte files, and Unicode filenames (`Ctrl+C` -> `CF_HDROP`) over TLS 1.3 + ChaCha20-Poly1305 AEAD, preserving original source files (`DROPEFFECT_MOVE` never deletes origins; receiver always writes `Preferred DropEffect = DROPEFFECT_COPY (1)`).
@@ -62,7 +73,7 @@ powershell -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1
 ```
 Output artifacts (ignored by Git, audited for zero bundled secrets):
 - `dist\UniversalClipboard.exe` (`--onefile --windowed`, launches GUI cleanly on double-click; supports `gui --background` for silent tray start)
-- `dist\UniversalClipboard-v0.4.0-win64-portable.zip` (`.exe` + installation, pairing, file transfer, formats, security & reliability guides)
+- `dist\UniversalClipboard-v0.5.0-win64-portable.zip` (`.exe` + design system, installation, pairing, file transfer, formats, security & reliability guides)
 
 ---
 
@@ -82,7 +93,7 @@ $env:PYTHONPATH = "$PWD\src"
 ```powershell
 .\.venv\Scripts\pytest.exe tests -v -s -rs
 ```
-Expected result in a standard Windows desktop session: **`58 passed`** (all v0.1–v0.3.1 regression suites + 10 V0.4.0 file/folder transfer, security, recovery & packaged `.exe` verification tests). *(Inside restricted sandboxes, Win32 clipboard write tests skip cleanly with `winerror=5`.)*
+Expected result in a standard Windows desktop session: **`63 passed`** (all v0.1–v0.4 regression suites + `test_ui_v050.py` Design System WCAG AA contrast, SVG icons, ViewModels, HiDPI `QT_SCALE_FACTOR=1.5`, accessibility & packaged `.exe` verification tests). *(Inside restricted sandboxes, Win32 clipboard write tests skip cleanly with `winerror=5`.)*
 
 ### 3. Run the Self-Contained Dual-Instance Loopback Demo
 ```powershell
@@ -106,11 +117,15 @@ Terminal 2 (isolated **Virtual Peer** simulator window in Dark theme so both app
 
 *(Across two separate Windows PCs on the same Wi-Fi, run `--backend windows` on both!)*
 
-### 5. UI Screenshots (v0.2.0)
+### 5. UI Screenshots (v0.5.0)
 
-| Main Window (Light) | Main Window (Dark) | Guided Pairing Wizard | Settings Dialog | Developer Mode | Network & Firewall Help |
+| Overview (Light) | Overview (Dark) | Devices (Light) | Activity & Inbox (Light) | Transfers Queue (Dark) | Settings (Light) |
 | :---: | :---: | :---: | :---: | :---: | :---: |
-| [![Main Light](docs/screenshots/01_main_light.png)](docs/screenshots/01_main_light.png) | [![Main Dark](docs/screenshots/02_main_dark.png)](docs/screenshots/02_main_dark.png) | [![Pairing](docs/screenshots/03_pairing_wizard.png)](docs/screenshots/03_pairing_wizard.png) | [![Settings](docs/screenshots/04_settings_dialog.png)](docs/screenshots/04_settings_dialog.png) | [![Dev Mode](docs/screenshots/05_developer_mode.png)](docs/screenshots/05_developer_mode.png) | [![Network Help](docs/screenshots/06_network_help.png)](docs/screenshots/06_network_help.png) |
+| [![Overview Light](docs/screenshots/01_main_light.png)](docs/screenshots/01_main_light.png) | [![Overview Dark](docs/screenshots/02_main_dark.png)](docs/screenshots/02_main_dark.png) | [![Devices Light](docs/screenshots/03_devices_light.png)](docs/screenshots/03_devices_light.png) | [![Activity Light](docs/screenshots/04_activity_light.png)](docs/screenshots/04_activity_light.png) | [![Transfers Dark](docs/screenshots/05_transfers_dark.png)](docs/screenshots/05_transfers_dark.png) | [![Settings Light](docs/screenshots/06_settings_light.png)](docs/screenshots/06_settings_light.png) |
+
+| Guided Pairing (Dark) | Developer Console (Dark) | Network Diagnostics (Light) | Compact 780x540 (Light) |
+| :---: | :---: | :---: | :---: |
+| [![Pairing Wizard](docs/screenshots/07_pairing_dark.png)](docs/screenshots/07_pairing_dark.png) | [![Developer Console](docs/screenshots/08_developer_dark.png)](docs/screenshots/08_developer_dark.png) | [![Network Diagnostics](docs/screenshots/09_network_light.png)](docs/screenshots/09_network_light.png) | [![Compact](docs/screenshots/10_compact_780x540_light.png)](docs/screenshots/10_compact_780x540_light.png) |
 
 ### 6. Headless CLI Daemon Mode
 ```powershell
@@ -131,12 +146,14 @@ Type `help` in the daemon console for commands (`pair`, `peers`, `inbox`, `apply
   - `sync/` — `models.py`, `policy.py`, `loop_guard.py`, `engine.py`
   - `discovery/` — `mdns.py`, `network_info.py`
   - `network/` — `framing.py`, `state_machine.py`, `transport.py`
-  - `app/` — `controller.py`, `cli.py`, `gui.py`, `single_instance.py`, `power_monitor.py`, `tray_icon.py`, `startup.py`, `theme.py`, `pairing_dialog.py`, `settings_dialog.py`, `developer_window.py`, `network_help_dialog.py`
+  - `ui/` — `tokens.py`, `icons.py`, `components.py`, `viewmodels.py`, `main_window.py`, `views/{dashboard,devices,activity,transfers,settings}_view.py`, `dialogs/{pairing,developer,network_help}_dialog.py`
+  - `app/` — `controller.py`, `cli.py`, `gui.py` (PySide6 entry wrapper), `single_instance.py`, `power_monitor.py`, `tray_icon.py`, `startup.py`
 - **Windows Packaging (`packaging/`)**:
   - `make_icon.py`, `win_entry.py`, `universal_clipboard.spec`, `file_version_info.txt`, `build_windows.ps1`, `assets/uclip.ico`
 - **Automated Tests (`tests/`)**:
-  - `test_crypto_and_storage.py`, `test_sync_engine.py`, `test_network_and_e2e.py`, `test_multiprocess_ipc.py`, `test_gui_v011.py`, `test_v02_networking_and_packaging.py`, `test_security_audit_v021.py`, `test_reliability_v022.py`, `test_background_tray_v023.py`, `test_multiformat_v030.py`, `test_physical_regressions_v031.py`, `test_file_transfers_v040.py`
+  - `test_crypto_and_storage.py`, `test_sync_engine.py`, `test_network_and_e2e.py`, `test_multiprocess_ipc.py`, `test_gui_v011.py`, `test_v02_networking_and_packaging.py`, `test_security_audit_v021.py`, `test_reliability_v022.py`, `test_background_tray_v023.py`, `test_multiformat_v030.py`, `test_physical_regressions_v031.py`, `test_file_transfers_v040.py`, `test_ui_v050.py`
 - **Deliverable Documentation (`docs/`)**:
+  - [DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md) — Frontend framework evaluation, Design System tokens, component library, ViewModels & keyboard shortcuts
   - [FILE_TRANSFER_ARCHITECTURE.md](docs/FILE_TRANSFER_ARCHITECTURE.md) — `CF_HDROP` + `Preferred DropEffect` design, bounded streaming, AEAD priority scheduler, staging & threat mitigations
   - [CLIPBOARD_FORMATS_AND_COMPATIBILITY.md](docs/CLIPBOARD_FORMATS_AND_COMPATIBILITY.md) — Supported formats, PNG<->DIB & CF_HTML internals, delayed rendering notes & app compatibility matrix
   - [RELIABILITY_ENGINEERING.md](docs/RELIABILITY_ENGINEERING.md) — Educational guide & Mermaid diagrams for single-instance mutexes, Win32 power/lock hooks, 12-state lifecycle, jittered backoff & 3-node loop freedom

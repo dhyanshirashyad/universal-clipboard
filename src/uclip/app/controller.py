@@ -109,7 +109,7 @@ class ApplicationController:
         )
 
         self.settings_store = SettingsStore(config.data_dir)
-        self._saved_theme: str = "light"
+        self._saved_theme: str = "system"
         if load_persisted_settings:
             self._apply_persisted_settings()
 
@@ -261,9 +261,10 @@ class ApplicationController:
         return self._saved_theme
 
     def set_theme_preference(self, theme_name: str) -> None:
-        if theme_name in ("light", "dark"):
+        if theme_name in ("light", "dark", "system"):
             self._saved_theme = theme_name
             self._persist_settings()
+            self._notify_ui()
 
     @staticmethod
     def _compute_lan_ipv4_list() -> list[str]:
@@ -569,19 +570,21 @@ class ApplicationController:
         if not self._started:
             return
         self.sync_engine.handle_local_change(seq)
-        # Recover if another Windows app or ClipSvc transiently held OpenClipboard().
+        # Recover if another Windows app, shell notification, or ClipSvc transiently held OpenClipboard()
+        # or if EmptyClipboard()->SetClipboardData() extended past initial 25ms settle window.
+        last_status = self.sync_engine.last_local_read_status
+        max_retries = 8 if last_status == ClipboardReadStatus.BUSY_LOCKED else (3 if last_status == ClipboardReadStatus.EMPTY else 0)
         if (
             self._started
             and self._pending_clipboard_seq is None
-            and self.sync_engine.last_local_read_status == ClipboardReadStatus.BUSY_LOCKED
-            and self._clipboard_busy_retries < 4
+            and self._clipboard_busy_retries < max_retries
             and self._loop is not None
             and self._loop.is_running()
         ):
             self._clipboard_busy_retries += 1
             self._pending_clipboard_seq = seq
             self._clipboard_settle_handle = self._loop.call_later(
-                0.06,
+                0.05,
                 self._flush_settled_clipboard_capture,
             )
 

@@ -49,7 +49,7 @@ def _run_gui(args: argparse.Namespace) -> int:
         if getattr(args, "inbox_only", False):
             controller.set_sync_flags(auto_apply_remote=False)
         explicit_theme = getattr(args, "theme", None)
-        initial_theme = explicit_theme if explicit_theme in ("light", "dark") else controller.saved_theme
+        initial_theme = explicit_theme if explicit_theme in ("light", "dark", "system") else controller.saved_theme
         gui = UniversalClipboardGUI(
             controller,
             initial_theme=initial_theme,
@@ -277,7 +277,7 @@ def build_parser() -> argparse.ArgumentParser:
             help="Bypass single-instance lock (development and testing only)",
         )
         if name == "gui":
-            p.add_argument("--theme", default=None, choices=["light", "dark"], help="Initial UI theme")
+            p.add_argument("--theme", default=None, choices=["light", "dark", "system"], help="Initial UI theme")
             p.add_argument(
                 "--background",
                 action="store_true",

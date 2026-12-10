@@ -59,7 +59,7 @@ class SettingsStore:
                 continue
             val = raw[key]
             if key == "theme":
-                if val in ("light", "dark"):
+                if val in ("light", "dark", "system"):
                     out[key] = val
             elif key == "max_file_transfer_bytes":
                 if isinstance(val, int) and not isinstance(val, bool) and val >= 1_048_576:

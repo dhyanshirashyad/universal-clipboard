@@ -1,6 +1,6 @@
 # Universal Clipboard — Persistent Master Feature Backlog
 
-**Last Updated:** 2026-12-09 (V0.4.0 Release Baseline)  
+**Last Updated:** 2026-12-10 (V0.5.0 Release Baseline)  
 **Product Vision:** A lightweight, zero-trust, encrypted, local-first flagship clipboard management and device continuity platform—starting with rock-solid Windows reliability before expanding cleanly across desktop and mobile operating systems.
 
 > **Governance Rule:** No planned feature is silently abandoned. Technically challenging features (including rich formatting, mobile OS background constraints, and resumable transfers) remain tracked here with explicit research notes, OS boundaries, and acceptance criteria.
@@ -8,7 +8,7 @@
 ---
 
 ## Status Legend
-- **Implemented (V0.1 – V0.4.0)**: Built and verified in automated/local tests (or physically validated as noted).
+- **Implemented (V0.1 – V0.5.0)**: Built and verified in automated/local tests (or physically validated as noted).
 - **Planned**: Scheduled for a dedicated upcoming development phase.
 - **Requires Research / OS Constraint**: Feasible only within explicit operating-system security boundaries or needing deeper protocol/API investigation.
 
@@ -37,7 +37,7 @@
 | **Background & UX** | Optional Windows sign-in autostart (`HKCU\...\Run` + `--background`) | V0.2.3 | System-tray mode | **Implemented (V0.2.3)** | Opt-in only (`start_on_boot=False` default), standard-user registry key, zero admin rights | Clean toggle in Settings; cleanly removed on disable/uninstall |
 | **Background & UX** | Nonintrusive connection & security Windows notifications (`NIF_INFO`) | V0.2.3 | System-tray icon | **Implemented (V0.2.3)** | Never fires on routine clipboard sync; never exposes clipboard plaintext | Notifies pairing, unexpected drops/reconnects, and auth errors |
 | **Background & UX** | Global customizable keyboard shortcuts (`RegisterHotKey`) | V0.3–V0.4 | Tray/background message loop | **Planned** | Must avoid colliding with system shortcuts (`Win+V`) | Quick Pause/Resume & Paste-from-Inbox hotkeys |
-| **Background & UX** | Visual polish, adaptive branding, animations, accessibility & i18n | V0.5 | Fluent UI / high-DPI audit | **Planned** | High-DPI scaling across mixed Windows monitors | Full keyboard navigation, screen-reader labels, translations |
+| **Background & UX** | Visual polish, adaptive branding, animations, accessibility & i18n | V0.5.0 | PySide6 Design System / HiDPI | **Implemented (V0.5.0 — UI/HiDPI/UIA; i18n pending)** | Verified at 100%–200% scale; i18n deferred to V0.8+ | Full keyboard navigation, WCAG AA contrast, vector SVG chrome |
 | **Rich Content & Files** | Rich Text synchronization (`HTML Format`, `RTF`, fonts, colors, tables, links) | V0.3 | Format sanitizer & `LoopGuard` | **Implemented (V0.3)** | Strips scripts/events cleanly, rebuilds 10-digit UTF-8 offsets, validates RTF brace balance; real Office/Docs manual matrix pending | Formatted paste & plain fallback verified cleanly |
 | **Rich Content & Files** | Image & Screenshot synchronization (`PNG`, `CF_DIBV5`, `CF_DIB` lossless codec) | V0.3 | Stdlib PNG<->DIB codec, 256 KiB AEAD chunking | **Implemented (V0.3)** | Preserves RGBA alpha cleanly and emits Paint-compatible `CF_DIB` alongside `PNG`/`CF_DIBV5` up to 16 MiB | Lossless pixel/alpha round-trip & chunked sync pass |
 | **Rich Content & Files** | Application-specific clipboard formats (custom MIME / registered format opt-in) | V0.6 | Format allowlist negotiation | **Requires Research** | Binary proprietary formats may embed OLE/file handles invalid across machines | Explicit opt-in safe format passthrough |

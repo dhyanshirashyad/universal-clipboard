@@ -1,4 +1,4 @@
-# Testing and Validation Report (Versions 0.1.0 – 0.3.1)
+# Testing and Validation Report (Versions 0.1.0 – 0.5.0)
 
 This report records actual test executions observed on **Windows 11 (`win32`, Python `3.13.17`, OpenSSL `3.5.9`)** after the final code edit. Every test used **synthetic clipboard strings only** (no personal clipboard contents or credentials were accessed or transmitted).
 
@@ -8,22 +8,20 @@ This report records actual test executions observed on **Windows 11 (`win32`, Py
 
 | Verification Layer | What Was Executed Here | What Remains Unverified / Simulated |
 | :--- | :--- | :--- |
-| **Native Windows OS Integration** | Live Win32 `HWND_MESSAGE`, `AddClipboardFormatListener`, `WM_CLIPBOARDUPDATE`, `GetClipboardSequenceNumber`, multi-format atomic `CF_UNICODETEXT` + `HTML Format` + `Rich Text Format` + `PNG` + `CF_DIBV5` + `CF_DIB` round-trips, Win11 privacy formats (`ExcludeClipboardContentFromMonitorProcessing`, `CanUploadToCloudClipboard`), and Windows DPAPI `CryptProtectData` on real Windows 11 host (`BypassSandbox: true`). | Multi-PC physical Wi-Fi testing across two separate Windows laptops; interactive pasting inside Microsoft Word, Excel, PowerPoint, Edge, Chrome, Paint, Snipping Tool, Google Docs, Google Sheets, VS Code, and File Explorer; Windows Cloud Clipboard simultaneous interference. |
-| **Independent Process & Loopback Network** | Two separate Python OS processes (`uclip daemon`) and two async controllers over real TLS 1.3 TCP sockets (`127.0.0.1`), plus live `AsyncZeroconf` mDNS discovery on host NIC (`10.2.201.133`). | Physical cross-router Wi-Fi, AP client isolation, and multi-subnet packet loss. |
-| **Simulated / Virtual Peer Clipboard** | `VirtualClipboardAdapter` used for deterministic fault injection (`BUSY_LOCKED`), multi-node dual-process testing on one PC, and unit tests. | Physical macOS (`NSPasteboard`), Linux (`X11` / `Wayland`), Android, iOS, and iPadOS devices (`UNTESTED`). |
+| **Native Windows OS Integration** | Live Win32 `HWND_MESSAGE`, `AddClipboardFormatListener`, `WM_CLIPBOARDUPDATE`, `GetClipboardSequenceNumber`, multi-format atomic `CF_UNICODETEXT` + `HTML Format` + `Rich Text Format` + `PNG` + `CF_DIBV5` + `CF_HDROP` round-trips, Win11 privacy formats (`ExcludeClipboardContentFromMonitorProcessing`, `CanUploadToCloudClipboard`), Windows DPAPI `CryptProtectData`, PySide6 `UniversalClipboardWindow` + DWM dark/light titlebars (`dwmapi.dll`) + `QT_SCALE_FACTOR=1.5` DPI scaling on real Windows 11 host (`BypassSandbox: true`). | Multi-PC physical Wi-Fi testing across two separate Windows laptops; interactive pasting inside Microsoft Word, Excel, PowerPoint, Edge, Chrome, Paint, Snipping Tool, Google Docs, Google Sheets, VS Code, and File Explorer; Windows Cloud Clipboard simultaneous interference. |
+| **Independent Process & Loopback Network** | Two separate Python OS processes (`uclip daemon`), dual GUI/headless controllers, and packaged `UniversalClipboard.exe` vs headless controller over TLS 1.3 TCP sockets (`127.0.0.1`), plus live `AsyncZeroconf` mDNS discovery. | Physical cross-router Wi-Fi, AP client isolation, and multi-subnet packet loss. |
+| **Simulated / Virtual Peer Clipboard** | `VirtualClipboardAdapter` used for deterministic fault injection (`BUSY_LOCKED`), multi-node dual-process testing on one PC, ViewModel projections, and UI screenshot verification across Light/Dark/Compact views. | Physical macOS (`NSPasteboard`), Linux (`X11` / `Wayland`), Android, iOS, and iPadOS devices (`UNTESTED`). |
 
 ---
 
-## 2. Suite Summary (Version 0.3.1)
+## 2. Suite Summary & Before/After Metrics (Version 0.5.0)
 
-- **Targeted V0.3.1 Physical-Regression Suite (`tests/test_physical_regressions_v031.py`)**:
-  - `test_win32_gui_wm_close_preserves_live_clipboard_sync_and_tray` + `test_offline_clipboard_replay_blocked_across_disconnect_pause_restart_and_queue_expiry` + `test_expanded_sensitive_credential_detection_and_low_false_positives` + `test_gui_main_window_and_settings_revoke_trust_e2e`: **`4 passed in 11.81s`**.
-  - `test_packaged_executable_wm_close_sync_and_no_offline_replay` (live packaged `UniversalClipboard.exe` `gui` + Win32 `WM_CLOSE` + separate-process copy + offline no-replay): **`1 passed in 10.62s`**.
-- **Full Regression Suite (`.\.venv\Scripts\pytest.exe tests -v -s -rs`)**: Covers all **48** automated tests across V0.1.0 – V0.3.1 modules, executed after final documentation edits and final packaged `.exe` build.
-- **Packaged V0.3.1 Windows Artifacts**:
-  - Standalone EXE: `dist/UniversalClipboard.exe` (`17,711,820` bytes / `16.89 MiB`), Portable ZIP: `dist/UniversalClipboard-v0.3.1-win64-portable.zip`, zero-secrets audit passed.
-- **Previous Checkpoints**: v0.3.0 (`43 passed in 27.97s`, 1080p PNG `329,943 B` / DIBV5 `8,294,524 B`, rich text `p50=5.09 ms`, chunked HD PNG `p50=13.82 ms`, packaged `--background` `5309 ms` / `72.57 MiB` RSS / `38.39 MiB` Private), v0.2.3 (`39 passed in 31.58s`), v0.2.2 (`36 passed in 23.43s`), v0.2.1 (`27 passed`), v0.2.0 (`22 passed`), v0.1.1 (`18 passed`), v0.1.0 (`17 passed`).
-- **Two Physical Windows PC Cross-Machine Execution**: **NOT EXECUTED HERE** (User reported 4 V0.3.0 physical discrepancies which are reproduced, fixed, and regression-tested on single-host Win32 + packaged EXE here; two-laptop physical revalidation awaits execution on both laptops using the 28-point checklist in [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md)).
+- **Automated V0.5.0 UI, Design System & Regression Suite (`tests/test_ui_v050.py` + all 12 prior test modules)**: Covers **63 passed tests** across crypto/storage, sync engine, E2E loopback, multi-process IPC, background tray, reliability/power states, rich-text/images, V0.3.1 physical regressions, V0.4.0 streaming file transfers, packaged `0.5.0.0` `UniversalClipboard.exe` smoke & E2E tests, WCAG 2.1 AA color contrast ratios, ViewModels, `QT_SCALE_FACTOR=1.5` subprocess geometry, keyboard focus & `accessibleName` checks.
+- **Packaged Executable Comparison (Before V0.4.0 Tkinter vs. After V0.5.0 PySide6)**:
+  - **V0.4.0 Baseline (`dist/UniversalClipboard.exe`, Tkinter)**: `16.95 MB` EXE, `4156.04 ms` warm startup, `70.85 MiB` WorkingSet (`74,289,152 B`), `36.73 MiB` Private (`38,518,784 B`).
+  - **V0.5.0 Redesigned (`dist/UniversalClipboard.exe`, Slimmed PySide6 QtCore/Gui/Widgets/Svg)**: `50.11 MB` EXE (`49.82 MB` ZIP), `7450.64 ms` cold first-run / `3675.72 ms` warm startup to HWND+Tray ready, `108.14 MiB` WorkingSet (`113,389,568 B`), `56.60 MiB` Private (`59,346,944 B`), `1.22 s` CPU at launch, zero bundled credentials/secrets.
+- **Previous Checkpoints**: v0.4.0 (`58 passed`, `+3.77 MiB` RAM delta on `256 MiB` loopback file stream, `~135.6 ms` text preemption mid-stream), v0.3.1 (`48 passed`), v0.3.0 (`43 passed`), v0.2.3 (`39 passed`), v0.2.2 (`36 passed`), v0.2.1 (`27 passed`), v0.2.0 (`22 passed`), v0.1.1 (`18 passed`), v0.1.0 (`17 passed`).
+- **Two Physical Windows PC Cross-Machine Execution**: **NOT EXECUTED HERE** (Live visual UI verification, two-laptop Wi-Fi pairing, clipboard rich/image/file continuity, and real monitor multi-DPI drag-between-screens await user validation with [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md)).
 
 ---
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.5.0] - 2026-12-10
+
+### Premium Visual Design & Frontend Overhaul
+- **Frontend Migration to PySide6 (`src/uclip/ui/`, `src/uclip/app/gui.py`, `pyproject.toml`, `requirements.txt`)**: Replaced legacy Tkinter dialogs and views with `PySide6` (`Qt 6.12 Widgets + QtSvg`) using an original, zero-GPL-dependency Design System (`uclip.ui`), preserving the entire `ApplicationController` core and Win32 `Shell_NotifyIconW` background tray engine. Removed all 5 obsolete Tkinter UI files (`theme.py`, `pairing_dialog.py`, `settings_dialog.py`, `developer_window.py`, `network_help_dialog.py`).
+- **Centralized Design System & Adaptive Theme (`src/uclip/ui/tokens.py`, `icons.py`, `components.py`)**: Implemented `DesignSystem` supporting `light`, `dark`, and automatic `system` (`AppsUseLightTheme`) themes (persisted in `SettingsStore` and `--theme system`), native Windows 10/11 DWM titlebar + rounded corner integration (`dwmapi.dll`), Windows animation/reduced-motion detection (`SPI_GETCLIENTAREAANIMATION`), WCAG AA contrast-verified palettes (`text_primary` >= 7:1, primary button & semantic pills >= 4.5:1), 4px spacing grid, original cobalt-to-teal geometric twin-sheet vector emblem (unified across Qt SVG, `packaging/make_icon.py`, and `render_tray_icon_png`), and reusable widgets (`SurfaceCard`, `SectionHeader`, `StatusPill`, `ActionButton`, `ToggleSwitch`, `SidebarNavButton`, `AnimatedProgressBar`, `EmptyStatePanel`, `ErrorBanner`, `ToastManager`).
+- **Pure ViewModel Layer (`src/uclip/ui/viewmodels.py`)**: Decoupled presentation state projection (`DashboardVM`, `DeviceItemVM`, `ActivityItemVM`, `TransferItemVM`, `SettingsVM`) from Qt widgets cleanly.
+- **Modular 5-View Shell & Guided Modals (`src/uclip/ui/main_window.py`, `views/`, `dialogs/`)**: Built `UniversalClipboardWindow` (`218px` sidebar rail, keyboard shortcuts `Ctrl+1..5`/`Ctrl+,`/`Ctrl+P`/`Ctrl+D`, `780x540` min responsive geometry), `DashboardView`, `DevicesView` (with inline 2-click **Revoke Trust** confirmation), `ActivityView` (with safe plaintext previews and format chips), `TransfersView` (streaming progress, speed, ETA, staging management), `SettingsView` (grouped preferences with honest privacy heuristic note), `GuidedPairingDialog` (4-step stepper + SAS & cert fingerprint confirmation), `DeveloperDialog`, and `NetworkHelpDialog`.
+- **Visual Audit Refinements, Tests & Packaging (`tests/test_ui_v050.py`, `packaging/universal_clipboard.spec`, `docs/DESIGN_SYSTEM.md`)**: Fixed right-edge overflow in compact layouts, scoped `StatusPill` stylesheet selectors, added automatic ampersand escaping in `ActionButton`, excluded unused Qt submodules & Tkinter from `universal_clipboard.spec`, migrated all 7 existing GUI test suites to PySide6 without weakening assertions, and added 5 comprehensive V0.5 UI/WCAG/HiDPI/ViewModel tests.
+
 ## [0.4.0] - 2026-12-09
 
 ### Advanced File & Folder Transfers

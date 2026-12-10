@@ -311,24 +311,33 @@ def _fill_rounded_rect(
 
 
 def render_tray_icon_png(size: int, visual_state: str) -> bytes:
-    """Render an in-memory PNG icon reflecting connected, ready, paused, or error states."""
+    """Render an in-memory PNG icon matching the V0.5 cobalt-teal emblem and live sync state."""
     buf = bytearray(size * size * 4)
     s = size / 64.0
-    tile_color = (71, 85, 105, 255) if visual_state == "paused" else (37, 99, 235, 255)
-    _fill_rounded_rect(buf, size, 4 * s, 4 * s, 60 * s, 60 * s, 12 * s, tile_color)
-    _fill_rounded_rect(buf, size, 23 * s, 14 * s, 47 * s, 47 * s, 4 * s, (219, 234, 254, 210))
-    _fill_rounded_rect(buf, size, 16 * s, 18 * s, 42 * s, 52 * s, 4 * s, (255, 255, 255, 255))
-    _fill_rounded_rect(buf, size, 23 * s, 14 * s, 35 * s, 21 * s, 2.5 * s, (15, 23, 42, 255))
-    _fill_rounded_rect(buf, size, 21 * s, 27 * s, 37 * s, 30 * s, 1.2 * s, (59, 130, 246, 255))
-    _fill_rounded_rect(buf, size, 21 * s, 34 * s, 34 * s, 37 * s, 1.2 * s, (100, 116, 139, 255))
+    if visual_state == "paused":
+        tile_color = (71, 85, 105, 255)
+    elif visual_state == "error":
+        tile_color = (153, 27, 27, 255)
+    else:
+        tile_color = (29, 78, 216, 255)
+    _fill_rounded_rect(buf, size, 4 * s, 4 * s, 60 * s, 60 * s, 14 * s, tile_color)
+    if visual_state not in ("paused", "error"):
+        # Diagonal teal accent sheen on lower-right tile quadrant
+        _fill_rounded_rect(buf, size, 26 * s, 26 * s, 60 * s, 60 * s, 14 * s, (15, 118, 110, 175))
+    # Back clipboard twin hint + front crisp white sheet
+    _fill_rounded_rect(buf, size, 24 * s, 12 * s, 48 * s, 43 * s, 5 * s, (153, 246, 228, 195))
+    _fill_rounded_rect(buf, size, 15 * s, 19 * s, 41 * s, 52 * s, 5 * s, (255, 255, 255, 255))
+    _fill_rounded_rect(buf, size, 22 * s, 15 * s, 34 * s, 22 * s, 3 * s, (15, 23, 42, 255))
+    _fill_rounded_rect(buf, size, 20 * s, 28 * s, 36 * s, 31 * s, 1.5 * s, (37, 99, 235, 255))
+    _fill_rounded_rect(buf, size, 20 * s, 35 * s, 33 * s, 38 * s, 1.5 * s, (100, 116, 139, 255))
 
-    # Crisp bottom-right status badge with white halo border
-    _fill_rounded_rect(buf, size, 36 * s, 36 * s, 58 * s, 58 * s, 11 * s, (255, 255, 255, 255))
+    # Crisp bottom-right status badge with dark slate collar
+    _fill_rounded_rect(buf, size, 36 * s, 36 * s, 58 * s, 58 * s, 11 * s, (15, 23, 42, 255))
     badge_colors = {
-        "connected": (22, 163, 74, 255),   # Green
-        "ready": (100, 116, 139, 255),     # Slate (waiting / disconnected)
-        "paused": (217, 119, 6, 255),      # Amber
-        "error": (220, 38, 38, 255),       # Red
+        "connected": (20, 184, 166, 255),  # Vibrant Teal-Green (Active Sync)
+        "ready": (100, 116, 139, 255),     # Slate (Standby / Waiting)
+        "paused": (245, 158, 11, 255),     # Amber (Paused)
+        "error": (239, 68, 68, 255),       # Coral Red (Alert / Error)
     }
     _fill_rounded_rect(
         buf,

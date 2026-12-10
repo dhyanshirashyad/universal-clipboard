@@ -6,7 +6,6 @@ import asyncio
 import json
 import logging
 import time
-import tkinter as tk
 
 import pytest
 
@@ -252,18 +251,15 @@ def test_settings_persistence_contains_no_secrets_and_network_help_dialog(tmp_pa
     assert ctrl2.saved_theme == "dark"
 
     # Smoke check NetworkHelpDialog inside UniversalClipboardGUI.
-    gui = UniversalClipboardGUI(ctrl2, initial_theme=ctrl2.saved_theme)
+    gui = UniversalClipboardGUI(ctrl2, initial_theme=ctrl2.saved_theme, enable_tray=False)
     try:
         ctrl2.start_in_background_thread()
         gui.refresh()
         dlg = gui.open_network_help()
-        gui.root.update()
-        assert dlg.win.winfo_exists()
-        dlg.win.destroy()
-        gui.root.update()
+        gui.app.processEvents()
+        assert dlg.isVisible()
+        dlg.close()
+        gui.app.processEvents()
     finally:
         ctrl2.stop_background_thread()
-        try:
-            gui.root.destroy()
-        except tk.TclError:
-            pass
+        gui.exit_application()

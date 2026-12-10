@@ -31,13 +31,12 @@ import subprocess
 import sys
 import time
 import tracemalloc
-import tkinter as tk
 
 import pytest
 
 from uclip.app.controller import ApplicationController
 from uclip.app.gui import UniversalClipboardGUI
-from uclip.app.settings_dialog import SettingsDialog
+from uclip.ui.components import AnimatedProgressBar
 from uclip.clipboard import (
     ClipboardFileSelection,
     ClipboardReadStatus,
@@ -700,21 +699,22 @@ def test_gui_file_transfers_card_and_settings_persistence(tmp_path):
             trs = ctrl_b.file_manager.list_transfers()
             if trs and trs[0].state == TransferState.COMPLETED:
                 break
-            gui_b.root.update()
+            gui_b.app.processEvents()
             time.sleep(0.05)
 
+        gui_b.navigate_to("transfers")
         gui_b.refresh()
-        gui_b.root.update_idletasks()
-        assert len(gui_b._transfer_widgets) == 1
+        assert len(gui_b.window.transfers_view.findChildren(AnimatedProgressBar)) == 1
 
-        # Open SettingsDialog -> verify toggles & file limit persist to settings.json cleanly
-        dlg = SettingsDialog(gui_b.root, ctrl_b, gui_b.palette, on_theme_change=gui_b.set_theme)
-        dlg.var_file_sync.set(False)
-        dlg.var_auto_files.set(False)
-        dlg.var_max_file_mb.set("256")
-        dlg._save_flags()
-        dlg._save_file_limit()
-        dlg.win.destroy()
+        # Navigate to Settings -> verify toggles & file limit persist to settings.json cleanly
+        gui_b.open_settings()
+        sv = gui_b.window.settings_view
+        sv.sw_file_sync.setChecked(False)
+        sv.sw_file_auto.setChecked(False)
+        idx_256 = sv.cmb_max_mib.findData(256)
+        assert idx_256 >= 0
+        sv.cmb_max_mib.setCurrentIndex(idx_256)
+        gui_b.app.processEvents()
 
         assert ctrl_b.config.file_sync_enabled is False
         assert ctrl_b.config.auto_accept_files is False
@@ -730,7 +730,7 @@ def test_gui_file_transfers_card_and_settings_persistence(tmp_path):
         assert cleared >= 1
     finally:
         try:
-            gui_b._on_close()
+            gui_b.exit_application()
         except Exception:
             pass
         ctrl_b.stop_background_thread()

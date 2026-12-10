@@ -20,14 +20,12 @@ import subprocess
 import sys
 import threading
 import time
-import tkinter as tk
-from tkinter import messagebox
 
 import pytest
 
 from uclip.app.controller import ApplicationController
 from uclip.app.gui import UniversalClipboardGUI
-from uclip.app.settings_dialog import SettingsDialog
+from uclip.ui.components import ActionButton
 from uclip.clipboard import (
     ClipboardFormatKind,
     ClipboardRepresentation,
@@ -62,16 +60,8 @@ def _write_win32_external_process(text: str) -> None:
     )
 
 
-def _find_buttons(widget: tk.Misc, label_text: str) -> list[tk.Widget]:
-    hits: list[tk.Widget] = []
-    try:
-        if isinstance(widget, (tk.Button, tk.Label)) and str(widget.cget("text")) == label_text:
-            hits.append(widget)
-    except tk.TclError:
-        pass
-    for child in widget.winfo_children():
-        hits.extend(_find_buttons(child, label_text))
-    return hits
+def _find_buttons(widget, label_text: str) -> list[ActionButton]:
+    return [btn for btn in widget.findChildren(ActionButton) if btn.text() == label_text]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Requires native Windows Win32 clipboard & tray")
@@ -115,32 +105,32 @@ def test_win32_gui_wm_close_preserves_live_clipboard_sync_and_tray(tmp_path):
                 time.sleep(0.05)
 
             # 1. Verify A -> B before closing window (cross-process Win32 EmptyClipboard+SetClipboardData)
-            _write_win32_external_process("V031_Before_Close_1")
+            before_token = f"V031_Before_Close_{time.time_ns() % 100000}"
+            _write_win32_external_process(before_token)
             dl = time.monotonic() + 3.0
             while time.monotonic() < dl:
-                if vclip_b.read_text().text == "V031_Before_Close_1":
+                if vclip_b.read_text().text == before_token:
                     break
                 time.sleep(0.05)
+            outcome["before_expected"] = before_token
             outcome["before"] = vclip_b.read_text().text
 
             # 2. Send real Win32 WM_CLOSE (exact X-button message) cleanly to GUI HWND
             u32 = ctypes.WinDLL("user32", use_last_error=True)
-            u32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
-            u32.GetAncestor.restype = wintypes.HWND
             u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
             u32.PostMessageW.restype = wintypes.BOOL
             hwnd_box: list[int] = []
             ev_hwnd = threading.Event()
-            gui_a.root.after(0, lambda: (hwnd_box.append(int(u32.GetAncestor(wintypes.HWND(gui_a.root.winfo_id()), 2))), ev_hwnd.set()))
+            gui_a.window._dispatch_ui(lambda: (hwnd_box.append(int(gui_a.window.winId())), ev_hwnd.set()))  # noqa: SLF001
             assert ev_hwnd.wait(timeout=2.0)
             u32.PostMessageW(wintypes.HWND(hwnd_box[0]), 0x0010, 0, 0)
             time.sleep(0.8)
 
-            state_box: list[str] = []
+            vis_box: list[bool] = []
             ev_st = threading.Event()
-            gui_a.root.after(0, lambda: (state_box.append(gui_a.root.state()), ev_st.set()))
+            gui_a.window._dispatch_ui(lambda: (vis_box.append(gui_a.window.isVisible()), ev_st.set()))  # noqa: SLF001
             assert ev_st.wait(timeout=2.0)
-            outcome["state_after_close"] = state_box[0]
+            outcome["visible_after_close"] = vis_box[0]
             outcome["tray_hwnd"] = gui_a._tray.hwnd if gui_a._tray is not None else 0
             outcome["listener_alive"] = ctrl_a.clipboard.is_listener_alive()
 
@@ -168,7 +158,7 @@ def test_win32_gui_wm_close_preserves_live_clipboard_sync_and_tray(tmp_path):
         except Exception as exc:
             outcome["error"] = repr(exc)
         finally:
-            gui_a.root.after(0, gui_a.exit_application)
+            gui_a.window._dispatch_ui(gui_a.exit_application)  # noqa: SLF001
 
     threading.Thread(target=driver, daemon=True).start()
     try:
@@ -179,8 +169,8 @@ def test_win32_gui_wm_close_preserves_live_clipboard_sync_and_tray(tmp_path):
             win_restore.write_bundle(prior_bundle.representations)
 
     assert "error" not in outcome, outcome.get("error")
-    assert outcome["before"] == "V031_Before_Close_1"
-    assert outcome["state_after_close"] == "withdrawn"
+    assert outcome["before"] == outcome["before_expected"]
+    assert outcome["visible_after_close"] is False
     assert int(outcome["tray_hwnd"]) > 0
     assert outcome["listener_alive"] is True
     assert outcome["after_list"] == [
@@ -401,8 +391,8 @@ async def test_expanded_sensitive_credential_detection_and_low_false_positives(t
         await a.stop_async()
 
 
-def test_gui_main_window_and_settings_revoke_trust_e2e(tmp_path, monkeypatch):
-    """Verify user-visible Revoke Trust buttons on Main Window + Settings revoke immediately and persist."""
+def test_gui_main_window_and_settings_revoke_trust_e2e(tmp_path):
+    """Verify user-visible Revoke Trust buttons on Devices view revoke immediately with inline confirm & persist."""
     dir_a = tmp_path / "rev_a"
     dir_b = tmp_path / "rev_b"
     cfg_a = AppConfig(device_name="RevA", data_dir=dir_a, listen_host="127.0.0.1", clipboard_backend="virtual", enable_mdns=False)
@@ -414,36 +404,32 @@ def test_gui_main_window_and_settings_revoke_trust_e2e(tmp_path, monkeypatch):
     ctrl_b.start_in_background_thread()
     gui_a = UniversalClipboardGUI(ctrl_a, initial_theme="light", enable_tray=False)
 
-    monkeypatch.setattr(messagebox, "askyesno", lambda *args, **kwargs: True)
     try:
         ch = ctrl_a.start_pairing()
         ctrl_b.pair_with_sync("127.0.0.1", port_a, ch.pin)
         dl = time.monotonic() + 4.0
         while time.monotonic() < dl:
-            gui_a.root.update()
+            gui_a.app.processEvents()
             gui_a.refresh()
             if len(ctrl_a.snapshot().active_sessions) == 1:
                 break
             time.sleep(0.03)
         assert len(ctrl_a.snapshot().active_sessions) == 1
 
-        # Main window Paired Devices row MUST directly expose a visible "Revoke Trust" button!
-        main_revoke_btns = _find_buttons(gui_a.devices_container, "Revoke Trust")
+        # Devices view MUST expose visible "Revoke Trust" and "Disconnect" buttons!
+        gui_a.navigate_to("devices")
+        main_revoke_btns = _find_buttons(gui_a.window.devices_view, "Revoke Trust")
         assert len(main_revoke_btns) == 1
-        main_disconnect_btns = _find_buttons(gui_a.devices_container, "Disconnect")
+        main_disconnect_btns = _find_buttons(gui_a.window.devices_view, "Disconnect")
         assert len(main_disconnect_btns) == 1
 
-        # Verify Settings dialog ALSO exposes "Revoke Trust"
-        settings_dlg = gui_a.open_settings()
-        gui_a.root.update()
-        settings_revoke_btns = _find_buttons(settings_dlg.devices_frame, "Revoke Trust")
-        assert len(settings_revoke_btns) == 1
-        settings_dlg._close()
-        gui_a.root.update()
-
-        # Click the main-window Revoke Trust button
-        main_revoke_btns[0].invoke()
-        gui_a.root.update()
+        # First click opens inline confirmation prompt; Confirm Revoke executes immediate revocation
+        main_revoke_btns[0].click()
+        gui_a.app.processEvents()
+        confirm_btns = _find_buttons(gui_a.window.devices_view, "Confirm Revoke")
+        assert len(confirm_btns) == 1
+        confirm_btns[0].click()
+        gui_a.app.processEvents()
         gui_a.refresh()
 
         assert ctrl_a.snapshot().paired_peers == []

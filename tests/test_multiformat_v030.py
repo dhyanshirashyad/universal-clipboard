@@ -296,10 +296,10 @@ async def test_e2e_rich_text_chunked_large_png_and_security_rejections(tmp_path)
         gui_b = UniversalClipboardGUI(b, initial_theme="light", enable_tray=False)
         try:
             gui_b.refresh()
-            gui_b.root.update_idletasks()
+            gui_b.app.processEvents()
             assert "Image" in b.sync_engine.list_inbox()[0].event.display_summary()
         finally:
-            gui_b._on_close()
+            gui_b.exit_application()
     finally:
         await a.stop_async()
         await b.stop_async()

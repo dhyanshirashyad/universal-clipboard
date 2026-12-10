@@ -30,7 +30,7 @@ from uclip.config import AppConfig
 def _wait_tk(gui: UniversalClipboardGUI, predicate, timeout: float = 4.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        gui.root.update()
+        gui.app.processEvents()
         gui.refresh()
         if predicate():
             return True
@@ -177,15 +177,15 @@ def test_background_sync_hide_to_tray_single_instance_restore_and_clean_exit(tmp
     )
     try:
         # Capture notifications cleanly while still exercising real Win32 tray
-        gui_a._init_tray()
+        gui_a.window._init_tray()  # noqa: SLF001
         assert gui_a._tray is not None and gui_a._tray.hwnd != 0
 
         def record_and_forward(title: str, msg: str, level: str) -> None:
             notifications.append((title, msg, level))
-            gui_a._on_controller_notification(title, msg, level)
+            gui_a.window._on_controller_notification(title, msg, level)  # noqa: SLF001
 
         ctrl_a.set_notification_callback(record_and_forward)
-        gui_a._register_native_hwnd()
+        gui_a.window._register_native_hwnd()  # noqa: SLF001
 
         # Pair B -> A and verify pairing notification WITHOUT leaking clipboard text
         ch = ctrl_a.start_pairing()
@@ -196,8 +196,8 @@ def test_background_sync_hide_to_tray_single_instance_restore_and_clean_exit(tmp
 
         # Simulate clicking Window [X] -> hides cleanly to system tray without closing controller
         gui_a._on_window_close_requested()
-        gui_a.root.update()
-        assert gui_a.root.state() == "withdrawn"
+        gui_a.app.processEvents()
+        assert gui_a.window.isVisible() is False
         assert len(ctrl_a.snapshot().active_sessions) == 1
         assert ctrl_a.snapshot().active_sessions[0].session_id == initial_sid
 
@@ -221,21 +221,21 @@ def test_background_sync_hide_to_tray_single_instance_restore_and_clean_exit(tmp
         guard_dup = SingleInstanceGuard(prof_a)
         assert guard_dup.try_acquire() is False
         assert guard_dup.activate_existing_window() is True
-        assert _wait_tk(gui_a, lambda: gui_a.root.state() != "withdrawn")
+        assert _wait_tk(gui_a, lambda: gui_a.window.isVisible() is True)
         assert ctrl_a.snapshot().active_sessions[0].session_id == initial_sid
 
         # Verify CLI parser exposes `--background` cleanly
         parsed = build_parser().parse_args(["gui", "--background"])
         assert parsed.background is True
 
-        # Settings dialog exposes all three V0.2.3 toggles cleanly
-        dlg = gui_a.open_settings()
-        assert dlg.var_hide_tray.get() is True
-        assert dlg.var_start_boot.get() is False
-        assert dlg.var_notifications.get() is True
-        dlg.var_hide_tray.set(False)
-        dlg._save_flags()
-        dlg._close()
+        # Settings view exposes all three V0.2.3 toggles cleanly
+        gui_a.open_settings()
+        sv = gui_a.window.settings_view
+        assert sv.sw_tray.isChecked() is True
+        assert sv.sw_boot.isChecked() is False
+        assert sv.sw_notif.isChecked() is True
+        sv.sw_tray.setChecked(False)
+        gui_a.app.processEvents()
         assert ctrl_a.config.hide_to_tray_on_close is False
     finally:
         import gc
