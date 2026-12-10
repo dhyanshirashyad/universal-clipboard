@@ -15,6 +15,7 @@ from uclip.app.startup import WindowsStartupManager
 from uclip.clipboard import (
     AdapterCapabilities,
     ClipboardAdapter,
+    ClipboardReadStatus,
     VirtualClipboardAdapter,
     create_clipboard_adapter,
 )
@@ -182,6 +183,7 @@ class ApplicationController:
         self._wake_recovery_task: asyncio.Task[None] | None = None
         self._clipboard_settle_handle: asyncio.TimerHandle | None = None
         self._pending_clipboard_seq: int | None = None
+        self._clipboard_busy_retries: int = 0
         self._cached_lan_ips: list[str] = self._compute_lan_ipv4_list()
         self._ui_callbacks: list[Callable[[], None]] = []
         self._notification_cb: Callable[[str, str, str], None] | None = None
@@ -552,6 +554,7 @@ class ApplicationController:
         if loop is None or not loop.is_running():
             return
         self._pending_clipboard_seq = seq
+        self._clipboard_busy_retries = 0
         if self._clipboard_settle_handle is not None:
             self._clipboard_settle_handle.cancel()
         self._clipboard_settle_handle = loop.call_later(
@@ -563,8 +566,24 @@ class ApplicationController:
         self._clipboard_settle_handle = None
         seq = self._pending_clipboard_seq
         self._pending_clipboard_seq = None
-        if self._started:
-            self.sync_engine.handle_local_change(seq)
+        if not self._started:
+            return
+        self.sync_engine.handle_local_change(seq)
+        # Recover if another Windows app or ClipSvc transiently held OpenClipboard().
+        if (
+            self._started
+            and self._pending_clipboard_seq is None
+            and self.sync_engine.last_local_read_status == ClipboardReadStatus.BUSY_LOCKED
+            and self._clipboard_busy_retries < 4
+            and self._loop is not None
+            and self._loop.is_running()
+        ):
+            self._clipboard_busy_retries += 1
+            self._pending_clipboard_seq = seq
+            self._clipboard_settle_handle = self._loop.call_later(
+                0.06,
+                self._flush_settled_clipboard_capture,
+            )
 
     async def start_async(self) -> int:
         if self._started:

@@ -83,6 +83,7 @@ class SyncEngine:
 
         self._inbox: deque[InboxItem] = deque(maxlen=config.inbox_max_items)
         self.stats = SyncStats()
+        self.last_local_read_status: ClipboardReadStatus | None = None
 
         self._has_eligible_peers: Callable[[], bool] | None = has_eligible_peers
         self._on_outgoing_event: Callable[[ClipboardEvent], None] | None = None
@@ -193,6 +194,7 @@ class SyncEngine:
                 return None
 
         bundle = self.clipboard.read_bundle()
+        self.last_local_read_status = bundle.status
         if bundle.status == ClipboardReadStatus.SENSITIVE_EXCLUDED:
             with self._lock:
                 self.stats.suppressed_sensitive_os += 1

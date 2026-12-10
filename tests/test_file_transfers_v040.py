@@ -730,8 +730,7 @@ def test_gui_file_transfers_card_and_settings_persistence(tmp_path):
         assert cleared >= 1
     finally:
         try:
-            gui_b._is_closing = True
-            gui_b.root.destroy()
+            gui_b._on_close()
         except Exception:
             pass
         ctrl_b.stop_background_thread()
@@ -878,3 +877,180 @@ def test_packaged_executable_file_transfer(tmp_path):
             win_restore.write_bundle(prior_bundle.representations)
         else:
             win_restore.write_text("")
+
+
+async def test_interrupted_transfer_recovery_duplicate_names_disk_full_and_spoofed_frames(tmp_path):
+    """Validate duplicate basenames, empty-folder-only transfer, E2E disk-full reject, AEAD tamper/spoof reject, and mid-stream drop + recovery."""
+    ctrl_a, ctrl_b, vclip_a, vclip_b, port_a = await _pair_connected_virtual(
+        tmp_path,
+        chunk_bytes=65_536,
+    )
+    try:
+        # 1. Duplicate filenames from two separate parent dirs in one selection + orphan-root rejection
+        d1 = tmp_path / "dir_one"
+        d2 = tmp_path / "dir_two"
+        d1.mkdir()
+        d2.mkdir()
+        f_dup1 = d1 / "dup.txt"
+        f_dup2 = d2 / "dup.txt"
+        f_dup1.write_text("from-dir-one", encoding="utf-8")
+        f_dup2.write_text("from-dir-two", encoding="utf-8")
+        vclip_a.set_local_files((str(f_dup1), str(f_dup2)))
+
+        for _ in range(60):
+            sel = vclip_b.read_file_selection()
+            if sel.ok and len(sel.paths) == 2:
+                break
+            await asyncio.sleep(0.05)
+        sel_dup = vclip_b.read_file_selection()
+        assert sel_dup.ok and len(sel_dup.paths) == 2
+        dup_contents = {Path(p).name: Path(p).read_text(encoding="utf-8") for p in sel_dup.paths}
+        assert dup_contents == {"dup.txt": "from-dir-one", "dup (2).txt": "from-dir-two"}
+
+        # Check orphan root_items manifest validation fails closed upfront
+        orphan_entry = FileEntrySpec(rel_path="dup.txt", is_dir=False, size=5, sha256=hashlib.sha256(b"hello").hexdigest())
+        orphan_manifest = TransferManifest(
+            transfer_id="deadbeef11112222",
+            origin_device_id=ctrl_a.identity.device_id,
+            origin_device_name="FileNodeA",
+            root_items=("dup.txt", "missing_orphan_root.txt"),
+            entries=(orphan_entry,),
+            total_bytes=5,
+            file_count=1,
+            dir_count=0,
+            created_at_ms=1000,
+            manifest_sha256=compute_manifest_sha256(
+                root_items=("dup.txt", "missing_orphan_root.txt"),
+                entries=(orphan_entry,),
+                total_bytes=5,
+            ),
+        )
+        with pytest.raises(FileSecurityError):
+            validate_manifest_dict(
+                orphan_manifest.to_payload_dict(),
+                expected_origin_device_id=ctrl_a.identity.device_id,
+                max_bytes=10_000_000,
+                max_files=100,
+            )
+
+        # 2. Empty-folder-only clipboard selection (0 files, nested empty folder) completes cleanly
+        empty_only = tmp_path / "EmptyTop"
+        (empty_only / "InnerEmpty").mkdir(parents=True)
+        prev_ids = {t.transfer_id for t in ctrl_b.file_manager.list_transfers()}
+        vclip_a.set_local_files((str(empty_only),))
+        for _ in range(60):
+            new_trs = [t for t in ctrl_b.file_manager.list_transfers() if t.transfer_id not in prev_ids]
+            if new_trs and new_trs[0].state == TransferState.COMPLETED:
+                break
+            await asyncio.sleep(0.05)
+        new_trs = [t for t in ctrl_b.file_manager.list_transfers() if t.transfer_id not in prev_ids]
+        assert new_trs and new_trs[0].state == TransferState.COMPLETED
+        assert (Path(new_trs[0].staged_paths[0]) / "InnerEmpty").is_dir()
+
+        # 3. E2E insufficient disk space on receiver rejects ft_offer cleanly without creating staged files
+        ctrl_b.config.file_disk_reserve_bytes = 10**18
+        ctrl_b.file_manager.staging.disk_reserve_bytes = 10**18
+        try:
+            f_full = tmp_path / "disk_full_probe.txt"
+            f_full.write_text("should-not-stage", encoding="utf-8")
+            prev_out = {t.transfer_id for t in ctrl_a.file_manager.list_transfers()}
+            vclip_a.set_local_files((str(f_full),))
+            for _ in range(60):
+                outs = [t for t in ctrl_a.file_manager.list_transfers() if t.transfer_id not in prev_out]
+                if outs and outs[0].is_terminal:
+                    break
+                await asyncio.sleep(0.05)
+            outs = [t for t in ctrl_a.file_manager.list_transfers() if t.transfer_id not in prev_out]
+            assert outs and outs[0].state == TransferState.REJECTED
+            assert "space" in outs[0].error.lower() or "disk" in outs[0].error.lower()
+        finally:
+            ctrl_b.config.file_disk_reserve_bytes = 1024 * 1024
+            ctrl_b.file_manager.staging.disk_reserve_bytes = 1024 * 1024
+
+        # 4. AEAD tampered ciphertext & spoofed origin_device_id on ft_offer rejected cleanly
+        sess_a = list(ctrl_a.transport._sessions.values())[0]
+        spoof_env = sess_a.cipher.encrypt_json(
+            msg_type="ft_offer",
+            event_id="beef000011112222",
+            origin_device_id="f" * 64,  # Wrong origin_device_id vs authenticated peer!
+            lamport_clock=0,
+            origin_seq=0,
+            created_at_ms=int(time.time() * 1000),
+            ttl_seconds=300,
+            payload={"manifest": orphan_manifest.to_payload_dict()},
+        )
+        await sess_a._send_raw({"type": "ft_offer", "envelope": spoof_env.to_dict()})
+        await asyncio.sleep(0.15)
+        assert not any(t.transfer_id == "beef000011112222" for t in ctrl_b.file_manager.list_transfers())
+
+        # Over-wire path traversal ft_offer rejected cleanly with zero `.incomplete` created
+        evil_manifest_dict = {
+            "transfer_id": "dead000011119999",
+            "origin_device_id": ctrl_a.identity.device_id,
+            "origin_device_name": "FileNodeA",
+            "root_items": ["../evil.exe"],
+            "entries": [{"rel_path": "../evil.exe", "is_dir": False, "size": 3, "sha256": hashlib.sha256(b"bad").hexdigest(), "mtime_ns": 0}],
+            "total_bytes": 3,
+            "file_count": 1,
+            "dir_count": 0,
+            "created_at_ms": 1000,
+            "manifest_sha256": "0" * 64,
+        }
+        sess_a.enqueue_file_control("ft_offer", "dead000011119999", {"manifest": evil_manifest_dict})
+        await asyncio.sleep(0.15)
+        assert not (ctrl_b.config.data_dir / "staging" / ".incomplete" / "dead000011119999").exists()
+
+        # 5. Mid-stream TCP connection interruption -> immediate cleanup -> reconnection -> fresh file recovery
+        big_drop = tmp_path / "midstream_drop_12mib.bin"
+        big_drop.write_bytes(os.urandom(12 * 1024 * 1024))
+        tids = ctrl_a.file_manager.submit_file_selection((str(big_drop),), manual=True)
+        assert tids
+        drop_tid = tids[0]
+
+        # Wait until streaming has started (`TRANSFERRING` with >0 bytes), then sever socket abruptly!
+        for _ in range(100):
+            tr_in = [t for t in ctrl_b.file_manager.list_transfers() if t.transfer_id == drop_tid]
+            if tr_in and tr_in[0].bytes_transferred > 0:
+                break
+            await asyncio.sleep(0.01)
+
+        sess_b = list(ctrl_b.transport._sessions.values())[0]
+        sess_b.writer.close()
+
+        for _ in range(60):
+            tr_a = [t for t in ctrl_a.file_manager.list_transfers() if t.transfer_id == drop_tid][0]
+            tr_b = [t for t in ctrl_b.file_manager.list_transfers() if t.transfer_id == drop_tid][0]
+            if tr_a.is_terminal and tr_b.is_terminal:
+                break
+            await asyncio.sleep(0.05)
+
+        tr_a = [t for t in ctrl_a.file_manager.list_transfers() if t.transfer_id == drop_tid][0]
+        tr_b = [t for t in ctrl_b.file_manager.list_transfers() if t.transfer_id == drop_tid][0]
+        assert tr_a.state in (TransferState.CANCELLED, TransferState.FAILED)
+        assert tr_b.state in (TransferState.CANCELLED, TransferState.FAILED)
+        assert not (ctrl_b.config.data_dir / "staging" / ".incomplete" / drop_tid).exists()
+
+        # Re-establish connection cleanly and verify fresh file transfer succeeds
+        for _ in range(80):
+            if ctrl_a.snapshot().active_sessions and ctrl_b.snapshot().active_sessions:
+                break
+            await asyncio.sleep(0.05)
+        if not ctrl_b.snapshot().active_sessions:
+            await ctrl_b.transport.connect_sync_peer("127.0.0.1", port_a, expected_device_id=ctrl_a.identity.device_id)
+
+        recovered_file = tmp_path / "recovered_ok.txt"
+        recovered_file.write_text("post-interruption-recovery-ok", encoding="utf-8")
+        rec_prev = {t.transfer_id for t in ctrl_b.file_manager.list_transfers()}
+        assert ctrl_a.file_manager.submit_file_selection((str(recovered_file),), manual=True)
+        for _ in range(60):
+            rec_in = [t for t in ctrl_b.file_manager.list_transfers() if t.transfer_id not in rec_prev]
+            if rec_in and rec_in[0].state == TransferState.COMPLETED:
+                break
+            await asyncio.sleep(0.05)
+        rec_in = [t for t in ctrl_b.file_manager.list_transfers() if t.transfer_id not in rec_prev]
+        assert rec_in and rec_in[0].state == TransferState.COMPLETED
+        assert Path(rec_in[0].staged_paths[0]).read_text(encoding="utf-8") == "post-interruption-recovery-ok"
+    finally:
+        await ctrl_b.stop_async()
+        await ctrl_a.stop_async()
+

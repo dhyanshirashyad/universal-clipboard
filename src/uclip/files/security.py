@@ -394,6 +394,10 @@ def validate_manifest_dict(
             )
         )
 
+    represented_roots = {e.rel_path.split("/", 1)[0].lower() for e in entries_clean}
+    if represented_roots != seen_roots:
+        raise FileSecurityError("Manifest root_items contains orphan entries absent from entries list")
+
     if sum_bytes != total_bytes or actual_files != file_count or actual_dirs != dir_count:
         raise FileSecurityError("Manifest summary counters disagree with entry list")
 

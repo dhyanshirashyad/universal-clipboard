@@ -82,7 +82,7 @@ $env:PYTHONPATH = "$PWD\src"
 ```powershell
 .\.venv\Scripts\pytest.exe tests -v -s -rs
 ```
-Expected result in a standard Windows desktop session: **`56 passed`** (55 dev/integration tests + packaged executable E2E verification including V0.4.0 file/folder transfer tests). *(Inside restricted sandboxes, Win32 clipboard write tests skip cleanly with `winerror=5`.)*
+Expected result in a standard Windows desktop session: **`58 passed`** (all v0.1–v0.3.1 regression suites + 10 V0.4.0 file/folder transfer, security, recovery & packaged `.exe` verification tests). *(Inside restricted sandboxes, Win32 clipboard write tests skip cleanly with `winerror=5`.)*
 
 ### 3. Run the Self-Contained Dual-Instance Loopback Demo
 ```powershell

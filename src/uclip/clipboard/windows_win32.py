@@ -115,7 +115,7 @@ class WindowsClipboardAdapter(ClipboardAdapter):
         self,
         *,
         respect_os_privacy_formats: bool = True,
-        open_retries: int = 6,
+        open_retries: int = 8,
         open_retry_delay_s: float = 0.015,
     ) -> None:
         if sys.platform != "win32":
