@@ -7,6 +7,7 @@ from tkinter import messagebox, ttk
 
 from uclip.app.controller import ApplicationController
 from uclip.app.network_help_dialog import NetworkHelpDialog
+from uclip.app.startup import StartupError
 from uclip.app.theme import (
     FONT_BODY,
     FONT_BODY_BOLD,
@@ -55,6 +56,9 @@ class SettingsDialog:
             value=snap.respect_os_privacy_formats and snap.sensitive_pattern_filter,
         )
         self.var_lock_pause = tk.BooleanVar(master=self.win, value=snap.pause_on_screen_lock)
+        self.var_hide_tray = tk.BooleanVar(master=self.win, value=snap.hide_to_tray_on_close)
+        self.var_start_boot = tk.BooleanVar(master=self.win, value=snap.start_on_boot)
+        self.var_notifications = tk.BooleanVar(master=self.win, value=snap.notifications_enabled)
         self.var_theme = tk.StringVar(master=self.win, value=palette.name)
 
         self._build()
@@ -147,7 +151,28 @@ class SettingsDialog:
             pady=8,
         ).pack(fill=tk.X, pady=(6, 0))
 
-        # Section 3: Appearance
+        # Section 3: Background, System Tray & Startup (V0.2.3)
+        tray_card = self._make_card(wrap, "System Tray, Startup & Notifications")
+        self._add_toggle(
+            tray_card,
+            "Keep running in system tray when closing window",
+            "Clicking X hides Universal Clipboard so sync continues in background. Use Exit in the tray menu or main footer to quit completely.",
+            self.var_hide_tray,
+        )
+        self._add_toggle(
+            tray_card,
+            "Start automatically when I sign in to Windows",
+            "Launches silently in the system tray via standard user startup (no administrator privileges required).",
+            self.var_start_boot,
+        )
+        self._add_toggle(
+            tray_card,
+            "Show nonintrusive Windows notifications",
+            "Notifies on pairing, unexpected disconnects/reconnections, and security errors. Never triggers for routine copies.",
+            self.var_notifications,
+        )
+
+        # Section 4: Appearance
         theme_card = self._make_card(wrap, "Appearance")
         trow = tk.Frame(theme_card, bg=p.card_bg)
         trow.pack(fill=tk.X)
@@ -213,15 +238,23 @@ class SettingsDialog:
 
     def _save_flags(self) -> None:
         priv = self.var_priv.get()
-        self.controller.set_sync_flags(
-            sync_enabled=self.var_sync.get(),
-            send_enabled=self.var_send.get(),
-            receive_enabled=self.var_recv.get(),
-            auto_apply_remote=self.var_auto.get(),
-            respect_os_privacy_formats=priv,
-            sensitive_pattern_filter=priv,
-            pause_on_screen_lock=self.var_lock_pause.get(),
-        )
+        want_boot = self.var_start_boot.get()
+        try:
+            self.controller.set_sync_flags(
+                sync_enabled=self.var_sync.get(),
+                send_enabled=self.var_send.get(),
+                receive_enabled=self.var_recv.get(),
+                auto_apply_remote=self.var_auto.get(),
+                respect_os_privacy_formats=priv,
+                sensitive_pattern_filter=priv,
+                pause_on_screen_lock=self.var_lock_pause.get(),
+                hide_to_tray_on_close=self.var_hide_tray.get(),
+                start_on_boot=want_boot,
+                notifications_enabled=self.var_notifications.get(),
+            )
+        except StartupError as exc:
+            self.var_start_boot.set(self.controller.config.start_on_boot)
+            messagebox.showerror("Startup Setting Error", str(exc), parent=self.win)
         if self.on_changed is not None:
             self.on_changed()
 

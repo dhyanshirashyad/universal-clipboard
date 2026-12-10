@@ -1,12 +1,18 @@
-# Universal Clipboard — Windows Prototype (v0.2.2)
+# Universal Clipboard — Windows Prototype (v0.2.3)
 
 An educational, security-first, modular prototype for Windows-to-Windows local-network plain-text clipboard synchronization, grounded directly in the project's foundational research (*Clipboard Project — Foundational Research and Technical Education*, Dec 8, 2026).
 
-> **Verified Platform Scope (v0.2.2)**: Native clipboard monitoring, Windows DPAPI key protection, hardened TLS 1.3 + ChaCha20-Poly1305 sync, per-user single-instance enforcement, Windows power/sleep/lock-screen lifecycle recovery, explicit 12-state peer reconnection, multi-NIC mDNS discovery, multi-process IPC, simplified Light/Dark Tkinter frontend, comprehensive V0.2.1 security audit controls, and standalone PyInstaller executable (`dist/UniversalClipboard.exe`) are **tested and verified on Windows 11 (`x86_64`)**. Prior V0.2 physical two-laptop synchronization succeeded as reported by the user; V0.2.2 physical re-validation awaits execution on both laptops using the 19-check list in [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](docs/PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md). Secondary prototype skeletons for Linux/macOS and mobile compatibility notes remain **untested**.
+> **Verified Platform Scope (v0.2.3)**: Native clipboard monitoring, Windows DPAPI key protection, hardened TLS 1.3 + ChaCha20-Poly1305 sync, background Win32 system tray (`Shell_NotifyIconW`) operation, optional per-user Windows sign-in startup (`HKCU\...\Run` with `--background`), nonintrusive Windows notifications, per-user single-instance enforcement (including restoring hidden tray instances), Windows power/sleep/lock-screen lifecycle recovery, explicit 12-state peer reconnection, multi-NIC mDNS discovery, multi-process IPC, simplified Light/Dark Tkinter frontend, V0.2.1 security audit controls, and standalone PyInstaller executable (`dist/UniversalClipboard.exe`) are **tested and verified on Windows 11 (`x86_64`)**. Physical two-laptop validation awaits execution using [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](docs/PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md). Secondary prototype skeletons for Linux/macOS and mobile compatibility notes remain **untested**.
 
 ---
 
-## Key Capabilities (v0.2.2)
+## Key Capabilities (v0.2.3)
+
+- **Background Operation, Native System Tray & Autostart (New in v0.2.3)**:
+  - **Continuous Background Sync (`hide_to_tray_on_close`)**: Minimizing or clicking `X` hides Universal Clipboard cleanly into the Windows notification area while keeping TLS 1.3 sessions, `AddClipboardFormatListener`, and automatic reconnection live without restarting the sync engine. Double-click the tray icon (or launch the app again) to bring back the main window; use **Exit App** (footer) or **Exit Universal Clipboard** (tray menu) for full termination.
+  - **Native Win32 System Tray (`WindowsSystemTray`)**: Pure `Shell_NotifyIconW` icon with visual badges (`Connected`, `Ready`, `Paused`, `Auth Error`), `TaskbarCreated` Explorer-restart recovery, and native menu (*Open Universal Clipboard*, *Status*, *Connected Devices* submenu, *Pause/Resume Synchronization*, *Settings...*, *Exit Universal Clipboard*).
+  - **Opt-In User Autostart (`WindowsStartupManager`)**: Optional toggle in **`⚙ Settings`** registers `--background` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (off by default, zero administrator privileges required), protected against startup/manual races by `SingleInstanceGuard`.
+  - **Nonintrusive Windows Notifications**: Optional `NIF_INFO` notices for pairing confirmation, unexpected disconnects/reconnections, and security authentication errors—never triggered for routine copies and never exposing clipboard text.
 
 - **Reliability, Single-Instance & Lifecycle Resilience (New in v0.2.2)**:
   - **Per-User Single-Instance Mutex (`SingleInstanceGuard`)**: Uses Win32 `Local\UniversalClipboard_<hash>` named mutex with automatic OS crash reclamation and top-level `HWND` window focus (zero unauthenticated local IPC sockets), while keeping `--allow-multiple-instances` and isolated `--data-dir` profiles available for developers and automated tests.
@@ -44,8 +50,8 @@ To rebuild the standalone `.exe` and portable zip from source:
 powershell -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1
 ```
 Output artifacts (ignored by Git, audited for zero bundled secrets):
-- `dist\UniversalClipboard.exe` (`--onefile --windowed`, launches GUI cleanly on double-click)
-- `dist\UniversalClipboard-v0.2.2-win64-portable.zip` (`.exe` + installation, pairing, security & reliability guides)
+- `dist\UniversalClipboard.exe` (`--onefile --windowed`, launches GUI cleanly on double-click; supports `gui --background` for silent tray start)
+- `dist\UniversalClipboard-v0.2.3-win64-portable.zip` (`.exe` + installation, pairing, security & reliability guides)
 
 ---
 
@@ -65,7 +71,7 @@ $env:PYTHONPATH = "$PWD\src"
 ```powershell
 .\.venv\Scripts\pytest.exe tests -v -s -rs
 ```
-Expected result in a standard Windows desktop session: **`36 passed`** (27 security/sync/e2e/UI tests + 9 V0.2.2 reliability/power/single-instance/3-node tests). *(Inside restricted sandboxes, `test_windows_win32_clipboard_adapter_live` skips cleanly with `winerror=5`.)*
+Expected result in a standard Windows desktop session: **`39 passed`** (all v0.1–v0.2.2 suites + 3 V0.2.3 background/tray/startup/notification tests). *(Inside restricted sandboxes, `test_windows_win32_clipboard_adapter_live` skips cleanly with `winerror=5`.)*
 
 ### 3. Run the Self-Contained Dual-Instance Loopback Demo
 ```powershell
@@ -113,11 +119,11 @@ Type `help` in the daemon console for commands (`pair`, `peers`, `inbox`, `apply
   - `sync/` — `models.py`, `policy.py`, `loop_guard.py`, `engine.py`
   - `discovery/` — `mdns.py`, `network_info.py`
   - `network/` — `framing.py`, `state_machine.py`, `transport.py`
-  - `app/` — `controller.py`, `cli.py`, `gui.py`, `single_instance.py`, `power_monitor.py`, `theme.py`, `pairing_dialog.py`, `settings_dialog.py`, `developer_window.py`, `network_help_dialog.py`
+  - `app/` — `controller.py`, `cli.py`, `gui.py`, `single_instance.py`, `power_monitor.py`, `tray_icon.py`, `startup.py`, `theme.py`, `pairing_dialog.py`, `settings_dialog.py`, `developer_window.py`, `network_help_dialog.py`
 - **Windows Packaging (`packaging/`)**:
   - `make_icon.py`, `win_entry.py`, `universal_clipboard.spec`, `file_version_info.txt`, `build_windows.ps1`, `assets/uclip.ico`
 - **Automated Tests (`tests/`)**:
-  - `test_crypto_and_storage.py`, `test_sync_engine.py`, `test_network_and_e2e.py`, `test_multiprocess_ipc.py`, `test_gui_v011.py`, `test_v02_networking_and_packaging.py`, `test_security_audit_v021.py`, `test_reliability_v022.py`
+  - `test_crypto_and_storage.py`, `test_sync_engine.py`, `test_network_and_e2e.py`, `test_multiprocess_ipc.py`, `test_gui_v011.py`, `test_v02_networking_and_packaging.py`, `test_security_audit_v021.py`, `test_reliability_v022.py`, `test_background_tray_v023.py`
 - **Deliverable Documentation (`docs/`)**:
   - [RELIABILITY_ENGINEERING.md](docs/RELIABILITY_ENGINEERING.md) — Educational guide & Mermaid diagrams for single-instance mutexes, Win32 power/lock hooks, 12-state lifecycle, jittered backoff & 3-node loop freedom
   - [MASTER_FEATURE_BACKLOG.md](docs/MASTER_FEATURE_BACKLOG.md) — Persistent catalog across all long-term desktop, rich-content, security & cross-platform areas

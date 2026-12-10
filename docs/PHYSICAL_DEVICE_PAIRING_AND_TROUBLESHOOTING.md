@@ -1,4 +1,4 @@
-# Physical Device Pairing, Sync, and Troubleshooting Guide (v0.2.2)
+# Physical Device Pairing, Sync, and Troubleshooting Guide (v0.2.3)
 
 This beginner-friendly guide walks through connecting **two separate Windows computers** on the same Wi-Fi or home Ethernet network using **Universal Clipboard**.
 
@@ -102,3 +102,6 @@ Use only **synthetic, non-sensitive text** (e.g., `clip-test-01`, `café ✓ �
 | **17. RAM & CPU Monitoring** | Open Windows Task Manager -> **Details / Processes** -> inspect `UniversalClipboard.exe` over 2 minutes idle & light copying. | Steady-state CPU ~0% idle (`<0.5%`); zero unbounded RAM creep. | [ ] |
 | **18. Physical Sync Latency (Skew-Free)** | Open `>_ Dev` mode (`Testing & Simulator` -> check `Last Receipt RTT`) OR perform round-trip manual ping-pong (copy on L1, trigger immediate copy on L2, halve RTT/2) over 10 trials. | Eliminates wall-clock skew between laptops; verify real LAN round-trip / 2 latency (aspirational LAN target <50 ms median). | [ ] |
 | **19. Zero-Intervention Normal Recovery** | Confirm across Checks #8–#10 that normal sync recovers automatically without re-pairing or restarting the `.exe`. | Zero manual restarts or new PIN pairings needed across Wi-Fi toggle, sleep/wake, or single-app restart. | [ ] |
+| **20. Hide-to-Tray Background Sync (V0.2.3)** | Click `X` on Laptop 1's window -> copy text on both Laptop 1 & Laptop 2 -> double-click notification-area tray icon. | Clipboard syncs bidirectionally while window is hidden; reopening window shows intact active session without reconnecting; tray menu shows Connected status. | [ ] |
+| **21. Explicit Tray Exit vs. Duplicate Restore (V0.2.3)** | While hidden in tray, launch `UniversalClipboard.exe` again -> verify existing window pops back without a second process -> right-click tray -> **Exit Universal Clipboard**. | Only one instance runs; **Exit Universal Clipboard** cleanly removes tray icon and stops sync. | [ ] |
+| **22. Opt-In Sign-In Autostart (V0.2.3)** | Enable *Start automatically when I sign in to Windows* in `⚙ Settings`, sign out/reboot Laptop 1, wait 5s after login, then copy on Laptop 2 and double-click tray icon. | Starts silently in tray (`--background`), auto-connects to Laptop 2, and receives copies cleanly with zero duplicate instance. | [ ] |

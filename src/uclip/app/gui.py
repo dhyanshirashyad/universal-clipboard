@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import queue
 import sys
 import time
 import tkinter as tk
@@ -14,6 +15,7 @@ from uclip.app.developer_window import DeveloperModeWindow
 from uclip.app.network_help_dialog import NetworkHelpDialog
 from uclip.app.pairing_dialog import GuidedPairingDialog
 from uclip.app.settings_dialog import SettingsDialog
+from uclip.app.tray_icon import WindowsSystemTray, build_tray_status_model
 from uclip.network import PeerConnectionState
 
 if TYPE_CHECKING:
@@ -64,14 +66,22 @@ class UniversalClipboardGUI:
         *,
         initial_theme: str = "light",
         single_instance_guard: SingleInstanceGuard | None = None,
+        start_hidden: bool = False,
+        enable_tray: bool = True,
     ) -> None:
         self.controller = controller
         self._single_instance_guard = single_instance_guard
+        self._start_hidden = start_hidden
+        self._enable_tray = enable_tray and (sys.platform == "win32")
+        self._tray: WindowsSystemTray | None = None
+        self._hidden_notice_shown = False
+        self._is_closing = False
+        self._ui_actions: queue.SimpleQueue = queue.SimpleQueue()
         self.palette: ThemePalette = DARK_THEME if initial_theme == "dark" else LIGHT_THEME
 
         self.root = tk.Tk()
         self.root.title(f"Universal Clipboard — {controller.config.device_name}")
-        self.root.geometry("650x720")
+        self.root.geometry("650x750")
         self.root.minsize(560, 560)
         apply_window_icon(self.root)
 
@@ -82,13 +92,87 @@ class UniversalClipboardGUI:
         self._build_ui()
         self.controller.add_ui_listener(self._schedule_refresh)
         self.controller.set_system_shutdown_callback(self._schedule_close_from_os)
-        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_window_close_requested)
 
     def _schedule_close_from_os(self) -> None:
         try:
-            self.root.after(0, self._on_close)
+            self.root.after(0, self.exit_application)
         except tk.TclError:
             pass
+
+    def _init_tray(self) -> None:
+        if not self._enable_tray or self._tray is not None:
+            return
+        snap = self.controller.snapshot()
+        self._tray = WindowsSystemTray(
+            build_tray_status_model(snap),
+            data_dir=self.controller.config.data_dir,
+            on_open=lambda: self._dispatch_tk(self.show_from_tray),
+            on_toggle_pause=lambda: self._dispatch_tk(self._toggle_pause_resume),
+            on_open_settings=lambda: self._dispatch_tk(self._open_settings_from_tray),
+            on_exit=lambda: self._dispatch_tk(self.exit_application),
+        )
+        self._tray.start()
+        self.controller.set_notification_callback(self._on_controller_notification)
+
+    def _dispatch_tk(self, fn) -> None:
+        if self._is_closing:
+            return
+        self._ui_actions.put(fn)
+        try:
+            self.root.after(0, self._drain_ui_actions)
+        except (tk.TclError, RuntimeError):
+            pass
+
+    def _drain_ui_actions(self) -> None:
+        while not self._ui_actions.empty():
+            try:
+                fn = self._ui_actions.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn()
+            except tk.TclError:
+                pass
+
+    def _on_controller_notification(self, title: str, message: str, level: str) -> None:
+        if self._tray is not None and self.controller.config.notifications_enabled:
+            self._tray.show_notification(title, message, level=level)
+
+    def _open_settings_from_tray(self) -> None:
+        self.show_from_tray()
+        self.open_settings()
+
+    def _on_window_close_requested(self) -> None:
+        if self.controller.config.hide_to_tray_on_close and self._tray is not None:
+            self.hide_to_tray()
+            return
+        self.exit_application()
+
+    def hide_to_tray(self) -> None:
+        if not self.root.winfo_exists():
+            return
+        self.root.withdraw()
+        if self._tray is not None and not self._hidden_notice_shown and self.controller.config.notifications_enabled:
+            self._hidden_notice_shown = True
+            self._tray.show_notification(
+                "Running in Background",
+                "Universal Clipboard continues syncing in the system tray. Right-click the tray icon to Exit.",
+                level="info",
+            )
+
+    def show_from_tray(self) -> None:
+        if not self.root.winfo_exists():
+            return
+        self.root.deiconify()
+        try:
+            if self.root.state() == "iconic":
+                self.root.state("normal")
+        except tk.TclError:
+            pass
+        self.root.lift()
+        self.root.focus_force()
+        self.refresh()
 
     def _register_native_hwnd(self) -> None:
         if self._single_instance_guard is None or sys.platform != "win32":
@@ -102,8 +186,9 @@ class UniversalClipboardGUI:
             user32.GetAncestor.restype = wintypes.HWND
             self.root.update_idletasks()
             top_hwnd = user32.GetAncestor(wintypes.HWND(self.root.winfo_id()), 2)  # GA_ROOT = 2
+            tray_hwnd = self._tray.hwnd if self._tray is not None else 0
             if top_hwnd:
-                self._single_instance_guard.record_window_hwnd(int(top_hwnd))
+                self._single_instance_guard.record_window_hwnd(int(top_hwnd), tray_hwnd=tray_hwnd)
         except Exception:
             pass
 
@@ -322,6 +407,27 @@ class UniversalClipboardGUI:
         self.inbox_container = tk.Frame(inbox_card, bg=p.card_bg)
         self.inbox_container.pack(fill=tk.BOTH, expand=True)
 
+        # 5. Subtle Background / Exit Distinction Bar
+        footer_bar = tk.Frame(outer, bg=p.bg)
+        footer_bar.pack(fill=tk.X, pady=(10, 0))
+        self.lbl_close_hint = tk.Label(
+            footer_bar,
+            text="Closing window (X) hides to system tray · Sync stays active",
+            font=FONT_SMALL,
+            fg=p.muted,
+            bg=p.bg,
+        )
+        self.lbl_close_hint.pack(side=tk.LEFT)
+        make_flat_button(
+            footer_bar,
+            text="Exit App",
+            command=self.exit_application,
+            palette=p,
+            font=FONT_SMALL,
+            padx=9,
+            pady=3,
+        ).pack(side=tk.RIGHT)
+
     def _toggle_pause_resume(self) -> None:
         snap = self.controller.snapshot()
         self.controller.set_sync_flags(sync_enabled=not snap.sync_enabled)
@@ -375,9 +481,11 @@ class UniversalClipboardGUI:
         self._dev_window = None
 
     def _schedule_refresh(self) -> None:
+        if self._is_closing:
+            return
         try:
             self.root.after(0, self.refresh)
-        except tk.TclError:
+        except (tk.TclError, RuntimeError):
             pass
 
     def _periodic_tick(self) -> None:
@@ -385,12 +493,22 @@ class UniversalClipboardGUI:
         self.root.after(600, self._periodic_tick)
 
     def refresh(self) -> None:
-        if not self.root.winfo_exists():
+        self._drain_ui_actions()
+        if self._is_closing or not self.root.winfo_exists():
             return
         snap = self.controller.snapshot()
         self._refresh_status_and_security(snap)
         self._refresh_devices(snap)
         self._refresh_inbox(snap)
+        if hasattr(self, "lbl_close_hint"):
+            hint = (
+                "Closing window (X) hides to system tray · Sync stays active"
+                if (snap.hide_to_tray_on_close and self._enable_tray)
+                else "Closing window (X) exits Universal Clipboard"
+            )
+            self.lbl_close_hint.config(text=hint)
+        if self._tray is not None:
+            self._tray.update(build_tray_status_model(snap))
         if self._dev_window is not None and self._dev_window.win.winfo_exists():
             self._dev_window.refresh()
 
@@ -692,15 +810,32 @@ class UniversalClipboardGUI:
             messagebox.showerror("Clipboard Busy", "Could not write the item to your OS clipboard.", parent=self.root)
         self.refresh()
 
+    def exit_application(self) -> None:
+        self._on_close()
+
     def _on_close(self) -> None:
+        if self._is_closing:
+            return
+        self._is_closing = True
+        self.controller.set_notification_callback(None)
+        if self._tray is not None:
+            self._tray.stop()
+            self._tray = None
         if self._dev_window is not None and self._dev_window.win.winfo_exists():
             self._dev_window.win.destroy()
         self.controller.stop_background_thread()
-        self.root.destroy()
+        try:
+            if self.root.winfo_exists():
+                self.root.destroy()
+        except tk.TclError:
+            pass
 
     def run(self) -> None:
         self.controller.start_in_background_thread()
+        self._init_tray()
         self._register_native_hwnd()
         self.refresh()
+        if self._start_hidden and self._tray is not None:
+            self.root.withdraw()
         self.root.after(600, self._periodic_tick)
         self.root.mainloop()

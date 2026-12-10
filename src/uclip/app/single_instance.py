@@ -55,6 +55,10 @@ class SingleInstanceGuard:
         self._u32.SetForegroundWindow.restype = wintypes.BOOL
         self._u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
         self._u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        self._u32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+        self._u32.RegisterWindowMessageW.restype = wintypes.UINT
+        self._u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        self._u32.PostMessageW.restype = wintypes.BOOL
 
     def mutex_name(self) -> str:
         digest = hashlib.sha256(str(self.data_dir).lower().encode("utf-8")).hexdigest()[:24]
@@ -84,15 +88,15 @@ class SingleInstanceGuard:
         self.acquired = True
         return True
 
-    def record_window_hwnd(self, hwnd: int) -> None:
-        """Persist non-secret `(pid, hwnd)` so duplicate launches can focus this window."""
+    def record_window_hwnd(self, hwnd: int, *, tray_hwnd: int = 0) -> None:
+        """Persist non-secret `(pid, hwnd, tray_hwnd)` so duplicate launches can focus/unhide."""
         if not self.acquired or not self.enabled:
             return
         try:
             self.data_dir.mkdir(parents=True, exist_ok=True)
             tmp = self._state_path.with_suffix(".tmp")
             tmp.write_text(
-                json.dumps({"pid": os.getpid(), "hwnd": int(hwnd)}),
+                json.dumps({"pid": os.getpid(), "hwnd": int(hwnd), "tray_hwnd": int(tray_hwnd)}),
                 encoding="utf-8",
             )
             os.replace(tmp, self._state_path)
@@ -100,14 +104,31 @@ class SingleInstanceGuard:
             pass
 
     def activate_existing_window(self) -> bool:
-        """Ask Windows to restore and focus the primary instance's GUI window."""
+        """Ask Windows (or hidden tray window) to restore and focus the primary instance's GUI."""
         if not self.enabled or not self._state_path.exists():
             return False
         try:
+            from uclip.app.tray_icon import show_window_message_name
+
             data = json.loads(self._state_path.read_text(encoding="utf-8"))
             target_pid = int(data.get("pid", 0))
             hwnd_val = int(data.get("hwnd", 0))
-            if target_pid <= 0 or hwnd_val <= 0:
+            tray_hwnd_val = int(data.get("tray_hwnd", 0))
+            if target_pid <= 0:
+                return False
+
+            # First try notifying hidden tray window so withdrawn Tk roots deiconify safely.
+            if tray_hwnd_val > 0:
+                tray_hwnd = wintypes.HWND(tray_hwnd_val)
+                if self._u32.IsWindow(tray_hwnd):
+                    tray_pid = wintypes.DWORD(0)
+                    self._u32.GetWindowThreadProcessId(tray_hwnd, ctypes.byref(tray_pid))
+                    if int(tray_pid.value) == target_pid:
+                        msg_id = self._u32.RegisterWindowMessageW(show_window_message_name(self.data_dir))
+                        if msg_id and self._u32.PostMessageW(tray_hwnd, msg_id, 0, 0):
+                            return True
+
+            if hwnd_val <= 0:
                 return False
             hwnd = wintypes.HWND(hwnd_val)
             if not self._u32.IsWindow(hwnd):

@@ -54,6 +54,7 @@ def _run_gui(args: argparse.Namespace) -> int:
             controller,
             initial_theme=initial_theme,
             single_instance_guard=guard,
+            start_hidden=getattr(args, "background", False),
         )
         gui.run()
         return 0
@@ -277,6 +278,11 @@ def build_parser() -> argparse.ArgumentParser:
         )
         if name == "gui":
             p.add_argument("--theme", default=None, choices=["light", "dark"], help="Initial UI theme")
+            p.add_argument(
+                "--background",
+                action="store_true",
+                help="Launch directly into the system tray without opening the main window",
+            )
         if name == "daemon":
             p.add_argument("--pair-pin", default="", help="Optional initial pairing PIN to advertise")
 

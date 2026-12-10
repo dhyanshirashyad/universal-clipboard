@@ -11,6 +11,7 @@ import time
 from typing import Callable
 
 from uclip.app.power_monitor import WindowsPowerMonitor
+from uclip.app.startup import WindowsStartupManager
 from uclip.clipboard import (
     AdapterCapabilities,
     ClipboardAdapter,
@@ -27,7 +28,7 @@ from uclip.discovery import (
     list_local_ipv4_interfaces,
 )
 from uclip.logging_setup import TraceEntry, TraceRingBuffer, configure_logging
-from uclip.network import PeerConnectionStatus, PeerSessionInfo, PeerTransportManager
+from uclip.network import PeerConnectionState, PeerConnectionStatus, PeerSessionInfo, PeerTransportManager
 from uclip.storage import (
     PairedPeer,
     SecretStore,
@@ -68,6 +69,9 @@ class AppStatusSnapshot:
     sensitive_pattern_filter: bool
     redact_clipboard_in_logs: bool
     pause_on_screen_lock: bool
+    hide_to_tray_on_close: bool
+    start_on_boot: bool
+    notifications_enabled: bool
     screen_locked: bool
     system_suspended: bool
     battery_saver: bool
@@ -81,6 +85,7 @@ class ApplicationController:
         config: AppConfig,
         *,
         clipboard_adapter: ClipboardAdapter | None = None,
+        startup_manager: WindowsStartupManager | None = None,
         log_level: int = logging.INFO,
         load_persisted_settings: bool = True,
     ) -> None:
@@ -150,8 +155,15 @@ class ApplicationController:
         self._wake_recovery_task: asyncio.Task[None] | None = None
         self._cached_lan_ips: list[str] = self._compute_lan_ipv4_list()
         self._ui_callbacks: list[Callable[[], None]] = []
+        self._notification_cb: Callable[[str, str, str], None] | None = None
         self._system_shutdown_cb: Callable[[], None] | None = None
         self._started = False
+
+        self.startup_manager = startup_manager or WindowsStartupManager()
+        self._known_paired_ids: set[str] = {p.device_id for p in self.trust_store.list_peers()}
+        self._prev_peer_states: dict[str, PeerConnectionState] = {}
+        self._unexpected_dropped_peers: set[str] = set()
+        self._last_notification_ts: dict[tuple[str, str], float] = {}
 
         self.power_monitor = WindowsPowerMonitor(
             on_suspend=self._on_power_suspend,
@@ -178,6 +190,9 @@ class ApplicationController:
             "sensitive_pattern_filter",
             "redact_clipboard_in_logs",
             "pause_on_screen_lock",
+            "hide_to_tray_on_close",
+            "start_on_boot",
+            "notifications_enabled",
         ):
             if attr in saved:
                 setattr(self.config, attr, bool(saved[attr]))
@@ -193,6 +208,9 @@ class ApplicationController:
                 "sensitive_pattern_filter": self.config.sensitive_pattern_filter,
                 "redact_clipboard_in_logs": self.config.redact_clipboard_in_logs,
                 "pause_on_screen_lock": self.config.pause_on_screen_lock,
+                "hide_to_tray_on_close": self.config.hide_to_tray_on_close,
+                "start_on_boot": self.config.start_on_boot,
+                "notifications_enabled": self.config.notifications_enabled,
                 "theme": self._saved_theme,
             }
         )
@@ -219,6 +237,91 @@ class ApplicationController:
 
     def add_ui_listener(self, callback: Callable[[], None]) -> None:
         self._ui_callbacks.append(callback)
+
+    def set_notification_callback(self, callback: Callable[[str, str, str], None] | None) -> None:
+        self._notification_cb = callback
+        self._known_paired_ids = {p.device_id for p in self.trust_store.list_peers()}
+        self._prev_peer_states = {did: st.state for did, st in self.transport.peer_states().items()}
+
+    def _emit_user_notification(self, key: str, kind: str, title: str, message: str, level: str = "info") -> None:
+        if not self.config.notifications_enabled or self._notification_cb is None:
+            return
+        now = time.monotonic()
+        last = self._last_notification_ts.get((key, kind), 0.0)
+        if kind != "paired" and (now - last) < 15.0:
+            return
+        self._last_notification_ts[(key, kind)] = now
+        try:
+            self._notification_cb(title, message, level)
+        except Exception:
+            pass
+
+    def _evaluate_notifications(self) -> None:
+        if self._notification_cb is None:
+            return
+        peers_by_id = {p.device_id: p for p in self.trust_store.list_peers()}
+        current_states = self.transport.peer_states()
+        psnap = self.power_monitor.snapshot()
+
+        for did, peer in peers_by_id.items():
+            if did not in self._known_paired_ids:
+                self._known_paired_ids.add(did)
+                self._emit_user_notification(
+                    did,
+                    "paired",
+                    "Device Paired",
+                    f"{peer.device_name} is paired and end-to-end encrypted.",
+                    "info",
+                )
+
+        # Clean up revoked/removed peer tracking
+        for old_did in list(self._known_paired_ids):
+            if old_did not in peers_by_id:
+                self._known_paired_ids.discard(old_did)
+                self._unexpected_dropped_peers.discard(old_did)
+
+        for did, st_obj in current_states.items():
+            prev = self._prev_peer_states.get(did)
+            cur = st_obj.state
+            peer = peers_by_id.get(did)
+            peer_name = peer.device_name if peer is not None else did[:12]
+
+            if cur == prev:
+                continue
+
+            if cur == PeerConnectionState.AUTH_FAILED:
+                self._emit_user_notification(
+                    did,
+                    "auth_failed",
+                    "Security Alert: Authentication Failed",
+                    f"Could not verify {peer_name}. Open Settings to Remove & re-pair.",
+                    "error",
+                )
+            elif (
+                prev == PeerConnectionState.CONNECTED
+                and cur in (PeerConnectionState.RECONNECTING, PeerConnectionState.PEER_UNAVAILABLE)
+                and not psnap.suspended
+                and self.config.sync_enabled
+            ):
+                self._unexpected_dropped_peers.add(did)
+                self._emit_user_notification(
+                    did,
+                    "disconnected",
+                    "Device Connection Lost",
+                    f"{peer_name} disconnected unexpectedly. Reconnecting in background.",
+                    "warning",
+                )
+            elif cur == PeerConnectionState.CONNECTED and did in self._unexpected_dropped_peers:
+                self._unexpected_dropped_peers.discard(did)
+                self._emit_user_notification(
+                    did,
+                    "reconnected",
+                    "Device Reconnected",
+                    f"{peer_name} reconnected and encrypted.",
+                    "info",
+                )
+
+        self._prev_peer_states = {did: st.state for did, st in current_states.items()}
 
     def set_system_shutdown_callback(self, callback: Callable[[], None] | None) -> None:
         self._system_shutdown_cb = callback
@@ -325,6 +428,7 @@ class ApplicationController:
             loop.call_soon_threadsafe(lambda: asyncio.create_task(self.stop_async()))
 
     def _notify_ui(self) -> None:
+        self._evaluate_notifications()
         for cb in list(self._ui_callbacks):
             try:
                 cb()
@@ -603,6 +707,9 @@ class ApplicationController:
         sensitive_pattern_filter: bool | None = None,
         redact_clipboard_in_logs: bool | None = None,
         pause_on_screen_lock: bool | None = None,
+        hide_to_tray_on_close: bool | None = None,
+        start_on_boot: bool | None = None,
+        notifications_enabled: bool | None = None,
     ) -> None:
         if sync_enabled is not None:
             self.config.sync_enabled = sync_enabled
@@ -625,6 +732,13 @@ class ApplicationController:
             self.config.pause_on_screen_lock = pause_on_screen_lock
             psnap = self.power_monitor.snapshot()
             self.sync_engine.set_power_or_lock_pause(screen_locked=psnap.screen_locked)
+        if hide_to_tray_on_close is not None:
+            self.config.hide_to_tray_on_close = hide_to_tray_on_close
+        if start_on_boot is not None:
+            self.startup_manager.set_enabled(start_on_boot)
+            self.config.start_on_boot = start_on_boot
+        if notifications_enabled is not None:
+            self.config.notifications_enabled = notifications_enabled
         self._persist_settings()
         self._notify_ui()
 
@@ -676,6 +790,9 @@ class ApplicationController:
             sensitive_pattern_filter=self.config.sensitive_pattern_filter,
             redact_clipboard_in_logs=self.config.redact_clipboard_in_logs,
             pause_on_screen_lock=self.config.pause_on_screen_lock,
+            hide_to_tray_on_close=self.config.hide_to_tray_on_close,
+            start_on_boot=self.config.start_on_boot,
+            notifications_enabled=self.config.notifications_enabled,
             screen_locked=psnap.screen_locked and self.config.pause_on_screen_lock,
             system_suspended=psnap.suspended,
             battery_saver=psnap.battery_saver,

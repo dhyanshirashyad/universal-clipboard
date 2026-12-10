@@ -21,6 +21,9 @@ SETTINGS_KEYS: tuple[str, ...] = (
     "sensitive_pattern_filter",
     "redact_clipboard_in_logs",
     "pause_on_screen_lock",
+    "hide_to_tray_on_close",
+    "start_on_boot",
+    "notifications_enabled",
     "theme",
 )
 

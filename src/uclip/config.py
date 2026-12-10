@@ -72,6 +72,11 @@ class AppConfig:
     redact_clipboard_in_logs: bool = True
     pause_on_screen_lock: bool = True
 
+    # Background & notification behavior (V0.2.3)
+    hide_to_tray_on_close: bool = True
+    start_on_boot: bool = False
+    notifications_enabled: bool = True
+
     # Transport & reliability
     connect_timeout_seconds: float = 5.0
     heartbeat_interval_seconds: float = 10.0

@@ -1,4 +1,4 @@
-# Testing and Validation Report (Versions 0.1.0 – 0.2.2)
+# Testing and Validation Report (Versions 0.1.0 – 0.2.3)
 
 This report records actual test executions observed on **Windows 11 (`win32`, Python `3.13.17`, OpenSSL `3.5.9`)** after the final code edit. Every test used **synthetic clipboard strings only** (no personal clipboard contents or credentials were accessed or transmitted).
 
@@ -14,19 +14,16 @@ This report records actual test executions observed on **Windows 11 (`win32`, Py
 
 ---
 
-## 2. Suite Summary (Observed After Final v0.2.2 Edit)
+## 2. Suite Summary (Observed After Final v0.2.3 Edit)
 
-- **Host Windows Session (`.\.venv\Scripts\pytest.exe tests -v -s -rs`)**: Executed across all **36** automated test items (`test_crypto_and_storage.py`, `test_gui_v011.py`, `test_multiprocess_ipc.py`, `test_network_and_e2e.py`, `test_reliability_v022.py`, `test_security_audit_v021.py`, `test_sync_engine.py`, `test_v02_networking_and_packaging.py`): **`36 passed in 23.51s`** (`0 failed`, `0 skipped`).
-- **Packaged V0.2.2 Standalone GUI Benchmark (`dist/UniversalClipboard.exe`, `--onefile --windowed`)**:
-  - Size: **`17,593,604` bytes (`16.78 MiB`)**, zero secrets bundled (`build_windows.ps1` audit passed).
-  - Cold-start to ready `.instance_window.json` (3 trials): `[3809.65 ms, 4115.01 ms, 3940.47 ms]` -> **median `3940.47 ms`** (includes PyInstaller `--onefile` self-extraction).
-  - Duplicate launch single-instance guard: exited **`0`** in **`2735.19 ms`**, process tree stayed at `count = 2` (bootloader + existing GUI child; zero duplicate engine spawned).
-  - 10 s idle GUI process-tree memory (5 samples): **`68.73 MiB RSS` median**, **`35.58 MiB` Private Bytes median**; **idle CPU `0.0%`**.
-- **Two-Controller Loopback Stress & Soak (`bench_v022.py`, virtual backend)**:
-  - **50-item rapid burst**: **`p50 = 1.61 ms`**, **`p95 = 13.84 ms`**, **worst = `15.02 ms`** (`65` total echo-suppressed round-trips across burst + soak).
-  - **15.91 s sustained bidirectional soak** (`30` alternating synced items): thread count unchanged (`1 -> 1`), delta `+0.04 MiB` Private / `+0.17 MiB` RSS (method note: parent+query helper `powershell.exe` child included in `count=2` reading `92.16 -> 92.20 MiB` Private).
-- **Previous Checkpoints**: v0.2.1 (`27 passed in 17.70s` / `17.85s`, OSV.dev 19 packages `0` advisories), v0.2.0 (`22 passed`), v0.1.1 (`18 passed in 12.92s`), v0.1.0 (`17 passed in 5.22s`).
-- **Two Physical Windows PC Cross-Machine Execution**: **NOT EXECUTED HERE** (user confirmed prior V0.2 two-laptop sync worked; V0.2.2 physical 19-point re-validation awaits execution on both laptops using [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md)).
+- **Host Windows Session (`.\.venv\Scripts\pytest.exe tests -v -s -rs`)**: Executed across all **39** automated test items (`test_background_tray_v023.py` + all v0.1–v0.2.2 modules): **`39 passed in 31.58s`** (`0` failed, `0` skipped, `0` warnings; final verification re-run follows documentation edits).
+- **Packaged V0.2.3 Background Tray Benchmark (`bench_v023.py`, `dist/UniversalClipboard.exe`, `gui --background`)**:
+  - Size: **`17,622,859` bytes (`16.81 MiB`)**, zero secrets bundled (`build_windows.ps1` audit passed).
+  - `--background` startup to ready `.instance_window.json` with `tray_hwnd_recorded=True` (2 trials): `[4633.79 ms, 2965.34 ms]`.
+  - Duplicate `.exe` launch while `--background` tray instance active: exited **`0`** in **`1765.01 ms`**, process tree stayed at `count = 2` (bootloader + existing instance; zero duplicate engines spawned).
+  - 8 s idle `--background` process-tree memory (4 samples): **`69.27 MiB RSS` median**, **`36.18 MiB` Private Bytes median**; **idle CPU `0.0%`**.
+- **Previous Checkpoints**: v0.2.2 (`36 passed in 23.43s`, 50-item burst `p50=1.61 ms` / `p95=13.84 ms`, 15.91 s soak `+0.04 MiB` Private), v0.2.1 (`27 passed`, OSV.dev 19 packages `0` advisories), v0.2.0 (`22 passed`), v0.1.1 (`18 passed`), v0.1.0 (`17 passed`).
+- **Two Physical Windows PC Cross-Machine Execution**: **NOT EXECUTED HERE** (V0.2.3 background/tray/autostart physical validation awaits user execution on both laptops using [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md)).
 
 ---
 
@@ -181,3 +178,17 @@ This report records actual test executions observed on **Windows 11 (`win32`, Py
 - **Expected Result**: Low idle CPU (`<0.5%`), sub-50ms loopback sync latency, zero leaked threads, zero unbounded memory growth.
 - **Actual Result**: Packaged GUI startup median `3940.47 ms`, idle RSS `68.73 MiB` (`35.58 MiB` Private across bootloader + app), idle CPU `0.0%`; 50-item burst `p50=1.61 ms`, `p95=13.84 ms`, worst `15.02 ms`; 15.91 s soak delta `+0.04 MiB` Private, `1 -> 1` active threads. Physical two-laptop LAN latency & 24h soak remain **UNTESTED here**.
 - **Status**: **PASS (Single-Host Packaged EXE + Loopback Soak)**
+
+### TC-21: v0.2.3 Background Sync, Win32 System Tray Lifecycle, Single-Instance Unhide & Nonintrusive Notifications (`test_background_tray_v023.py`)
+- **Objective**: Verify `WindowsSystemTray` HICON creation, state mapping (`connected`/`ready`/`paused`/`error`), hiding window `[X]` to tray without interrupting active TLS sync sessions, restoring hidden window via duplicate `SingleInstanceGuard` launch, clean full shutdown via `exit_application()`, and privacy-preserving `NIF_INFO` notifications.
+- **Procedure**: Run `test_tray_icon_rendering_and_status_model` and `test_background_sync_hide_to_tray_single_instance_restore_and_clean_exit`.
+- **Expected Result**: All 4 PNG/HICON states render distinctly; closing window withdraws Tk cleanly while preserving `session_id`; bidirectional sync succeeds while hidden; duplicate launch restores main window via `tray_hwnd`; notifications fire on pairing but never trigger or leak text on routine clipboard copies.
+- **Actual Result**: Passed (`39 passed in 31.58s`). Also uncovered and fixed a Python 3.13 cross-thread `_tkinter` bug where background tray threads calling `winfo_exists()` or `after()` outside `mainloop()` raised `RuntimeError` — resolved cleanly via `queue.SimpleQueue` + `after` dispatch in `_dispatch_tk`.
+- **Status**: **PASS (Single-Host Real Win32 Tray + Loopback E2EE) / PENDING (Physical Desktop Mouse Clicks)**
+
+### TC-22: v0.2.3 Optional Windows Sign-In Startup (`WindowsStartupManager`) & `--background` Packaged Footprint (`bench_v023.py`)
+- **Objective**: Verify standard-user `HKCU` registry startup toggle (strictly opt-in default `False`, persisted in `settings.json`, clean disable removal) and measure packaged `UniversalClipboard.exe gui --background` footprint & duplicate launch guard.
+- **Procedure**: Run `test_windows_startup_manager_and_preference_persistence` using an isolated temporary `HKCU\Software\UniversalClipboard\TestRun_<id>` subkey, plus `bench_v023.py` launching `UniversalClipboard.exe gui --background`.
+- **Expected Result**: Startup entry formats `"<exe>" gui --background`, cleans up cleanly, and packaged background EXE boots with `tray_hwnd > 0`, blocks duplicates, and holds low idle CPU.
+- **Actual Result**: Passed (`bg_startup=[4633.79, 2965.34] ms`, `tray_hwnd_recorded=True`, `dup_rc=0` in `1765.01 ms`, `bg_idle_rss=69.27 MiB`, `bg_idle_priv=36.18 MiB`, `cpu=0.0%`). Actual Windows sign-in reboot execution remains **PENDING USER VALIDATION**.
+- **Status**: **PASS (Isolated Registry + Packaged `--background` EXE) / PENDING (Real Windows Sign-In Reboot)**

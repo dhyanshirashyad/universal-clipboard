@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.3] - 2026-12-09
+
+### Background Operation, Windows System Tray & Sign-In Startup
+- **Native Win32 System Tray & Menu (`src/uclip/app/tray_icon.py`, `src/uclip/app/gui.py`)**: Implemented zero-dependency `WindowsSystemTray` using `shell32.Shell_NotifyIconW`, `user32.CreatePopupMenu` / `TrackPopupMenuEx`, in-memory PNG-backed `CreateIconFromResourceEx` state icons (`connected`, `ready`, `paused`, `error`), `TaskbarCreated` Explorer-restart recovery, double-click open, and full tray menu (*Open Universal Clipboard*, *Status*, *Connected Devices* submenu, *Pause/Resume Synchronization*, *Settings...*, *Exit Universal Clipboard*).
+- **Hide-to-Tray Background Lifecycle & Thread-Safe Queueing (`src/uclip/app/gui.py`, `src/uclip/app/single_instance.py`)**: Closing (`X`) hides the main window to the notification area when `hide_to_tray_on_close=True` (default) without stopping `ApplicationController`, TLS sessions, or `AddClipboardFormatListener`, while adding an explicit **Exit App** button distinguishing hide from exit. Extended `SingleInstanceGuard` to post a profile-scoped registered Win32 restore message (`tray_hwnd`) so duplicate launches unhide withdrawn tray windows cleanly. Added `--background` flag to `uclip gui` (`src/uclip/app/cli.py`).
+- **Opt-In Windows Sign-In Startup (`src/uclip/app/startup.py`, `src/uclip/app/settings_dialog.py`)**: Added standard-user `WindowsStartupManager` writing `--background` to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` only when explicitly enabled (`start_on_boot=False` default), persisted via `settings_store.py`, withSettings card toggles for tray-on-close, startup, and notifications.
+- **Nonintrusive Windows Notifications (`src/uclip/app/controller.py`, `src/uclip/app/tray_icon.py`)**: Added `notifications_enabled=True` `NIF_INFO` tray alerts on pairing success, unexpected disconnects/reconnections (15 s per-peer rate limit), and `AUTH_FAILED` security alerts—never firing on routine clipboard copies or exposing clipboard text.
+- **Verification & Benchmarks (`tests/test_background_tray_v023.py`, `bench_v023.py`)**: Expanded automated test suite to **`39 passed in 31.58s`** and verified packaged V0.2.3 `--background` EXE startup (`4633.79 ms` cold / `2965.34 ms` warm), `tray_hwnd` focus restore, and idle `--background` memory (`69.27 MiB RSS` / `36.18 MiB` Private, `0.0%` CPU).
+
 ## [0.2.2] - 2026-12-09
 
 ### Reliability, Resilience & Lifecycle Engineering
