@@ -31,6 +31,8 @@ class DiscoveredPeer:
     host: str
     port: int
     last_seen_monotonic: float
+    is_simulated: bool = False
+    platform_family: str = "unknown"
 
     @property
     def short_id(self) -> str:
@@ -64,11 +66,15 @@ class MdnsDiscoveryService:
         device_id: str,
         device_name: str,
         logger: logging.Logger,
+        is_simulated: bool = False,
+        platform_family: str = "unknown",
         on_peers_updated: Callable[[list[DiscoveredPeer]], None] | None = None,
     ) -> None:
         self._device_id = device_id
         self._device_name = device_name
         self._logger = logger
+        self._is_simulated = is_simulated
+        self._platform_family = platform_family
         self._on_peers_updated = on_peers_updated
 
         self._aiozc: AsyncZeroconf | None = None
@@ -97,6 +103,8 @@ class MdnsDiscoveryService:
                     b"v": str(PROTOCOL_VERSION).encode("ascii"),
                     b"id": self._device_id.encode("ascii"),
                     b"name": self._device_name.encode("utf-8")[:64],
+                    b"sim": b"1" if self._is_simulated else b"0",
+                    b"plat": self._platform_family.encode("ascii", errors="ignore")[:24],
                 },
                 server=f"{safe_label}-{self._device_id[:8]}.local.",
             )
@@ -188,6 +196,8 @@ class MdnsDiscoveryService:
             return
         raw_name = props.get(b"name", b"")
         device_name = raw_name.decode("utf-8", errors="replace").strip() or device_id[:12]
+        is_simulated = props.get(b"sim", b"0") == b"1"
+        platform_family = props.get(b"plat", b"unknown").decode("ascii", errors="ignore").strip() or "unknown"
 
         addresses = info.parsed_scoped_addresses() or info.parsed_addresses()
         ipv4 = [a for a in addresses if "." in a]
@@ -202,6 +212,8 @@ class MdnsDiscoveryService:
             host=chosen_host,
             port=int(info.port),
             last_seen_monotonic=time.monotonic(),
+            is_simulated=is_simulated,
+            platform_family=platform_family,
         )
         self._logger.debug(
             "mDNS discovered candidate %s (%s) at %s:%d",

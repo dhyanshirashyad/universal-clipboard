@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.1] - 2026-12-09
+
+### Added
+- **Minimalist Desktop Interface (`src/uclip/app/gui.py`, `src/uclip/app/theme.py`)**: Redesigned the primary Tkinter window around an everyday consumer utility layout with Light and Dark themes (`--theme light|dark` CLI option + header theme switcher), prominent `Pause Sync` / `Resume Sync` button, accurate connection security banner (distinguishing `End-to-End Encrypted`, `Offline / Waiting for paired devices`, and `Sync Paused`), paired device list with `Simulated` vs. physical indicators, and a clean Clipboard Inbox for items held for approval (`Apply to Clipboard` / `Dismiss`).
+- **Guided 3-Step Pairing Wizard (`src/uclip/app/pairing_dialog.py`)**: Replaced exposed raw pairing inputs with a step-by-step dialog (`Choose Role` -> `Show PIN` or `Discover & Select Nearby Device` + collapsible `Advanced: Enter IP Address & Port Manually` -> `Enter PIN` -> `Confirmed` with 6-digit SAS verification).
+- **Scrollable Settings Dialog (`src/uclip/app/settings_dialog.py`)**: Consolidated toggles for automatic sync, sending, receiving, auto-apply incoming items vs. Inbox hold, sensitive clipboard protection (preserving OS exclusion formats & heuristic secret filtering with explicit caveat text), Light/Dark theme selection, and per-device `Send`/`Receive`/`Remove` permissions.
+- **Dedicated Developer Mode Window (`src/uclip/app/developer_window.py`)**: Preserved all v0.1.0 engineering diagnostics behind `>_ Dev` across 3 tabs: *Telemetry & Connections* (Lamport clocks, OS sequence counters, full `device_id`, TLS SHA-256 fingerprint, host/port, `[SIMULATED]` vs. `[PHYSICAL]` classification, Tx/Rx/Echo/Dedup counters, last RTT latency), *Testing & Simulator* (synthetic copy dispatch & Virtual Clipboard simulator), and *Pipeline & Security Logs*.
+- **Backend UI Metadata & Helper Hooks**: Added `is_simulated` and `platform_family` propagation across pairing/mDNS discovery without altering cryptographic transcript `T`, `dismiss_inbox_item()` in `SyncEngine`/`ApplicationController`, live `set_respect_privacy_formats()` toggle in `WindowsClipboardAdapter`, and `last_receipt_rtt_ms` tracking.
+- **GUI & Screenshot Verification**: Added `tests/test_gui_v011.py` covering dual-instance Tkinter UI behavior and captured screenshots in `docs/screenshots/`.
+
+### Fixed
+- Resolved Tkinter background variable finalization warning during test cleanup by explicitly binding `master=self.win` on all `tk.BooleanVar`/`tk.StringVar` instances in `SettingsDialog` and `DeveloperModeWindow`.
+- Adjusted header badge padding in `UniversalClipboardGUI` so the `v0.1.1` version pill cleanly clears the theme switcher button across DPI scales.
+
 ## [0.1.0] - 2026-12-09
 ### Added
 - Initial educational preliminary prototype of Universal Clipboard (`uclip`) grounded in the December 8, 2026 foundational research reference.

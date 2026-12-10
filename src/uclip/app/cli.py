@@ -33,7 +33,7 @@ def _run_gui(args: argparse.Namespace) -> int:
 
     cfg = _build_config_from_args(args)
     controller = ApplicationController(cfg, log_level=logging.INFO)
-    gui = UniversalClipboardGUI(controller)
+    gui = UniversalClipboardGUI(controller, initial_theme=getattr(args, "theme", "light"))
     gui.run()
     return 0
 
@@ -232,6 +232,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--no-mdns", action="store_true", help="Disable mDNS multicast discovery")
         p.add_argument("--inbox-only", action="store_true", help="Hold incoming items in Inbox instead of auto-applying")
         p.add_argument("--unsafe-debug-logs", action="store_true", help="Disable clipboard log redaction (debug only)")
+        if name == "gui":
+            p.add_argument("--theme", default="light", choices=["light", "dark"], help="Initial UI theme")
         if name == "daemon":
             p.add_argument("--pair-pin", default="", help="Optional initial pairing PIN to advertise")
 

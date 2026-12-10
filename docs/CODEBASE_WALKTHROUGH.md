@@ -36,8 +36,13 @@ When you press `Ctrl+C` on Laptop A and `Ctrl+V` on Laptop B, it feels instant. 
 | `discovery/mdns.py` | Finds other Universal Clipboard apps on the same Wi-Fi. | Multicast DNS (`_uclip._tcp.local.`) via `AsyncZeroconf` (no clipboard text ever put in broadcasts!). |
 | `network/framing.py` | Packs/unpacks messages safely on a raw byte stream. | 4-byte length prefix (`!I`), strict `2 MiB` ceiling before memory allocation. |
 | `network/transport.py` | Runs the TLS 1.3 TCP server, clients, heartbeats, and reconnects. | Channel-bound `sync_hello` verification, simultaneous-dial tie-breaker, exponential-backoff reconnect. |
-| `app/controller.py` | Connects all layers together across threads. | Runs `asyncio` loop in background daemon thread, bridges Win32/Tkinter threads safely. |
-| `app/gui.py` & `app/cli.py` | Visual Tkinter window and terminal `daemon` / `demo-sync` commands. | Thread-safe `root.after(0, ...)` UI refresh, redacted live pipeline viewer. |
+| `app/controller.py` | Connects all layers together across threads. | Runs `asyncio` loop in background daemon thread, bridges Win32/Tkinter threads safely (`AppStatusSnapshot`). |
+| `app/theme.py` | Centralizes Light/Dark colors, fonts, and flat button helpers. | Semantic palette dataclasses (`LIGHT_THEME`, `DARK_THEME`), `ttk` `clam` styling without external deps. |
+| `app/gui.py` | Minimalist v0.1.1 primary desktop window. | Sync Hero (`Pause`/`Resume`), security banner, Paired Devices card, Clipboard Inbox (`Apply`/`Dismiss`). |
+| `app/pairing_dialog.py` | Guided 3-step device pairing wizard (`+ Add Device`). | Choose Role -> PIN display / mDNS picker + collapsible manual IP/port -> PIN entry -> SAS confirmation. |
+| `app/settings_dialog.py` | Scrollable user & per-device preferences (`⚙ Settings`). | Sync/Send/Recv/Auto-Apply/Privacy toggles + caveat notice, Light/Dark theme, per-peer Send/Receive/Remove. |
+| `app/developer_window.py` | Preserved v0.1.0 engineering console (`>_ Dev`). | Telemetry & Connections (Lamport clocks, OS seq, RTT, `[SIMULATED]`/`[PHYSICAL]`), Virtual simulator, redacted logs. |
+| `app/cli.py` | Headless terminal `daemon` & `demo-sync` launcher (`uclip gui --theme`). | Thread-safe stdin/stdout loop and CLI argument parsing. |
 
 ---
 

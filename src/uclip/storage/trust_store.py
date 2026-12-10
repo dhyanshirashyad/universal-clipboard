@@ -31,6 +31,8 @@ class PairedPeer:
     allow_receive: bool = True
     last_host: str | None = None
     last_port: int | None = None
+    is_simulated: bool = False
+    platform_family: str = "unknown"
 
     @property
     def short_id(self) -> str:
@@ -53,6 +55,8 @@ class PairedPeer:
         pair_root_secret: bytes,
         last_host: str | None = None,
         last_port: int | None = None,
+        is_simulated: bool = False,
+        platform_family: str = "unknown",
     ) -> "PairedPeer":
         return cls(
             device_id=device_id,
@@ -65,6 +69,8 @@ class PairedPeer:
             allow_receive=True,
             last_host=last_host,
             last_port=last_port,
+            is_simulated=is_simulated,
+            platform_family=platform_family,
         )
 
 

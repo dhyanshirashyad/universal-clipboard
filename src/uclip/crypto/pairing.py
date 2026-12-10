@@ -306,6 +306,8 @@ class PairingManager:
         initiator_proof_b64: str,
         peer_host: str | None = None,
         peer_port: int | None = None,
+        peer_is_simulated: bool = False,
+        peer_platform_family: str = "unknown",
     ) -> tuple[PairedPeer, PairingTranscript]:
         """Verify initiator's PIN-bound HMAC against the active pairing challenge."""
         try:
@@ -356,6 +358,8 @@ class PairingManager:
             pair_root_secret=transcript.pair_root_secret,
             last_host=peer_host,
             last_port=peer_port,
+            is_simulated=peer_is_simulated,
+            platform_family=peer_platform_family,
         )
         return paired, transcript
 

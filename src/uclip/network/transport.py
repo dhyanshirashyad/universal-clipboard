@@ -336,6 +336,8 @@ class PeerTransportManager:
         on_remote_event: Callable[[ClipboardEvent, PairedPeer], Awaitable[SyncReceipt]],
         on_receipt: Callable[[SyncReceipt, str, float | None], None],
         on_peers_changed: Callable[[], None] | None = None,
+        local_is_simulated: bool = False,
+        local_platform_family: str = "unknown",
     ) -> None:
         self._config = config
         self._identity = identity
@@ -345,6 +347,8 @@ class PeerTransportManager:
         self._on_remote_event = on_remote_event
         self._on_receipt = on_receipt
         self._on_peers_changed = on_peers_changed
+        self._local_is_simulated = local_is_simulated
+        self._local_platform_family = local_platform_family
 
         self._server_ssl: ssl.SSLContext = identity.create_tls_context(is_server=True)
         self._client_ssl: ssl.SSLContext = identity.create_tls_context(is_server=False)
@@ -562,6 +566,8 @@ class PeerTransportManager:
         )
         listen_port = first_msg.get("listen_port")
         peer_port = int(listen_port) if isinstance(listen_port, int) and 0 < listen_port < 65536 else None
+        peer_is_simulated = bool(first_msg.get("is_simulated", False))
+        peer_platform_family = str(first_msg.get("platform_family", "unknown"))[:24]
 
         priv, pub_bytes, nonce = self._pairing.create_ephemeral_keypair()
         resp_hello = self._pairing.build_hello_message(
@@ -577,6 +583,8 @@ class PeerTransportManager:
                 "type": "pair_challenge",
                 "hello": resp_hello,
                 "listen_port": self.bound_port,
+                "is_simulated": self._local_is_simulated,
+                "platform_family": self._local_platform_family,
             },
             max_frame_bytes=self._config.max_frame_bytes,
         )
@@ -603,6 +611,8 @@ class PeerTransportManager:
                 initiator_proof_b64=verify_msg["proof_b64"],
                 peer_host=remote_host,
                 peer_port=peer_port,
+                peer_is_simulated=peer_is_simulated,
+                peer_platform_family=peer_platform_family,
             )
         except PairingError as exc:
             await write_frame(
@@ -656,6 +666,8 @@ class PeerTransportManager:
                     "hello": hello,
                     "cert_der_b64": base64.b64encode(self._identity.cert_der).decode("ascii"),
                     "listen_port": self.bound_port,
+                    "is_simulated": self._local_is_simulated,
+                    "platform_family": self._local_platform_family,
                 },
                 max_frame_bytes=self._config.max_frame_bytes,
             )
@@ -669,6 +681,9 @@ class PeerTransportManager:
                 raise PairingError(str(resp.get("reason", "pair_error")))
             if resp.get("type") != "pair_challenge" or not isinstance(resp.get("hello"), dict):
                 raise PairingError("Unexpected response during pairing")
+
+            peer_is_simulated = bool(resp.get("is_simulated", False))
+            peer_platform_family = str(resp.get("platform_family", "unknown"))[:24]
 
             v_id, v_name, v_ed25519, v_fp, v_x25519, v_nonce = self._pairing.verify_peer_hello(
                 peer_role="responder",
@@ -717,6 +732,8 @@ class PeerTransportManager:
                 pair_root_secret=transcript.pair_root_secret,
                 last_host=host,
                 last_port=port,
+                is_simulated=peer_is_simulated,
+                platform_family=peer_platform_family,
             )
             self._trust_store.upsert(paired_peer)
             self._logger.info(

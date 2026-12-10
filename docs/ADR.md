@@ -199,3 +199,19 @@ Every major architectural decision for **Universal Clipboard v0.1** is documente
    - *Pros*: Honest engineering scope; avoids claiming untested platform support; desktop-to-desktop prototype remains lightweight and verifiable.
    - *Cons*: Linux and macOS adapters use subprocess/polling fallbacks and remain unverified until executed on real Linux/macOS environments.
 6. **How it affects future development**: Next phases can verify `LinuxClipboardAdapter` inside an Ubuntu/KDE VM (testing X11 vs KWin Wayland vs GNOME Mutter explicitly) and build native Swift/Kotlin mobile companions speaking the same v1 wire protocol.
+
+---
+
+## ADR-14 (v0.1.1): Frontend Framework & Architecture Separation
+
+1. **What was selected**: Retained stdlib **Tkinter + `ttk` (`clam` theme)** with a dedicated theme/typography token module (`src/uclip/app/theme.py`) and clean multi-window composition (`gui.py`, `pairing_dialog.py`, `settings_dialog.py`, `developer_window.py`), completely decoupled from `ApplicationController` (`controller.py`).
+2. **How it works**: The frontend reads immutable `AppStatusSnapshot` objects at 350 ms intervals and invokes narrow thread-safe controller methods (`start_pairing`, `pair_with_sync`, `set_sync_flags`, `set_peer_permissions`, `revoke_peer_sync`, `apply_inbox_item`, `dismiss_inbox_item`, `send_synthetic_text`). Heavy diagnostics live in `DeveloperModeWindow` (`>_ Dev`), keeping the primary window clean. Light and Dark themes swap semantic palette dictionaries without restarting the backend.
+3. **Why selected**: Preserves **zero additional external UI dependencies**, zero installer bloat, ~46–50 MiB total Python RAM footprint, and deterministic Windows DPI/Win32 behavior while dramatically improving consumer usability.
+4. **Alternatives considered**:
+   - *CustomTkinter (`customtkinter`)*: Rounded modern styling out of the box, adds external dependency maintenance, custom widget quirks across DPI scaling, and unnecessary churn for a single-developer learning prototype.
+   - *PySide6 / PyQt6*: Native-feeling Qt widgets, pulls in ~150+ MB LGPL/commercial bindings and duplicates event-loop bridging complexity.
+   - *Local WebView / React / Electron / Tauri*: Modern HTML/CSS styling, adds Node/Chromium/Rust toolchains outside the prototype's Python core and expands local attack surface via localhost HTTP/IPC servers.
+5. **Advantages and disadvantages**:
+   - *Pros*: Zero new PyPI packages, crisp ClearType rendering via Win32 DPI awareness (`SetProcessDpiAwareness`), instant startup, Light + Dark theme support, strict MVC boundary (`controller.py` never imports `tkinter`).
+   - *Cons*: Sharp rectangular button/card borders under stock `ttk`/`tk` compared to SwiftUI/WinUI 3; complex custom animations or native acrylic backdrops are out of scope.
+6. **How it affects future development**: Because all business state flows strictly through `ApplicationController` (`AppStatusSnapshot` + typed methods), a future WinUI 3, SwiftUI, Jetpack Compose, or Tauri UI can drop in without altering `sync/`, `crypto/`, `network/`, or `storage/`.

@@ -32,6 +32,8 @@ class SyncStats:
     remote_dedup_hits: int = 0
     remote_rejected: int = 0
     last_local_apply_latency_ms: float | None = None
+    last_receipt_rtt_ms: float | None = None
+    last_receipt_peer_id: str | None = None
 
 
 class SyncEngine:
@@ -405,6 +407,20 @@ class SyncEngine:
                 target.reason = detail
         self._notify_state_change()
         return ok
+
+    def dismiss_inbox_item(self, event_id: str) -> bool:
+        """Remove an item from the Inbox without applying it to the OS clipboard."""
+        with self._lock:
+            for idx, item in enumerate(self._inbox):
+                if item.event.event_id == event_id:
+                    del self._inbox[idx]
+                    removed = True
+                    break
+            else:
+                removed = False
+        if removed:
+            self._notify_state_change()
+        return removed
 
     def _apply_with_loop_guard(self, text: str, content_sha256: str) -> tuple[bool, str]:
         self.loop_guard.begin_own_write(content_sha256)

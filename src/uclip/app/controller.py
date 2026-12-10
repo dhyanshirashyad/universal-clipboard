@@ -27,11 +27,13 @@ from uclip.sync import ClipboardEvent, InboxItem, SyncEngine, SyncReceipt, SyncS
 class AppStatusSnapshot:
     device_id: str
     short_id: str
+    cert_fingerprint_sha256: str
     device_name: str
     listen_host: str
     listen_port: int
     secret_protection_level: str
     capabilities: AdapterCapabilities
+    local_is_simulated: bool
     lamport_clock: int
     clipboard_seq: int
     active_challenge: PairingChallenge | None
@@ -44,6 +46,7 @@ class AppStatusSnapshot:
     send_enabled: bool
     receive_enabled: bool
     auto_apply_remote: bool
+    respect_os_privacy_formats: bool
     sensitive_pattern_filter: bool
     redact_clipboard_in_logs: bool
 
@@ -87,6 +90,8 @@ class ApplicationController:
             clipboard=self.clipboard,
             logger=self.logger,
         )
+        caps = self.clipboard.capabilities()
+        local_is_sim = caps.platform_family == "virtual"
         self.transport = PeerTransportManager(
             config=config,
             identity=self.identity,
@@ -96,11 +101,15 @@ class ApplicationController:
             on_remote_event=self._handle_remote_event,
             on_receipt=self._handle_receipt,
             on_peers_changed=self._notify_ui,
+            local_is_simulated=local_is_sim,
+            local_platform_family=caps.platform_family,
         )
         self.discovery = MdnsDiscoveryService(
             device_id=self.identity.device_id,
             device_name=config.device_name,
             logger=self.logger,
+            is_simulated=local_is_sim,
+            platform_family=caps.platform_family,
             on_peers_updated=self._on_discovered_peers_updated,
         )
 
@@ -137,6 +146,9 @@ class ApplicationController:
         )
 
     def _handle_receipt(self, receipt: SyncReceipt, peer_device_id: str, rtt_ms: float | None) -> None:
+        if rtt_ms is not None:
+            self.sync_engine.stats.last_receipt_rtt_ms = rtt_ms
+            self.sync_engine.stats.last_receipt_peer_id = peer_device_id
         rtt_text = f" rtt={rtt_ms:.1f}ms" if rtt_ms is not None else ""
         self.logger.info(
             "Stage 8 Receipt: peer=%s event=%s outcome=%s applied_to_os=%s%s",
@@ -285,6 +297,7 @@ class ApplicationController:
         send_enabled: bool | None = None,
         receive_enabled: bool | None = None,
         auto_apply_remote: bool | None = None,
+        respect_os_privacy_formats: bool | None = None,
         sensitive_pattern_filter: bool | None = None,
         redact_clipboard_in_logs: bool | None = None,
     ) -> None:
@@ -296,6 +309,10 @@ class ApplicationController:
             self.config.receive_enabled = receive_enabled
         if auto_apply_remote is not None:
             self.config.auto_apply_remote = auto_apply_remote
+        if respect_os_privacy_formats is not None:
+            self.config.respect_os_privacy_formats = respect_os_privacy_formats
+            if hasattr(self.clipboard, "set_respect_privacy_formats"):
+                self.clipboard.set_respect_privacy_formats(respect_os_privacy_formats)  # type: ignore[attr-defined]
         if sensitive_pattern_filter is not None:
             self.config.sensitive_pattern_filter = sensitive_pattern_filter
         if redact_clipboard_in_logs is not None:
@@ -312,18 +329,24 @@ class ApplicationController:
     def apply_inbox_item(self, event_id: str) -> bool:
         return self.sync_engine.apply_inbox_item(event_id)
 
+    def dismiss_inbox_item(self, event_id: str) -> bool:
+        return self.sync_engine.dismiss_inbox_item(event_id)
+
     def trace_entries(self) -> list[TraceEntry]:
         return self.trace_buffer.snapshot()
 
     def snapshot(self) -> AppStatusSnapshot:
+        caps = self.clipboard.capabilities()
         return AppStatusSnapshot(
             device_id=self.identity.device_id,
             short_id=self.identity.short_id,
+            cert_fingerprint_sha256=self.identity.cert_fingerprint_sha256,
             device_name=self.config.device_name,
             listen_host=self.config.listen_host,
             listen_port=self.transport.bound_port,
             secret_protection_level=self.secret_store.protection_level,
-            capabilities=self.clipboard.capabilities(),
+            capabilities=caps,
+            local_is_simulated=caps.platform_family == "virtual",
             lamport_clock=self.sync_engine.lamport_clock,
             clipboard_seq=self.clipboard.get_sequence_number(),
             active_challenge=self.pairing_manager.active_challenge(),
@@ -336,6 +359,7 @@ class ApplicationController:
             send_enabled=self.config.send_enabled,
             receive_enabled=self.config.receive_enabled,
             auto_apply_remote=self.config.auto_apply_remote,
+            respect_os_privacy_formats=self.config.respect_os_privacy_formats,
             sensitive_pattern_filter=self.config.sensitive_pattern_filter,
             redact_clipboard_in_logs=self.config.redact_clipboard_in_logs,
         )

@@ -1,4 +1,4 @@
-# Testing and Validation Report (Version 0.1)
+# Testing and Validation Report (Versions 0.1.0 & 0.1.1)
 
 This report records actual test executions observed on **Windows 11 (`win32`, Python `3.13.17`, OpenSSL `3.5.9`)** after the final code edit. Every test used **synthetic clipboard strings only** (no personal clipboard contents or credentials were accessed or transmitted).
 
@@ -14,12 +14,13 @@ This report records actual test executions observed on **Windows 11 (`win32`, Py
 
 ---
 
-## 2. Suite Summary (Observed After Final Edit)
+## 2. Suite Summary (Observed After Final v0.1.1 Edit)
 
-- **Host Windows Session (`pytest -v -s -rs`)**: **`17 passed in 5.22s`** (0 failed, 0 skipped).
-- **Restricted Terminal Sandbox (`pytest -v -s -rs`)**: **`16 passed, 1 skipped in 5.86s`** (`test_windows_win32_clipboard_adapter_live` skipped cleanly because restricted sandbox blocks `SetClipboardData` with `winerror=5`).
+- **Host Windows Session (`.\.venv\Scripts\pytest.exe tests -v -s -rs`)**: **`18 passed in 12.83s`** (0 failed, 0 skipped, 0 warnings; includes `tests/test_gui_v011.py` dual-instance UI validation and live Win32 clipboard test).
+  - Observed benchmark metric during run: **`[METRIC] Loopback TLS1.3+E2EE 20-item latency: p50=31.05ms p95=32.19ms`**.
+- **v0.1.0 Baseline Host Run (`51f1bf0`)**: `17 passed in 5.22s` (host) / `16 passed, 1 skipped in 5.86s` (restricted sandbox).
 - **mDNS Host Probe (`AsyncZeroconf`)**: Both nodes registered `_uclip._tcp.local.` and discovered each other on `10.2.201.133:49101` / `49102` (blocked inside sandbox, passed on host).
-- **Tkinter GUI Smoke Check**: `UniversalClipboardGUI` initialized, refreshed live state, and closed cleanly (`GUI_INIT_OK`).
+- **Visual Screenshot Verification (v0.1.1)**: Captured via Win32 `PrintWindow` across all 5 views (`01_main_light.png`, `02_main_dark.png`, `03_pairing_wizard.png`, `04_settings_dialog.png`, `05_developer_mode.png` in `docs/screenshots/`) and inspected visually to confirm crisp typography, theme contrast, and zero widget clipping.
 
 ---
 
@@ -125,3 +126,10 @@ This report records actual test executions observed on **Windows 11 (`win32`, Py
 - **Objective**: Cross-device real-OS testing on non-Windows hardware.
 - **Actual Result**: Not executed; only `LinuxClipboardAdapter` and `MacOSClipboardAdapter` unit capability flags (`verified_in_current_env == False`) were checked.
 - **Status**: **UNTESTED** (No physical Linux/macOS/Android/iOS/iPadOS hardware available).
+
+### TC-14: v0.1.1 Simplified Frontend Dual-Instance Flows (`tests/test_gui_v011.py`)
+- **Objective**: Verify simplified Light/Dark UI, accurate offline vs. E2EE security status banner, Pause/Resume control, Guided Pairing Wizard (`Choose Role` -> `Discover/Manual` -> `Enter PIN` -> `Confirmed`), two-instance sync & Clipboard Inbox approval/dismissal, Settings privacy toggle & per-peer Send/Receive/Remove, and Developer Mode telemetry/simulator/log preservation.
+- **Procedure**: Run `pytest tests/test_gui_v011.py` spawning `UniversalClipboardGUI` (`WinUI` vs. `SimUI` virtual controllers) connected over TLS 1.3 + ChaCha20-Poly1305.
+- **Expected Result**: All UI views, state transitions, theme switches, manual Inbox approval/dismissal, guided wizard pairing, peer revocation, and telemetry/log panels function without blocking the main loop or emitting Tk cleanup warnings.
+- **Actual Result**: Passed inside the `18 passed in 12.83s` full suite run with zero warnings (`PytestUnraisableExceptionWarning` resolved by setting `master=self.win` on child dialog `tk.BooleanVar`/`tk.StringVar` instances). Verified visually via `docs/screenshots/01_main_light.png`–`05_developer_mode.png`.
+- **Status**: **PASS** (Dual virtual controllers in-process; cross-PC multi-monitor DPI drag remains **UNTESTED**).

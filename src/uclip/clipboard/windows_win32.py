@@ -386,6 +386,9 @@ class WindowsClipboardAdapter(ClipboardAdapter):
         finally:
             self._kernel32.GlobalUnlock(handle)
 
+    def set_respect_privacy_formats(self, enabled: bool) -> None:
+        self._respect_privacy = bool(enabled)
+
     def _is_sensitive_excluded(self) -> str | None:
         if not self._respect_privacy:
             return None

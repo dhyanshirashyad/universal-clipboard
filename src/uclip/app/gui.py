@@ -1,178 +1,323 @@
-"""Tkinter desktop interface for Universal Clipboard v0.1."""
+"""Minimalist desktop utility UI for Universal Clipboard v0.1.1."""
 
 from __future__ import annotations
 
 import time
 import tkinter as tk
-from tkinter import messagebox, scrolledtext, ttk
+from tkinter import messagebox
 
-from uclip.app.controller import ApplicationController
-from uclip.clipboard import VirtualClipboardAdapter
-from uclip.config import AppConfig
+from uclip import __version__
+from uclip.app.controller import AppStatusSnapshot, ApplicationController
+from uclip.app.developer_window import DeveloperModeWindow
+from uclip.app.pairing_dialog import GuidedPairingDialog
+from uclip.app.settings_dialog import SettingsDialog
+from uclip.app.theme import (
+    DARK_THEME,
+    FONT_BODY,
+    FONT_BODY_BOLD,
+    FONT_HEADING,
+    FONT_SMALL,
+    FONT_TITLE,
+    LIGHT_THEME,
+    ThemePalette,
+    apply_ttk_theme,
+    make_flat_button,
+)
+from uclip.sync import EventOutcome, InboxItem
+
+
+def _format_age(received_monotonic: float) -> str:
+    secs = max(0, int(time.monotonic() - received_monotonic))
+    if secs < 5:
+        return "just now"
+    if secs < 60:
+        return f"{secs}s ago"
+    mins = secs // 60
+    return f"{mins}m ago"
+
+
+def _friendly_inbox_reason(reason: str) -> str:
+    mapping = {
+        "fresh_local_copy_protected": "Held to protect your recent local copy",
+        "manual_inbox_mode": "Waiting for your approval",
+        "stale_relative_to_newer_clipboard": "Newer clipboard item already active",
+    }
+    return mapping.get(reason, "Waiting for approval")
 
 
 class UniversalClipboardGUI:
-    """Educational, privacy-preserving Tkinter control panel for one instance."""
+    """Clean, minimalist desktop utility UI with progressive disclosure."""
 
-    def __init__(self, controller: ApplicationController) -> None:
+    def __init__(self, controller: ApplicationController, *, initial_theme: str = "light") -> None:
         self.controller = controller
-        self.root = tk.Tk()
-        self.root.title(f"Universal Clipboard v0.1 — {controller.config.device_name}")
-        self.root.geometry("1040x720")
-        self.root.minsize(900, 620)
+        self.palette: ThemePalette = DARK_THEME if initial_theme == "dark" else LIGHT_THEME
 
-        self._last_trace_count = 0
-        self._build_widgets()
+        self.root = tk.Tk()
+        self.root.title(f"Universal Clipboard — {controller.config.device_name}")
+        self.root.geometry("650x720")
+        self.root.minsize(560, 560)
+
+        self._dev_window: DeveloperModeWindow | None = None
+        self._inbox_render_sig: tuple[tuple[str, str, bool], ...] | None = None
+        self._devices_render_sig: tuple[tuple[str, bool, bool, bool, bool], ...] | None = None
+
+        self._build_ui()
         self.controller.add_ui_listener(self._schedule_refresh)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
-    def _build_widgets(self) -> None:
-        main = ttk.Frame(self.root, padding=10)
-        main.pack(fill=tk.BOTH, expand=True)
+    def _build_ui(self) -> None:
+        for child in self.root.winfo_children():
+            child.destroy()
+        self._inbox_render_sig = None
+        self._devices_render_sig = None
 
-        # Header identity & status bar
-        hdr = ttk.LabelFrame(main, text="Device Identity & Runtime", padding=8)
-        hdr.pack(fill=tk.X, pady=(0, 8))
+        p = self.palette
+        self.root.configure(bg=p.bg)
+        apply_ttk_theme(self.root, p)
 
-        self.lbl_identity = ttk.Label(hdr, text="Initializing...", font=("Consolas", 10, "bold"))
-        self.lbl_identity.pack(anchor=tk.W)
-        self.lbl_caps = ttk.Label(hdr, text="", font=("Segoe UI", 9))
-        self.lbl_caps.pack(anchor=tk.W, pady=(2, 0))
+        outer = tk.Frame(self.root, bg=p.bg, padx=16, pady=14)
+        outer.pack(fill=tk.BOTH, expand=True)
 
-        # Control switches
-        ctrl = ttk.LabelFrame(main, text="Synchronization & Privacy Controls", padding=8)
-        ctrl.pack(fill=tk.X, pady=(0, 8))
+        # 1. Top Header Bar (actions right, title left; subtitle on dedicated full-width row)
+        hdr = tk.Frame(outer, bg=p.bg)
+        hdr.pack(fill=tk.X, pady=(0, 2))
 
-        self.var_sync = tk.BooleanVar(value=self.controller.config.sync_enabled)
-        self.var_send = tk.BooleanVar(value=self.controller.config.send_enabled)
-        self.var_recv = tk.BooleanVar(value=self.controller.config.receive_enabled)
-        self.var_auto = tk.BooleanVar(value=self.controller.config.auto_apply_remote)
-        self.var_filt = tk.BooleanVar(value=self.controller.config.sensitive_pattern_filter)
-        self.var_redact = tk.BooleanVar(value=self.controller.config.redact_clipboard_in_logs)
+        actions = tk.Frame(hdr, bg=p.bg)
+        actions.pack(side=tk.RIGHT)
+        theme_icon = "☀" if p.name == "dark" else "🌙"
+        make_flat_button(
+            actions,
+            text=theme_icon,
+            command=self.toggle_theme,
+            palette=p,
+            font=FONT_BODY,
+            padx=8,
+            pady=5,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        make_flat_button(
+            actions,
+            text=">_ Dev",
+            command=self.open_developer_mode,
+            palette=p,
+            font=FONT_SMALL,
+            padx=9,
+            pady=6,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        make_flat_button(
+            actions,
+            text="⚙ Settings",
+            command=self.open_settings,
+            palette=p,
+            font=FONT_SMALL,
+            padx=10,
+            pady=6,
+        ).pack(side=tk.LEFT)
 
-        for label, var in [
-            ("Sync Active", self.var_sync),
-            ("Allow Send", self.var_send),
-            ("Allow Receive", self.var_recv),
-            ("Auto-Apply Incoming", self.var_auto),
-            ("Secret Heuristic Filter", self.var_filt),
-            ("Redact Logs", self.var_redact),
-        ]:
-            ttk.Checkbutton(ctrl, text=label, variable=var, command=self._apply_flags).pack(
-                side=tk.LEFT, padx=(0, 12)
-            )
+        top_line = tk.Frame(hdr, bg=p.bg)
+        top_line.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 12))
+        tk.Label(
+            top_line,
+            text="📋 Universal Clipboard",
+            font=("Segoe UI", 12, "bold"),
+            fg=p.text,
+            bg=p.bg,
+        ).pack(side=tk.LEFT)
+        tk.Label(
+            top_line,
+            text=f"v{__version__}",
+            font=FONT_SMALL,
+            fg=p.muted,
+            bg=p.btn_bg,
+            padx=6,
+            pady=1,
+        ).pack(side=tk.LEFT, padx=(8, 0))
 
-        ttk.Button(
-            ctrl,
-            text="Send Synthetic Test Clip",
-            command=self._send_synthetic_sample,
-        ).pack(side=tk.RIGHT)
+        sub_line = tk.Frame(outer, bg=p.bg)
+        sub_line.pack(fill=tk.X, pady=(0, 12))
+        tk.Label(
+            sub_line,
+            text=f"This device: {self.controller.config.device_name}",
+            font=FONT_SMALL,
+            fg=p.muted,
+            bg=p.bg,
+        ).pack(side=tk.LEFT)
 
-        # Optional virtual clipboard simulator panel for single-PC multi-instance testing
-        if isinstance(self.controller.clipboard, VirtualClipboardAdapter):
-            vframe = ttk.LabelFrame(main, text="Virtual Peer Clipboard Simulator (Isolated)", padding=8)
-            vframe.pack(fill=tk.X, pady=(0, 8))
-            self.entry_virtual = ttk.Entry(vframe)
-            self.entry_virtual.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
-            ttk.Button(
-                vframe,
-                text="Copy to Virtual Clipboard",
-                command=self._copy_virtual_text,
-            ).pack(side=tk.LEFT, padx=(0, 8))
-            self.lbl_virtual_current = ttk.Label(vframe, text="Current: <empty>", width=36)
-            self.lbl_virtual_current.pack(side=tk.RIGHT)
+        if self.controller.snapshot().local_is_simulated:
+            tk.Label(
+                sub_line,
+                text="SIMULATED",
+                font=FONT_SMALL,
+                fg=p.sim_badge_fg,
+                bg=p.sim_badge_bg,
+                padx=6,
+                pady=0,
+            ).pack(side=tk.LEFT, padx=(8, 0))
 
-        # Split middle panes
-        panes = ttk.PanedWindow(main, orient=tk.HORIZONTAL)
-        panes.pack(fill=tk.BOTH, expand=True)
+        # 2. Synchronization Status + Security Hero Card
+        status_card = tk.Frame(
+            outer,
+            bg=p.card_bg,
+            highlightbackground=p.border,
+            highlightthickness=1,
+            padx=16,
+            pady=14,
+        )
+        status_card.pack(fill=tk.X, pady=(0, 12))
 
-        left = ttk.Frame(panes, padding=(0, 0, 6, 0))
-        right = ttk.Frame(panes, padding=(6, 0, 0, 0))
-        panes.add(left, weight=1)
-        panes.add(right, weight=1)
+        status_top = tk.Frame(status_card, bg=p.card_bg)
+        status_top.pack(fill=tk.X)
 
-        # Pairing section
-        pair_box = ttk.LabelFrame(left, text="Device Pairing (TLS 1.3 + X25519 + PIN)", padding=8)
-        pair_box.pack(fill=tk.X, pady=(0, 8))
+        status_text_col = tk.Frame(status_top, bg=p.card_bg)
+        status_text_col.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        pin_row = ttk.Frame(pair_box)
-        pin_row.pack(fill=tk.X, pady=(0, 6))
-        ttk.Button(pin_row, text="Start Pairing (Generate PIN)", command=self._start_pairing).pack(
+        self.lbl_sync_status = tk.Label(
+            status_text_col,
+            text="● Sync Active",
+            font=("Segoe UI", 12, "bold"),
+            fg=p.success,
+            bg=p.card_bg,
+        )
+        self.lbl_sync_status.pack(anchor=tk.W)
+
+        self.lbl_sync_subtitle = tk.Label(
+            status_text_col,
+            text="Ready on your local network",
+            font=FONT_SMALL,
+            fg=p.muted,
+            bg=p.card_bg,
+        )
+        self.lbl_sync_subtitle.pack(anchor=tk.W, pady=(2, 0))
+
+        self.btn_toggle_sync = make_flat_button(
+            status_top,
+            text="Pause Sync",
+            command=self._toggle_pause_resume,
+            palette=p,
+            primary=True,
+            padx=14,
+            pady=8,
+        )
+        self.btn_toggle_sync.pack(side=tk.RIGHT, padx=(10, 0))
+
+        self.lbl_security = tk.Label(
+            status_card,
+            text="🔒 Encryption ready · Protected when devices connect",
+            font=FONT_SMALL,
+            fg=p.success,
+            bg=p.success_bg,
+            anchor=tk.W,
+            justify=tk.LEFT,
+            wraplength=480,
+            padx=10,
+            pady=6,
+        )
+        self.lbl_security.pack(fill=tk.X, pady=(12, 0))
+
+        # 3. Paired Devices Card
+        dev_card = tk.Frame(
+            outer,
+            bg=p.card_bg,
+            highlightbackground=p.border,
+            highlightthickness=1,
+            padx=14,
+            pady=12,
+        )
+        dev_card.pack(fill=tk.BOTH, expand=True, pady=(0, 12))
+
+        dev_hdr = tk.Frame(dev_card, bg=p.card_bg)
+        dev_hdr.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(dev_hdr, text="Paired Devices", font=FONT_HEADING, fg=p.text, bg=p.card_bg).pack(
             side=tk.LEFT
         )
-        ttk.Button(pin_row, text="Cancel", command=self.controller.cancel_pairing).pack(
-            side=tk.LEFT, padx=(6, 10)
-        )
-        self.lbl_pin = ttk.Label(pin_row, text="PIN: none", font=("Consolas", 11, "bold"))
-        self.lbl_pin.pack(side=tk.LEFT)
-
-        join_row = ttk.Frame(pair_box)
-        join_row.pack(fill=tk.X)
-        ttk.Label(join_row, text="Host:").pack(side=tk.LEFT)
-        self.entry_host = ttk.Entry(join_row, width=16)
-        self.entry_host.insert(0, "127.0.0.1")
-        self.entry_host.pack(side=tk.LEFT, padx=(4, 8))
-
-        ttk.Label(join_row, text="Port:").pack(side=tk.LEFT)
-        self.entry_port = ttk.Entry(join_row, width=7)
-        self.entry_port.pack(side=tk.LEFT, padx=(4, 8))
-
-        ttk.Label(join_row, text="PIN:").pack(side=tk.LEFT)
-        self.entry_pin = ttk.Entry(join_row, width=8)
-        self.entry_pin.pack(side=tk.LEFT, padx=(4, 8))
-
-        ttk.Button(join_row, text="Pair Peer", command=self._pair_peer).pack(side=tk.LEFT)
-
-        # Discovered peers (mDNS)
-        disc_box = ttk.LabelFrame(left, text="Discovered LAN Candidates (mDNS)", padding=8)
-        disc_box.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
-        self.list_discovered = tk.Listbox(disc_box, height=5, font=("Consolas", 9))
-        self.list_discovered.pack(fill=tk.BOTH, expand=True)
-        ttk.Button(
-            disc_box,
-            text="Use Selected Candidate Host/Port",
-            command=self._use_selected_discovered,
-        ).pack(anchor=tk.E, pady=(4, 0))
-
-        # Paired devices
-        paired_box = ttk.LabelFrame(left, text="Trusted Paired Devices", padding=8)
-        paired_box.pack(fill=tk.BOTH, expand=True)
-        self.list_paired = tk.Listbox(paired_box, height=7, font=("Consolas", 9))
-        self.list_paired.pack(fill=tk.BOTH, expand=True)
-        pbtns = ttk.Frame(paired_box)
-        pbtns.pack(fill=tk.X, pady=(4, 0))
-        ttk.Button(pbtns, text="Toggle Send", command=self._toggle_peer_send).pack(side=tk.LEFT)
-        ttk.Button(pbtns, text="Toggle Recv", command=self._toggle_peer_recv).pack(
-            side=tk.LEFT, padx=6
-        )
-        ttk.Button(pbtns, text="Unpair / Revoke", command=self._revoke_selected_peer).pack(
-            side=tk.RIGHT
-        )
-
-        # Right side: Received Inbox + Redacted Pipeline Logs
-        inbox_box = ttk.LabelFrame(right, text="Received Clipboard Inbox & Conflict Guard", padding=8)
-        inbox_box.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
-        self.list_inbox = tk.Listbox(inbox_box, height=8, font=("Consolas", 9))
-        self.list_inbox.pack(fill=tk.BOTH, expand=True)
-        ibtn = ttk.Frame(inbox_box)
-        ibtn.pack(fill=tk.X, pady=(4, 0))
-        self.lbl_stats = ttk.Label(ibtn, text="Stats: ...", font=("Segoe UI", 8))
-        self.lbl_stats.pack(side=tk.LEFT)
-        ttk.Button(
-            ibtn,
-            text="Apply Selected to OS Clipboard",
-            command=self._apply_selected_inbox,
+        make_flat_button(
+            dev_hdr,
+            text="+ Add Device",
+            command=self.open_add_device,
+            palette=p,
+            primary=True,
+            font=FONT_SMALL,
+            padx=10,
+            pady=4,
         ).pack(side=tk.RIGHT)
 
-        log_box = ttk.LabelFrame(right, text="Pipeline Trace & Security Log (Redacted by Default)", padding=8)
-        log_box.pack(fill=tk.BOTH, expand=True)
-        self.txt_logs = scrolledtext.ScrolledText(
-            log_box,
-            height=12,
-            state=tk.DISABLED,
-            font=("Consolas", 9),
+        self.devices_container = tk.Frame(dev_card, bg=p.card_bg)
+        self.devices_container.pack(fill=tk.BOTH, expand=True)
+
+        # 4. Clipboard Inbox Card (incoming items needing manual approval)
+        inbox_card = tk.Frame(
+            outer,
+            bg=p.card_bg,
+            highlightbackground=p.border,
+            highlightthickness=1,
+            padx=14,
+            pady=12,
         )
-        self.txt_logs.pack(fill=tk.BOTH, expand=True)
+        inbox_card.pack(fill=tk.BOTH, expand=True)
+
+        inbox_hdr = tk.Frame(inbox_card, bg=p.card_bg)
+        inbox_hdr.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(inbox_hdr, text="Clipboard Inbox", font=FONT_HEADING, fg=p.text, bg=p.card_bg).pack(
+            side=tk.LEFT
+        )
+        self.lbl_inbox_caption = tk.Label(
+            inbox_hdr,
+            text="Items needing approval",
+            font=FONT_SMALL,
+            fg=p.muted,
+            bg=p.card_bg,
+        )
+        self.lbl_inbox_caption.pack(side=tk.RIGHT)
+
+        self.inbox_container = tk.Frame(inbox_card, bg=p.card_bg)
+        self.inbox_container.pack(fill=tk.BOTH, expand=True)
+
+    def _toggle_pause_resume(self) -> None:
+        snap = self.controller.snapshot()
+        self.controller.set_sync_flags(sync_enabled=not snap.sync_enabled)
+        self.refresh()
+
+    def set_theme(self, theme_name: str) -> None:
+        self.palette = DARK_THEME if theme_name == "dark" else LIGHT_THEME
+        self._build_ui()
+        self.refresh()
+        if self._dev_window is not None and self._dev_window.win.winfo_exists():
+            self._dev_window.win.destroy()
+            self._dev_window = DeveloperModeWindow(
+                self.root,
+                self.controller,
+                self.palette,
+                on_closed=self._on_dev_closed,
+            )
+
+    def toggle_theme(self) -> None:
+        self.set_theme("dark" if self.palette.name == "light" else "light")
+
+    def open_add_device(self) -> GuidedPairingDialog:
+        return GuidedPairingDialog(self.root, self.controller, self.palette, on_done=self.refresh)
+
+    def open_settings(self) -> SettingsDialog:
+        return SettingsDialog(
+            self.root,
+            self.controller,
+            self.palette,
+            on_theme_change=self.set_theme,
+            on_changed=self.refresh,
+        )
+
+    def open_developer_mode(self) -> DeveloperModeWindow:
+        if self._dev_window is not None and self._dev_window.win.winfo_exists():
+            self._dev_window.win.lift()
+            return self._dev_window
+        self._dev_window = DeveloperModeWindow(
+            self.root,
+            self.controller,
+            self.palette,
+            on_closed=self._on_dev_closed,
+        )
+        return self._dev_window
+
+    def _on_dev_closed(self) -> None:
+        self._dev_window = None
 
     def _schedule_refresh(self) -> None:
         try:
@@ -182,183 +327,255 @@ class UniversalClipboardGUI:
 
     def _periodic_tick(self) -> None:
         self.refresh()
-        self.root.after(500, self._periodic_tick)
-
-    def _apply_flags(self) -> None:
-        self.controller.set_sync_flags(
-            sync_enabled=self.var_sync.get(),
-            send_enabled=self.var_send.get(),
-            receive_enabled=self.var_recv.get(),
-            auto_apply_remote=self.var_auto.get(),
-            sensitive_pattern_filter=self.var_filt.get(),
-            redact_clipboard_in_logs=self.var_redact.get(),
-        )
-
-    def _send_synthetic_sample(self) -> None:
-        sample = f"ENG-lab café ✓ synthetic-{int(time.time()) % 10000}"
-        self.controller.send_synthetic_text(sample)
-
-    def _copy_virtual_text(self) -> None:
-        txt = self.entry_virtual.get()
-        if txt:
-            self.controller.send_synthetic_text(txt)
-
-    def _start_pairing(self) -> None:
-        ch = self.controller.start_pairing()
-        self.lbl_pin.config(text=f"PIN: {ch.pin} ({ch.seconds_remaining()}s)")
-
-    def _pair_peer(self) -> None:
-        host = self.entry_host.get().strip()
-        port_str = self.entry_port.get().strip()
-        pin = self.entry_pin.get().strip()
-        if not host or not port_str.isdigit() or not pin:
-            messagebox.showwarning("Invalid Pairing Input", "Enter valid Host, numeric Port, and PIN.")
-            return
-        try:
-            peer, sas = self.controller.pair_with_sync(host, int(port_str), pin)
-            messagebox.showinfo(
-                "Pairing Complete",
-                f"Paired with {peer.device_name} ({peer.short_id}).\nVerification SAS: {sas}",
-            )
-            self.entry_pin.delete(0, tk.END)
-        except Exception as exc:
-            messagebox.showerror("Pairing Failed", str(exc))
-        self.refresh()
-
-    def _use_selected_discovered(self) -> None:
-        sel = self.list_discovered.curselection()
-        if not sel:
-            return
-        snap = self.controller.snapshot()
-        idx = sel[0]
-        if 0 <= idx < len(snap.discovered_peers):
-            cand = snap.discovered_peers[idx]
-            self.entry_host.delete(0, tk.END)
-            self.entry_host.insert(0, cand.host)
-            self.entry_port.delete(0, tk.END)
-            self.entry_port.insert(0, str(cand.port))
-
-    def _selected_paired_device_id(self) -> str | None:
-        sel = self.list_paired.curselection()
-        if not sel:
-            return None
-        snap = self.controller.snapshot()
-        idx = sel[0]
-        if 0 <= idx < len(snap.paired_peers):
-            return snap.paired_peers[idx].device_id
-        return None
-
-    def _toggle_peer_send(self) -> None:
-        did = self._selected_paired_device_id()
-        if not did:
-            return
-        peer = self.controller.trust_store.get(did)
-        if peer:
-            self.controller.set_peer_permissions(did, allow_send=not peer.allow_send)
-
-    def _toggle_peer_recv(self) -> None:
-        did = self._selected_paired_device_id()
-        if not did:
-            return
-        peer = self.controller.trust_store.get(did)
-        if peer:
-            self.controller.set_peer_permissions(did, allow_receive=not peer.allow_receive)
-
-    def _revoke_selected_peer(self) -> None:
-        did = self._selected_paired_device_id()
-        if did and messagebox.askyesno("Revoke Peer", f"Unpair and revoke device {did[:12]}?"):
-            self.controller.revoke_peer_sync(did)
-
-    def _apply_selected_inbox(self) -> None:
-        sel = self.list_inbox.curselection()
-        if not sel:
-            return
-        snap = self.controller.snapshot()
-        idx = sel[0]
-        if 0 <= idx < len(snap.inbox):
-            item = snap.inbox[idx]
-            ok = self.controller.apply_inbox_item(item.event.event_id)
-            if not ok:
-                messagebox.showerror("Apply Failed", "Could not write selected item to OS clipboard.")
+        self.root.after(600, self._periodic_tick)
 
     def refresh(self) -> None:
+        if not self.root.winfo_exists():
+            return
         snap = self.controller.snapshot()
-        self.lbl_identity.config(
-            text=(
-                f"Device: {snap.device_name} | ID: {snap.short_id} | "
-                f"TLS Port: {snap.listen_port} | Lamport L={snap.lamport_clock} | OS Seq={snap.clipboard_seq}"
-            )
-        )
-        self.lbl_caps.config(
-            text=(
-                f"Backend: {snap.capabilities.backend_name} ({snap.capabilities.change_detection}) | "
-                f"Secret Store: {snap.secret_protection_level}"
-            )
-        )
+        self._refresh_status_and_security(snap)
+        self._refresh_devices(snap)
+        self._refresh_inbox(snap)
+        if self._dev_window is not None and self._dev_window.win.winfo_exists():
+            self._dev_window.refresh()
 
-        if snap.active_challenge and snap.active_challenge.is_active():
-            self.lbl_pin.config(
-                text=f"PIN: {snap.active_challenge.pin} ({snap.active_challenge.seconds_remaining()}s)"
+    def _refresh_status_and_security(self, snap: AppStatusSnapshot) -> None:
+        p = self.palette
+        connected_count = len(snap.active_sessions)
+        paired_count = len(snap.paired_peers)
+
+        if not snap.sync_enabled:
+            self.lbl_sync_status.config(text="⏸  Synchronization Paused", fg=p.warning)
+            self.lbl_sync_subtitle.config(text="Copies remain strictly on this device")
+            self.btn_toggle_sync.config(text="Resume Sync")
+            self.lbl_security.config(
+                text="⏸  Sync paused · Encrypted channel idle",
+                fg=p.warning,
+                bg=p.warning_bg,
+            )
+            return
+
+        self.btn_toggle_sync.config(text="Pause Sync")
+        if not snap.send_enabled and not snap.receive_enabled:
+            self.lbl_sync_status.config(text="⏸  Send & Receive Disabled", fg=p.warning)
+        elif not snap.send_enabled:
+            self.lbl_sync_status.config(text="●  Receive Only", fg=p.accent)
+        elif not snap.receive_enabled:
+            self.lbl_sync_status.config(text="●  Send Only", fg=p.accent)
+        else:
+            self.lbl_sync_status.config(text="●  Sync Active", fg=p.success)
+
+        if paired_count == 0:
+            self.lbl_sync_subtitle.config(text="Add another device to start syncing")
+        elif connected_count > 0:
+            self.lbl_sync_subtitle.config(
+                text=f"{connected_count} of {paired_count} paired device(s) connected"
             )
         else:
-            self.lbl_pin.config(text="PIN: none")
-
-        if isinstance(self.controller.clipboard, VirtualClipboardAdapter):
-            rd = self.controller.clipboard.read_text()
-            preview = (rd.text[:28] + "...") if (rd.ok and rd.text and len(rd.text) > 28) else (rd.text or "<empty>")
-            self.lbl_virtual_current.config(text=f"Current: {preview}")
-
-        self.list_discovered.delete(0, tk.END)
-        for cand in snap.discovered_peers:
-            self.list_discovered.insert(
-                tk.END,
-                f"{cand.device_name} ({cand.short_id}) @ {cand.host}:{cand.port}",
+            self.lbl_sync_subtitle.config(
+                text=f"0 of {paired_count} paired device(s) currently reachable"
             )
 
-        session_map = {s.device_id: s for s in snap.active_sessions}
-        self.list_paired.delete(0, tk.END)
-        for p in snap.paired_peers:
-            sess = session_map.get(p.device_id)
-            state = f"ONLINE ({sess.direction})" if sess else "OFFLINE"
-            self.list_paired.insert(
-                tk.END,
-                f"{p.device_name} ({p.short_id}) [{state}] send={'Y' if p.allow_send else 'N'} recv={'Y' if p.allow_receive else 'N'}",
+        at_rest = "DPAPI protected" if "dpapi" in snap.secret_protection_level else "file-scoped keys"
+        if connected_count > 0:
+            self.lbl_security.config(
+                text=f"🔒  End-to-End Encrypted (TLS 1.3 + ChaCha20-Poly1305 · {at_rest})",
+                fg=p.success,
+                bg=p.success_bg,
+            )
+        else:
+            self.lbl_security.config(
+                text=f"🔒  Encryption Ready (E2EE active when paired devices connect · {at_rest})",
+                fg=p.muted,
+                bg=p.card_alt_bg,
             )
 
-        self.list_inbox.delete(0, tk.END)
-        for item in snap.inbox:
-            ev = item.event
-            self.list_inbox.insert(
-                tk.END,
-                f"[{item.outcome.value}] from {ev.origin_device_name} ({ev.origin_device_id[:8]}) "
-                f"L={ev.lamport_clock} {ev.byte_length}B ({item.reason})",
+    def _refresh_devices(self, snap: AppStatusSnapshot) -> None:
+        p = self.palette
+        session_ids = {s.device_id for s in snap.active_sessions}
+        sig = tuple(
+            (peer.device_id, peer.device_id in session_ids, peer.allow_send, peer.allow_receive, peer.is_simulated)
+            for peer in snap.paired_peers
+        )
+        if sig == self._devices_render_sig:
+            return
+        self._devices_render_sig = sig
+
+        for child in self.devices_container.winfo_children():
+            child.destroy()
+
+        if not snap.paired_peers:
+            tk.Label(
+                self.devices_container,
+                text="No paired devices yet.\nClick + Add Device to connect another computer on your network.",
+                font=FONT_SMALL,
+                fg=p.muted,
+                bg=p.card_bg,
+                justify=tk.LEFT,
+            ).pack(anchor=tk.W, pady=12)
+            return
+
+        for peer in snap.paired_peers:
+            online = peer.device_id in session_ids
+            row = tk.Frame(
+                self.devices_container,
+                bg=p.card_alt_bg,
+                highlightbackground=p.border,
+                highlightthickness=1,
+                padx=10,
+                pady=8,
+            )
+            row.pack(fill=tk.X, pady=(0, 6))
+
+            icon = "🧪" if peer.is_simulated else "🖥"
+            tk.Label(row, text=icon, font=FONT_BODY, bg=p.card_alt_bg, fg=p.text).pack(
+                side=tk.LEFT, padx=(0, 8)
             )
 
-        st = snap.stats
-        self.lbl_stats.config(
-            text=(
-                f"Tx={st.local_events_emitted} Rx={st.remote_events_received} "
-                f"Applied={st.remote_applied_to_os} Held={st.remote_held_in_inbox} "
-                f"EchoSuppr={st.suppressed_echoes} Dedup={st.remote_dedup_hits}"
-            )
+            info_col = tk.Frame(row, bg=p.card_alt_bg)
+            info_col.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+            name_row = tk.Frame(info_col, bg=p.card_alt_bg)
+            name_row.pack(anchor=tk.W)
+            tk.Label(
+                name_row,
+                text=peer.device_name,
+                font=FONT_BODY_BOLD,
+                fg=p.text,
+                bg=p.card_alt_bg,
+            ).pack(side=tk.LEFT)
+            if peer.is_simulated:
+                tk.Label(
+                    name_row,
+                    text="Simulated",
+                    font=FONT_SMALL,
+                    fg=p.sim_badge_fg,
+                    bg=p.sim_badge_bg,
+                    padx=5,
+                    pady=0,
+                ).pack(side=tk.LEFT, padx=(6, 0))
+
+            status_dot = "● Connected" if online else "○ Offline"
+            status_color = p.success if online else p.muted
+            perms = []
+            if not peer.allow_send:
+                perms.append("send off")
+            if not peer.allow_receive:
+                perms.append("receive off")
+            perm_suffix = f" ({', '.join(perms)})" if perms else ""
+            tk.Label(
+                info_col,
+                text=f"{status_dot}{perm_suffix}",
+                font=FONT_SMALL,
+                fg=status_color,
+                bg=p.card_alt_bg,
+            ).pack(anchor=tk.W)
+
+    def _refresh_inbox(self, snap: AppStatusSnapshot) -> None:
+        p = self.palette
+        pending: list[InboxItem] = [
+            item for item in snap.inbox if item.outcome == EventOutcome.HELD_IN_INBOX
+        ]
+        auto_count = snap.stats.remote_applied_to_os
+        self.lbl_inbox_caption.config(
+            text=f"{len(pending)} pending · {auto_count} applied"
         )
 
-        entries = self.controller.trace_entries()
-        if len(entries) != self._last_trace_count:
-            self._last_trace_count = len(entries)
-            self.txt_logs.config(state=tk.NORMAL)
-            self.txt_logs.delete("1.0", tk.END)
-            for e in entries[-120:]:
-                self.txt_logs.insert(tk.END, f"{e.timestamp_iso} [{e.level}] [{e.stage}] {e.message}\n")
-            self.txt_logs.see(tk.END)
-            self.txt_logs.config(state=tk.DISABLED)
+        sig = tuple(
+            (item.event.event_id, item.outcome.value, item.applied_manually)
+            for item in pending[:5]
+        )
+        if sig == self._inbox_render_sig:
+            return
+        self._inbox_render_sig = sig
+
+        for child in self.inbox_container.winfo_children():
+            child.destroy()
+
+        if not pending:
+            tk.Label(
+                self.inbox_container,
+                text="No items waiting for manual approval.\nIncoming text is applied automatically unless paused or held to protect a fresh local copy.",
+                font=FONT_SMALL,
+                fg=p.muted,
+                bg=p.card_bg,
+                wraplength=390,
+                justify=tk.LEFT,
+            ).pack(anchor=tk.W, pady=10)
+            return
+
+        for item in pending[:5]:
+            ev = item.event
+            row = tk.Frame(
+                self.inbox_container,
+                bg=p.card_alt_bg,
+                highlightbackground=p.border,
+                highlightthickness=1,
+                padx=10,
+                pady=8,
+            )
+            row.pack(fill=tk.X, pady=(0, 6))
+
+            top = tk.Frame(row, bg=p.card_alt_bg)
+            top.pack(fill=tk.X)
+            tk.Label(
+                top,
+                text=f"From {ev.origin_device_name} · {_format_age(item.received_monotonic)}",
+                font=FONT_BODY_BOLD,
+                fg=p.text,
+                bg=p.card_alt_bg,
+            ).pack(side=tk.LEFT)
+            tk.Label(
+                top,
+                text=f"{len(ev.text)} chars",
+                font=FONT_SMALL,
+                fg=p.muted,
+                bg=p.card_alt_bg,
+            ).pack(side=tk.RIGHT)
+
+            tk.Label(
+                row,
+                text=_friendly_inbox_reason(item.reason),
+                font=FONT_SMALL,
+                fg=p.warning,
+                bg=p.card_alt_bg,
+            ).pack(anchor=tk.W, pady=(2, 6))
+
+            btns = tk.Frame(row, bg=p.card_alt_bg)
+            btns.pack(fill=tk.X)
+            make_flat_button(
+                btns,
+                text="Apply to Clipboard",
+                command=lambda eid=ev.event_id: self._apply_inbox(eid),
+                palette=p,
+                primary=True,
+                font=FONT_SMALL,
+                padx=10,
+                pady=4,
+            ).pack(side=tk.LEFT)
+            make_flat_button(
+                btns,
+                text="Dismiss",
+                command=lambda eid=ev.event_id: self.controller.dismiss_inbox_item(eid),
+                palette=p,
+                font=FONT_SMALL,
+                padx=8,
+                pady=4,
+            ).pack(side=tk.LEFT, padx=(6, 0))
+
+    def _apply_inbox(self, event_id: str) -> None:
+        if not self.controller.apply_inbox_item(event_id):
+            messagebox.showerror("Clipboard Busy", "Could not write the item to your OS clipboard.", parent=self.root)
+        self.refresh()
 
     def _on_close(self) -> None:
+        if self._dev_window is not None and self._dev_window.win.winfo_exists():
+            self._dev_window.win.destroy()
         self.controller.stop_background_thread()
         self.root.destroy()
 
     def run(self) -> None:
         self.controller.start_in_background_thread()
         self.refresh()
-        self.root.after(500, self._periodic_tick)
+        self.root.after(600, self._periodic_tick)
         self.root.mainloop()
