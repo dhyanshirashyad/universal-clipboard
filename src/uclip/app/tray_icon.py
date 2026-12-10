@@ -66,6 +66,7 @@ _CMD_OPEN = 1001
 _CMD_TOGGLE_PAUSE = 1002
 _CMD_SETTINGS = 1003
 _CMD_EXIT = 1004
+_CMD_QUICK_HISTORY = 1005
 
 
 _WNDPROC = ctypes.WINFUNCTYPE(
@@ -364,6 +365,7 @@ class WindowsSystemTray:
         on_toggle_pause: Callable[[], None],
         on_open_settings: Callable[[], None],
         on_exit: Callable[[], None],
+        on_quick_history: Callable[[], None] | None = None,
     ) -> None:
         self._model = initial_model
         self._data_dir = Path(data_dir)
@@ -371,6 +373,7 @@ class WindowsSystemTray:
         self._on_toggle_pause = on_toggle_pause
         self._on_open_settings = on_open_settings
         self._on_exit = on_exit
+        self._on_quick_history = on_quick_history
 
         self._lock = threading.Lock()
         self._notify_queue: queue.SimpleQueue[tuple[str, str, str]] = queue.SimpleQueue()
@@ -574,6 +577,8 @@ class WindowsSystemTray:
         try:
             self._u32.AppendMenuW(hmenu, _MF_STRING, _CMD_OPEN, "Open Universal Clipboard")
             self._u32.SetMenuDefaultItem(hmenu, 0, True)
+            if self._on_quick_history is not None:
+                self._u32.AppendMenuW(hmenu, _MF_STRING, _CMD_QUICK_HISTORY, "Quick Clipboard History...")
             self._u32.AppendMenuW(hmenu, _MF_SEPARATOR, 0, None)
             self._u32.AppendMenuW(hmenu, _MF_STRING | _MF_GRAYED, 0, f"Status: {model.status_label}")
 
@@ -600,6 +605,8 @@ class WindowsSystemTray:
 
             if cmd == _CMD_OPEN:
                 self._on_open()
+            elif cmd == _CMD_QUICK_HISTORY and self._on_quick_history is not None:
+                self._on_quick_history()
             elif cmd == _CMD_TOGGLE_PAUSE:
                 self._on_toggle_pause()
             elif cmd == _CMD_SETTINGS:

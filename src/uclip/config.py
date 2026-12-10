@@ -97,6 +97,33 @@ class AppConfig:
     degraded_rtt_ms: float = 250.0
     degraded_queue_threshold: int = 16
 
+    # V0.7 Advanced clipboard history & content management
+    history_enabled: bool = True
+    history_paused: bool = False
+    history_sync_enabled: bool = False  # Off by default; explicit opt-in & incremental only
+    history_encrypt_at_rest: bool = True
+    history_max_entries: int = 5_000
+    history_max_storage_bytes: int = 268_435_456  # 256 MiB encrypted CAS/thumbnail cap
+    history_retention_days: int = 30
+    history_retention_days_images: int = 14
+    history_retention_days_files: int = 14
+    history_expire_pinned: bool = False
+    history_dedupe_mode: str = "promote"  # promote | skip | allow
+    history_max_item_bytes: int = 16_777_216
+    history_excluded_apps: tuple[str, ...] = (
+        "keepassxc.exe",
+        "keepass.exe",
+        "1password.exe",
+        "bitwarden.exe",
+        "lastpass.exe",
+        "enpass.exe",
+        "dashlane.exe",
+    )
+    history_excluded_types: tuple[str, ...] = ()
+    history_hotkey_enabled: bool = True
+    history_hotkey: str = "Ctrl+Alt+V"
+    history_direct_paste: bool = False
+
     # Transport & reliability
     connect_timeout_seconds: float = 5.0
     heartbeat_interval_seconds: float = 5.0
@@ -125,3 +152,7 @@ class AppConfig:
             raise ValueError("file transfer limits must be positive")
         if self.max_paired_peers < 1 or self.max_discovered_peers < 1 or self.max_file_transfer_history < 10:
             raise ValueError("multi-device fleet limits must be positive")
+        if self.history_max_entries < 10 or self.history_max_storage_bytes < 1_048_576:
+            raise ValueError("history limits must be valid positive values")
+        if self.history_dedupe_mode not in ("promote", "skip", "allow"):
+            raise ValueError("history_dedupe_mode must be promote, skip, or allow")

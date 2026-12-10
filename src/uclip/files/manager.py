@@ -97,6 +97,7 @@ class FileTransferManager:
         send_file_chunk: Callable[[str, str, str, dict[str, Any]], asyncio.Future | Any],
         get_eligible_file_peers: Callable[[], list[tuple[str, str, bool]]],
         on_files_staged: Callable[[tuple[str, ...]], None],
+        on_history_files: Callable[[tuple[str, ...], str, str, int], None] | None = None,
         on_state_change: Callable[[], None] | None = None,
     ) -> None:
         self.local_device_id = local_device_id
@@ -107,6 +108,7 @@ class FileTransferManager:
         self._send_chunk = send_file_chunk
         self._get_eligible_peers = get_eligible_file_peers
         self._on_files_staged = on_files_staged
+        self._on_history_files = on_history_files
         self._on_state_change = on_state_change
 
         self.staging = StagingManager(
@@ -655,6 +657,16 @@ class FileTransferManager:
                 self._send_control(inc.peer_device_id, "ft_accept", transfer_id, {"transfer_id": transfer_id, "accepted": True, "reason": "ok"})
                 self._send_control(inc.peer_device_id, "ft_complete", transfer_id, {"transfer_id": transfer_id, "success": True, "reason": "ok"})
                 if staged_roots:
+                    if self._on_history_files is not None:
+                        try:
+                            self._on_history_files(
+                                staged_roots,
+                                peer_device_id,
+                                inc.progress.peer_device_name,
+                                inc.manifest.total_bytes,
+                            )
+                        except Exception:
+                            pass
                     self._on_files_staged(staged_roots)
                 self._notify()
                 return True
@@ -823,6 +835,16 @@ class FileTransferManager:
                     extra={"stage": "apply"},
                 )
                 if staged_roots:
+                    if self._on_history_files is not None:
+                        try:
+                            self._on_history_files(
+                                staged_roots,
+                                peer_device_id,
+                                inc.progress.peer_device_name,
+                                inc.manifest.total_bytes,
+                            )
+                        except Exception:
+                            pass
                     self._on_files_staged(staged_roots)
             self._notify()
         except Exception as exc:

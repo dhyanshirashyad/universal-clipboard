@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QVBoxLayout, QWidget
 
 from uclip.ui.components import ActionButton, SectionHeader, SurfaceCard, ToggleSwitch
 from uclip.ui.icons import render_svg_pixmap
@@ -17,9 +17,12 @@ class SettingsView(QWidget):
 
     theme_changed = Signal(str)
     flags_changed = Signal(dict)
+    history_flags_changed = Signal(dict)
     open_developer_requested = Signal()
     open_network_help_requested = Signal()
     clear_staging_requested = Signal()
+    clear_history_category_requested = Signal(str)
+    clear_all_history_requested = Signal(bool)
     copy_fingerprint_requested = Signal(str)
 
     def __init__(self, ds: DesignSystem, parent: QWidget | None = None) -> None:
@@ -209,7 +212,154 @@ class SettingsView(QWidget):
         )
         self._root.addWidget(sys_card)
 
-        # 6. This Device Identity & Diagnostics
+        # 6. Clipboard History, Privacy & Retention
+        hist_card = SurfaceCard()
+        hist_card.body_layout.addWidget(self._cat_title("Clipboard History, Privacy & Retention"))
+        self.lbl_history_usage = QLabel("Local history storage: 0 B (0 items)")
+        self.lbl_history_usage.setProperty("role", "muted")
+        hist_card.body_layout.addWidget(self.lbl_history_usage)
+
+        self.sw_hist_enabled = self._add_history_toggle_row(
+            hist_card,
+            "Enable persistent clipboard history",
+            "Store copied text, formatting, links, images, and file metadata in an encrypted local vault.",
+            "history_enabled",
+        )
+        self.sw_hist_paused = self._add_history_toggle_row(
+            hist_card,
+            "Pause history capture",
+            "Temporarily stop recording newly copied items into local history without clearing existing items.",
+            "history_paused",
+        )
+        self.sw_hist_encrypt = self._add_history_toggle_row(
+            hist_card,
+            "Encrypt history database & blobs (ChaCha20-Poly1305 + DPAPI)",
+            "Encrypt clipboard text, thumbnails, and metadata at rest with blinded token search.",
+            "history_encrypt_at_rest",
+        )
+        self.sw_hist_sync = self._add_history_toggle_row(
+            hist_card,
+            "Opt-in incremental history sync with trusted peers",
+            "Sync newly copied history items, pins, tags, and deletes after enabling (never overwrites live clipboard).",
+            "history_sync_enabled",
+        )
+        self.sw_hist_expire_pinned = self._add_history_toggle_row(
+            hist_card,
+            "Allow retention cleanup to expire pinned items",
+            "Off by default so pinned items and snippets remain preserved past age limits.",
+            "history_expire_pinned",
+        )
+        self.sw_hist_hotkey = self._add_history_toggle_row(
+            hist_card,
+            "Enable Quick Clipboard History hotkey",
+            "Open the floating history picker from anywhere (does not override native Windows Win+V).",
+            "history_hotkey_enabled",
+        )
+        self.sw_hist_direct_paste = self._add_history_toggle_row(
+            hist_card,
+            "Direct paste (Ctrl+V) on Quick History selection",
+            "When off (default), selecting an entry copies it cleanly without injecting synthetic keystrokes.",
+            "history_direct_paste",
+        )
+
+        hk_row = QHBoxLayout()
+        hk_row.setSpacing(8)
+        hk_lbl = QLabel("Quick history hotkey & Dedupe:")
+        hk_lbl.setStyleSheet("font-weight: 600;")
+        self.inp_hotkey = QLineEdit()
+        self.inp_hotkey.setPlaceholderText("Ctrl+Alt+V")
+        self.inp_hotkey.setMaximumWidth(150)
+        self.inp_hotkey.setAccessibleName("Quick clipboard history hotkey chord")
+        self.btn_save_hotkey = ActionButton("Apply Hotkey", variant="secondary")
+        self.btn_save_hotkey.setAccessibleName("Apply quick history hotkey")
+        self.btn_save_hotkey.clicked.connect(self._on_save_hotkey)
+
+        self.cmb_dedupe = QComboBox()
+        self.cmb_dedupe.setAccessibleName("History deduplication mode")
+        for key, label in (
+            ("promote", "Dedupe: Promote Recent"),
+            ("skip", "Dedupe: Skip Duplicate"),
+            ("allow", "Allow Duplicates"),
+        ):
+            self.cmb_dedupe.addItem(label, key)
+        self.cmb_dedupe.currentIndexChanged.connect(self._on_dedupe_changed)
+        hk_row.addWidget(hk_lbl)
+        hk_row.addWidget(self.inp_hotkey)
+        hk_row.addWidget(self.btn_save_hotkey)
+        hk_row.addStretch(1)
+        hk_row.addWidget(self.cmb_dedupe)
+        hist_card.body_layout.addLayout(hk_row)
+
+        cap_row = QHBoxLayout()
+        cap_row.setSpacing(8)
+        cap_lbl = QLabel("History limits:")
+        cap_lbl.setStyleSheet("font-weight: 600;")
+        self.cmb_hist_max = QComboBox()
+        self.cmb_hist_max.setAccessibleName("Maximum clipboard history entries")
+        for cnt in (500, 1000, 5000, 10000, 25000, 50000):
+            self.cmb_hist_max.addItem(f"Up to {cnt:,} items", cnt)
+        self.cmb_hist_max.currentIndexChanged.connect(self._on_hist_cap_changed)
+
+        self.cmb_hist_days = QComboBox()
+        self.cmb_hist_days.setAccessibleName("History retention days")
+        for days in (7, 14, 30, 90, 365):
+            self.cmb_hist_days.addItem(f"Keep {days} days", days)
+        self.cmb_hist_days.currentIndexChanged.connect(self._on_hist_days_changed)
+        cap_row.addWidget(cap_lbl)
+        cap_row.addStretch(1)
+        cap_row.addWidget(self.cmb_hist_max)
+        cap_row.addWidget(self.cmb_hist_days)
+        hist_card.body_layout.addLayout(cap_row)
+
+        excl_row = QHBoxLayout()
+        excl_row.setSpacing(8)
+        excl_lbl = QLabel("Excluded apps (.exe):")
+        excl_lbl.setStyleSheet("font-weight: 600;")
+        self.inp_excluded_apps = QLineEdit()
+        self.inp_excluded_apps.setPlaceholderText("keepass.exe, 1password.exe, bitwarden.exe")
+        self.inp_excluded_apps.setAccessibleName("Excluded application executables")
+        self.btn_save_excluded = ActionButton("Save Exclusions", variant="secondary")
+        self.btn_save_excluded.setAccessibleName("Save excluded applications")
+        self.btn_save_excluded.clicked.connect(self._on_save_excluded_apps)
+        excl_row.addWidget(excl_lbl)
+        excl_row.addWidget(self.inp_excluded_apps, 1)
+        excl_row.addWidget(self.btn_save_excluded)
+        hist_card.body_layout.addLayout(excl_row)
+
+        clr_row = QHBoxLayout()
+        clr_row.setSpacing(8)
+        self.cmb_clear_cat = QComboBox()
+        self.cmb_clear_cat.setAccessibleName("History category to clear")
+        for cat_key, cat_lbl in (
+            ("plain_text", "Plain Text"),
+            ("rich_text", "Rich Text"),
+            ("html", "HTML"),
+            ("link", "Links"),
+            ("image", "Images"),
+            ("file", "Files"),
+        ):
+            self.cmb_clear_cat.addItem(cat_lbl, cat_key)
+        self.btn_clear_cat = ActionButton("Clear Category", variant="secondary", icon_name="trash")
+        self.btn_clear_cat.setAccessibleName("Clear history category")
+        self.btn_clear_cat.clicked.connect(
+            lambda: self.clear_history_category_requested.emit(str(self.cmb_clear_cat.currentData() or "plain_text"))
+        )
+        self.btn_clear_unpinned = ActionButton("Clear Non-Pinned", variant="secondary", icon_name="trash")
+        self.btn_clear_unpinned.setAccessibleName("Clear non-pinned clipboard history")
+        self.btn_clear_unpinned.clicked.connect(lambda: self.clear_all_history_requested.emit(True))
+        self.btn_clear_all_hist = ActionButton("Wipe All History", variant="danger", icon_name="trash")
+        self.btn_clear_all_hist.setAccessibleName("Wipe all clipboard history")
+        self.btn_clear_all_hist.clicked.connect(self._confirm_wipe_all_history)
+        clr_row.addWidget(self.cmb_clear_cat)
+        clr_row.addWidget(self.btn_clear_cat)
+        clr_row.addStretch(1)
+        clr_row.addWidget(self.btn_clear_unpinned)
+        clr_row.addWidget(self.btn_clear_all_hist)
+        hist_card.body_layout.addLayout(clr_row)
+
+        self._root.addWidget(hist_card)
+
+        # 7. This Device Identity & Diagnostics
         id_card = SurfaceCard()
         id_card.body_layout.addWidget(self._cat_title("This Device & Security Identity"))
         self.lbl_identity = QLabel("")
@@ -263,6 +413,79 @@ class SettingsView(QWidget):
         card.body_layout.addLayout(row)
         return sw
 
+    def _add_history_toggle_row(self, card: SurfaceCard, title: str, subtitle: str, flag_key: str) -> ToggleSwitch:
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        col = QVBoxLayout()
+        col.setSpacing(2)
+        lt = QLabel(title)
+        lt.setStyleSheet("font-weight: 600;")
+        ls = QLabel(subtitle)
+        ls.setProperty("role", "muted")
+        ls.setWordWrap(True)
+        col.addWidget(lt)
+        col.addWidget(ls)
+        row.addLayout(col, 1)
+
+        sw = ToggleSwitch(False, colors=self._ds.colors, reduced_motion=self._ds.reduced_motion)
+        sw.setAccessibleName(title)
+        sw.toggled.connect(lambda chk, k=flag_key: self._on_history_flag_toggled(k, chk))
+        self._switches.append(sw)
+        row.addWidget(sw, 0, Qt.AlignmentFlag.AlignVCenter)
+        card.body_layout.addLayout(row)
+        return sw
+
+    def _on_history_flag_toggled(self, key: str, value: bool) -> None:
+        if self._updating_ui:
+            return
+        self.history_flags_changed.emit({key: bool(value)})
+
+    def _on_save_hotkey(self) -> None:
+        if self._updating_ui:
+            return
+        chord = self.inp_hotkey.text().strip()
+        if chord:
+            self.history_flags_changed.emit({"history_hotkey": chord})
+
+    def _on_dedupe_changed(self, idx: int) -> None:
+        if self._updating_ui:
+            return
+        val = self.cmb_dedupe.itemData(idx)
+        if val:
+            self.history_flags_changed.emit({"history_dedupe_mode": str(val)})
+
+    def _on_hist_cap_changed(self, idx: int) -> None:
+        if self._updating_ui:
+            return
+        cnt = self.cmb_hist_max.itemData(idx)
+        if cnt:
+            self.history_flags_changed.emit({"history_max_entries": int(cnt)})
+
+    def _on_hist_days_changed(self, idx: int) -> None:
+        if self._updating_ui:
+            return
+        days = self.cmb_hist_days.itemData(idx)
+        if days:
+            self.history_flags_changed.emit({"history_retention_days": int(days)})
+
+    def _on_save_excluded_apps(self) -> None:
+        if self._updating_ui:
+            return
+        raw = self.inp_excluded_apps.text()
+        apps = [a.strip().lower() for a in raw.split(",") if a.strip()]
+        self.history_flags_changed.emit({"history_excluded_apps": apps})
+
+    def _confirm_wipe_all_history(self) -> None:
+        ans = QMessageBox.question(
+            self,
+            "Wipe All Clipboard History",
+            "Delete all stored clipboard history entries including pinned items and snippets? This cannot be undone.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if ans == QMessageBox.Yes:
+            self.clear_all_history_requested.emit(False)
+
     def _on_theme_pick(self, mode: str) -> None:
         self._current_theme = mode
         self._sync_theme_buttons()
@@ -292,7 +515,16 @@ class SettingsView(QWidget):
         c = self._ds.colors
         for sw in self._switches:
             sw.set_theme(c, reduced_motion=self._ds.reduced_motion)
-        for btn in (self.btn_dev, self.btn_clear_staging, self.btn_copy_fp, self.btn_net_help, self.btn_dev_bottom):
+        for btn in (
+            self.btn_dev,
+            self.btn_clear_staging,
+            self.btn_clear_cat,
+            self.btn_clear_unpinned,
+            self.btn_clear_all_hist,
+            self.btn_copy_fp,
+            self.btn_net_help,
+            self.btn_dev_bottom,
+        ):
             btn.refresh_icon(c)
         self._lbl_priv_icon.setPixmap(render_svg_pixmap("shield_check", color=c.accent, size=16))
         self._sync_theme_buttons()
@@ -317,6 +549,25 @@ class SettingsView(QWidget):
             self.sw_boot.setChecked(vm.start_on_boot)
             self.sw_notif.setChecked(vm.notifications_enabled)
 
+            self.sw_hist_enabled.setChecked(vm.history_enabled)
+            self.sw_hist_paused.setChecked(vm.history_paused)
+            self.sw_hist_encrypt.setChecked(vm.history_encrypt_at_rest)
+            self.sw_hist_sync.setChecked(vm.history_sync_enabled)
+            self.sw_hist_expire_pinned.setChecked(vm.history_expire_pinned)
+            self.sw_hist_hotkey.setChecked(vm.history_hotkey_enabled)
+            self.sw_hist_direct_paste.setChecked(vm.history_direct_paste)
+
+            if not self.inp_hotkey.hasFocus():
+                self.inp_hotkey.setText(vm.history_hotkey)
+            if not self.inp_excluded_apps.hasFocus():
+                self.inp_excluded_apps.setText(vm.history_excluded_apps_text)
+            idx_dd = self.cmb_dedupe.findData(vm.history_dedupe_mode)
+            if idx_dd >= 0:
+                self.cmb_dedupe.setCurrentIndex(idx_dd)
+            self._select_nearest_combo(self.cmb_hist_max, vm.history_max_entries)
+            self._select_nearest_combo(self.cmb_hist_days, vm.history_retention_days)
+            self.lbl_history_usage.setText(f"Local history vault usage: {vm.history_usage_text}")
+
             best_idx = 0
             best_diff = 10**9
             for i in range(self.cmb_max_mib.count()):
@@ -337,3 +588,16 @@ class SettingsView(QWidget):
             )
         finally:
             self._updating_ui = False
+
+    @staticmethod
+    def _select_nearest_combo(combo: QComboBox, target: int) -> None:
+        best_idx = 0
+        best_diff = 10**9
+        for i in range(combo.count()):
+            val = int(combo.itemData(i))
+            diff = abs(val - target)
+            if diff < best_diff:
+                best_diff = diff
+                best_idx = i
+        if combo.currentIndex() != best_idx:
+            combo.setCurrentIndex(best_idx)

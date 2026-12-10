@@ -1,4 +1,4 @@
-# Windows Installation, Transfer, and Removal Guide (v0.4.0)
+# Windows Installation, Transfer, and Removal Guide (v0.7.0)
 
 This guide explains how to run **Universal Clipboard** on two physical Windows 10 or Windows 11 computers **without installing Python, Git, or developer tools**.
 
@@ -8,7 +8,7 @@ This guide explains how to run **Universal Clipboard** on two physical Windows 1
 
 1. Download or locate either:
    - **`UniversalClipboard.exe`** (standalone single-file application), or
-   - **`UniversalClipboard-v0.4.0-win64-portable.zip`** (contains `UniversalClipboard.exe` + user, file transfer, format compatibility, security & reliability guides).
+   - **`UniversalClipboard-v0.7.0-win64-portable.zip`** (contains `UniversalClipboard.exe` + clipboard history user guide, file transfer, format compatibility, security & reliability guides).
 2. Extract the `.zip` file if you downloaded the archive, then copy **`UniversalClipboard.exe`** to both of your Windows computers (for example via a USB flash drive, OneDrive, or local shared folder).
 3. Recommended folder on each PC:
    - Create a simple folder such as `C:\Users\<YourName>\Apps\UniversalClipboard\` (or keep `UniversalClipboard.exe` on your Desktop or Downloads folder).
@@ -38,13 +38,18 @@ Universal Clipboard stores all per-computer files strictly inside your Windows u
 ```text
 %LOCALAPPDATA%\UniversalClipboard\default\
 ├── device_cert.pem                     # Public self-signed X.509 certificate (unique to this PC)
-├── settings.json                       # UI theme & toggle preferences (contains NO secrets)
+├── settings.json                       # UI theme, sync & history preferences (contains NO secrets)
+├── history\
+│   ├── history.db                      # SQLite WAL index (AEAD-encrypted rows & blinded search HMACs)
+│   ├── blobs\                          # Deduplicated ChaCha20-Poly1305 payload files (.uclipenc)
+│   └── thumbs\                         # Encrypted PNG image thumbnails (.uclipenc)
 ├── staging\
 │   ├── .incomplete\                    # Temporary partial transfer chunks (auto-cleaned on startup/cancel)
 │   └── ready\                          # Verified received files & folders referenced by Explorer Ctrl+V
 └── secrets\
     ├── device_ed25519_pkcs8.dpapi      # Private device key (locked to your Windows account via DPAPI)
-    └── trusted_peers.dpapi             # Paired devices & shared secrets (locked via DPAPI)
+    ├── history_master_key_v1.dpapi     # 256-bit clipboard history vault key (locked via DPAPI)
+    └── trusted_peers.dpapi             # Paired devices, blocklist & shared secrets (locked via DPAPI)
 ```
 
 Because keys and secrets are protected by Windows **DPAPI** (`CryptProtectData`), copying this folder to another user account or another PC cannot decrypt the private keys.
@@ -63,9 +68,10 @@ This script generates `packaging/assets/uclip.ico`, compiles `dist/UniversalClip
 
 ---
 
-## 5. Updating Both Physical PCs to V0.4.0 & Compatibility
+## 5. Updating Both Physical PCs to V0.7.0 & Compatibility
 
-- **Backward Compatibility with Existing Pairings**: V0.4.0 preserves all real V0.2.0 – V0.3.1 Ed25519 identities, DPAPI secrets, `trusted_peers.dpapi` pairing records, and `settings.json` toggles seamlessly. No re-pairing is required unless DPAPI data was corrupted or cleared.
+- **Backward Compatibility with Existing Pairings**: V0.7.0 preserves all real V0.2.0 – V0.6.0 Ed25519 identities, DPAPI secrets, `trusted_peers.dpapi` pairing & blocklist records, and `settings.json` toggles seamlessly. No re-pairing is required unless DPAPI data was corrupted or cleared.
+- **Persistent Encrypted History & Quick Hotkey (`V0.7.0`)**: Local clipboard history is stored encrypted under `%LOCALAPPDATA%\UniversalClipboard\default\history\`; opt-in incremental history sync across devices stays **OFF by default** until toggled in **Settings -> Clipboard History, Privacy & Retention**. Press **`Ctrl+Alt+V`** from anywhere (or open the system tray menu) for Quick History recall without overriding Windows' `Win+V`. See [CLIPBOARD_HISTORY_USER_GUIDE.md](CLIPBOARD_HISTORY_USER_GUIDE.md).
 - **File, Folder, Rich Text & Image Transfers**: Both laptops should run **V0.4.0+** to exchange files and folders seamlessly (`Ctrl+C` -> `Ctrl+V` in Windows File Explorer, default `512 MiB` limit configurable in **`⚙ Settings`**). Plain-text, rich-text, and image synchronization remain backward compatible. See [FILE_TRANSFER_ARCHITECTURE.md](FILE_TRANSFER_ARCHITECTURE.md) and [CLIPBOARD_FORMATS_AND_COMPATIBILITY.md](CLIPBOARD_FORMATS_AND_COMPATIBILITY.md).
 - **System Tray, Revocation & Optional Startup Behavior**:
   - Closing the window (`X`) hides Universal Clipboard to the Windows system tray by default so clipboard sync and transfers continue in the background. Right-click the tray icon -> **Exit Universal Clipboard** (or click **Exit App** in the footer) to quit completely.

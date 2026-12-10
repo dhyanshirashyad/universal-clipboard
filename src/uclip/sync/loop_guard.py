@@ -81,6 +81,10 @@ class LoopGuard:
             if content_sha256 in self._in_flight_hashes:
                 return True
             for rec in reversed(self._own_writes):
+                # Exact OS sequence number match within 1.0s is strictly our own write even if
+                # downstream OS clipboard synthesis alters secondary formats before read_bundle completes.
+                if rec.seq_after == observed_seq and (now - rec.written_monotonic) <= 1.0:
+                    return True
                 if rec.content_sha256 != content_sha256:
                     continue
                 if rec.seq_after == observed_seq:

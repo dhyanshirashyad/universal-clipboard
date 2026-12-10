@@ -39,7 +39,7 @@ if (-not (Test-Path $ExePath)) {
 }
 
 Write-Host "[4/5] Running credential-hygiene audit on build inputs & dist..."
-$ForbiddenPatterns = @("*.dpapi", "*.pem", "*.key", "trusted_peers*", "settings.json", "*.part")
+$ForbiddenPatterns = @("*.dpapi", "*.pem", "*.key", "trusted_peers*", "settings.json", "*.part", "history.db*", "*.uclipenc")
 $LeakHits = @()
 foreach ($dir in @((Join-Path $RepoRoot "packaging"), (Join-Path $RepoRoot "dist"), (Join-Path $RepoRoot "build\universal_clipboard"))) {
     if (Test-Path $dir) {
@@ -53,8 +53,8 @@ if ($LeakHits.Count -gt 0) {
 Write-Host "Audit passed: 0 private keys, certificates, peer stores, or runtime configs in build/dist."
 
 Write-Host "[5/5] Creating clean portable transfer zip..."
-$StageDir = Join-Path $RepoRoot "dist\UniversalClipboard-v0.6.0-win64"
-$ZipPath  = Join-Path $RepoRoot "dist\UniversalClipboard-v0.6.0-win64-portable.zip"
+$StageDir = Join-Path $RepoRoot "dist\UniversalClipboard-v0.7.0-win64"
+$ZipPath  = Join-Path $RepoRoot "dist\UniversalClipboard-v0.7.0-win64-portable.zip"
 Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $StageDir
 Remove-Item -Force -ErrorAction SilentlyContinue $ZipPath
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
@@ -68,6 +68,7 @@ foreach ($doc in @(
     "docs\RELIABILITY_ENGINEERING.md",
     "docs\CLIPBOARD_FORMATS_AND_COMPATIBILITY.md",
     "docs\FILE_TRANSFER_ARCHITECTURE.md",
+    "docs\CLIPBOARD_HISTORY_USER_GUIDE.md",
     "docs\DESIGN_SYSTEM.md"
 )) {
     $srcDoc = Join-Path $RepoRoot $doc

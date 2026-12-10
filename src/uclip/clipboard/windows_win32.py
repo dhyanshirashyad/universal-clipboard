@@ -245,6 +245,29 @@ class WindowsClipboardAdapter(ClipboardAdapter):
         u32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
         u32.SetClipboardData.restype = wintypes.HANDLE
 
+        u32.GetClipboardOwner.argtypes = []
+        u32.GetClipboardOwner.restype = wintypes.HWND
+
+        u32.GetForegroundWindow.argtypes = []
+        u32.GetForegroundWindow.restype = wintypes.HWND
+
+        u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+
+        k32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+
         k32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
         k32.GetModuleHandleW.restype = wintypes.HINSTANCE
 
@@ -975,3 +998,33 @@ class WindowsClipboardAdapter(ClipboardAdapter):
         return self.write_bundle(
             (ClipboardRepresentation(format_id=ClipboardFormatKind.PLAIN_TEXT.value, data=text.encode("utf-8")),)
         )
+
+    def get_source_app_name(self) -> str | None:
+        """Safely inspect owning/foreground Win32 executable basename (never window title)."""
+        try:
+            hwnd = self._user32.GetClipboardOwner() or self._user32.GetForegroundWindow()
+            if not hwnd:
+                return None
+            pid = wintypes.DWORD(0)
+            self._user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if not pid.value:
+                return None
+            # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000 (works without elevated privileges)
+            hproc = self._kernel32.OpenProcess(0x1000, False, pid.value)
+            if not hproc:
+                return None
+            try:
+                buf = ctypes.create_unicode_buffer(512)
+                sz = wintypes.DWORD(512)
+                if not self._kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(sz)):
+                    return None
+                raw_path = buf.value
+                if not raw_path:
+                    return None
+                import os as _os
+
+                return _os.path.basename(raw_path) or None
+            finally:
+                self._kernel32.CloseHandle(hproc)
+        except Exception:
+            return None

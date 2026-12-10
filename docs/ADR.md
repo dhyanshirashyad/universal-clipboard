@@ -262,3 +262,22 @@ Every major architectural decision for **Universal Clipboard v0.1** is documente
    - *Pros*: Zero central infrastructure, strict zero-transitive-trust isolation, `O(1)` shared fanout CPU/disk cost, and zero impact on healthy nodes when one link degrades.
    - *Cons*: Full mesh connection count grows as $O(N^2)$ (`45` links at 10 devices), bounded intentionally via `max_paired_peers=32`; future multi-network/NAT relay support (V1.x) will optionally complement direct LAN links.
 6. **How it affects future development**: Decouples per-peer routing, blocking, health telemetry, and batch fanout cleanly so V0.7 Clipboard History can attribute every item to its verified origin device ID without protocol rewrites.
+
+---
+
+## ADR-18 (v0.7.0): Encrypted SQLite WAL + CAS Vault, Blinded HMAC Search & Non-Hijacking Global Hotkey
+
+1. **What was selected**:
+   - **Encrypted SQLite 3 WAL (`SCHEMA_VERSION = 1`) + Refcounted Content-Addressed Storage (CAS)** backed by a DPAPI-sealed 256-bit `history_master_key_v1` using **ChaCha20-Poly1305** per-row & per-blob AEAD and pure-stdlib PNG thumbnails (`uclip.history.thumbnails`).
+   - **Two-pass keyed `HMAC-SHA256` blinded search tokens (`item_tokens` `WITHOUT ROWID`)** prioritizing whole words (`w:`, `g2:`) before trigram substring anchors (`g3:`).
+   - **Opt-in configurable Win32 `RegisterHotKey` (`Ctrl+Alt+V` default)** explicitly rejecting reserved `Win+` chords and keeping synthetic `Ctrl+V` pasting off unless explicitly opted in.
+2. **How it works**: A dedicated background thread (`uclip-history-worker`) records clipboard bundles captured locally (including offline) or via opt-in incremental `hist_item`/`hist_meta`/`hist_delete` sync. Every metadata blob, full payload, and PNG thumbnail is authenticated and encrypted before disk write so `history.db` contains zero plaintext strings; queries compute blinded token HMACs, pre-filter via SQLite B-tree indexes, and decrypt only matching candidates.
+3. **Why it was selected**: Storing clipboard plaintext in SQLite FTS5 would leak sensitive history across unencrypted database files/WAL frames, while in-memory decryption of 50,000 items on startup would stall cold launch. Blinded `WITHOUT ROWID` HMAC indexing achieves `~3.69 ms` search at 10,000 items and `~31.07 ms` at 50,000 items while keeping `history.db` zero-plaintext and cold reopen under `~650 ms`. Refusing `Win+` hotkeys respects Windows' native `Win+V` UI cleanly.
+4. **Alternatives considered**:
+   - *Plaintext SQLite FTS5*: fast prefix/BM25 ranking, leaves clipboard contents readable in `history.db` on disk.
+   - *SQLCipher full-DB encryption*: requires native third-party SQLCipher DLLs inside PyInstaller, adding build fragility and key-rotation complexity compared to stdlib `sqlite3` + PyCA `cryptography`.
+   - *Low-level `WH_KEYBOARD_LL` hook overriding `Win+V`*: fragile under Windows UAC/UIPI privilege boundaries and triggers AV heuristics.
+5. **Advantages and disadvantages**:
+   - *Pros*: Zero extra native dependencies, sub-35 ms search at 50k rows, refcounted binary deduplication, automatic DB corruption quarantine, and zero impact on live clipboard sync latency (`15.16 ms` avg under 10k active records).
+   - *Cons*: Deleting SQLite/CAS records unlinks files normally rather than guaranteeing flash-block erasure across SSD wear-leveling; deterministic token HMACs allow exact same-term frequency correlation if an attacker steals `history.db` offline without DPAPI keys (mitigated by DB access scoping and pruning).
+6. **How it affects future development**: `HistoryStore` schema migrations (`schema_meta`) and `HistoryCryptoVault` provide a clean local foundation for V0.8+ Windows Hello gating, selective workspace retention rules, and cross-platform adapters.

@@ -194,6 +194,7 @@ class ActivePeerSession:
         on_receipt: Callable[[SyncReceipt, str, float | None], None],
         on_closed: Callable[["ActivePeerSession"], None],
         on_file_message: Callable[[PairedPeer, str, dict[str, Any]], Awaitable[None]] | None = None,
+        on_history_message: Callable[[PairedPeer, str, dict[str, Any]], None] | None = None,
         on_health_changed: Callable[["ActivePeerSession"], None] | None = None,
     ) -> None:
         self.peer = peer
@@ -209,6 +210,7 @@ class ActivePeerSession:
         self._on_receipt = on_receipt
         self._on_closed = on_closed
         self._on_file_message = on_file_message
+        self._on_history_message = on_history_message
         self._on_health_changed = on_health_changed
 
         self._tx_wakeup = asyncio.Event()
@@ -542,6 +544,10 @@ class ActivePeerSession:
                     await self._handle_encrypted_file_frame(mtype, msg)
                     continue
 
+                if mtype in ("hist_item", "hist_meta", "hist_delete"):
+                    await self._handle_encrypted_history_frame(mtype, msg)
+                    continue
+
                 self.logger.warning(
                     "Ignored unknown sync message type %r from %s",
                     mtype,
@@ -763,6 +769,34 @@ class ActivePeerSession:
             return
         await self._on_file_message(self.peer, msg_type, payload)
 
+    async def _handle_encrypted_history_frame(self, msg_type: str, msg: dict[str, Any]) -> None:
+        if self._on_history_message is None:
+            return
+        if not self.config.history_enabled or not self.config.history_sync_enabled:
+            return
+        if self.peer.suspended or not self.peer.allow_receive:
+            return
+        raw_env = msg.get("envelope")
+        if not isinstance(raw_env, dict):
+            return
+        try:
+            env = EncryptedEnvelope.from_dict(raw_env)
+            if env.msg_type != msg_type:
+                raise CipherError("Envelope history msg_type mismatch")
+            if env.origin_device_id != self.peer.device_id:
+                raise CipherError("History frame origin_device_id spoofing mismatch")
+            payload = self.cipher.decrypt_json(env)
+        except (CipherError, ValueError) as exc:
+            self.logger.warning(
+                "Security: rejected tampered history frame %s from %s (%s)",
+                msg_type,
+                self.peer.short_id,
+                exc,
+                extra={"stage": "security"},
+            )
+            return
+        self._on_history_message(self.peer, msg_type, payload)
+
 
 class PeerTransportManager:
     """TLS 1.3 TCP server, outbound connector, pairing client/server, and reconnect supervisor."""
@@ -782,6 +816,7 @@ class PeerTransportManager:
         get_lamport_clock: Callable[[], int] | None = None,
         on_peer_sync_ready: Callable[[str, int], None] | None = None,
         on_file_message: Callable[[PairedPeer, str, dict[str, Any]], Awaitable[None]] | None = None,
+        on_history_message: Callable[[PairedPeer, str, dict[str, Any]], None] | None = None,
         on_peer_session_closed: Callable[[str], None] | None = None,
         local_is_simulated: bool = False,
         local_platform_family: str = "unknown",
@@ -798,6 +833,7 @@ class PeerTransportManager:
         self._get_lamport_clock = get_lamport_clock
         self._on_peer_sync_ready = on_peer_sync_ready
         self._on_file_message = on_file_message
+        self._on_history_message = on_history_message
         self._on_peer_session_closed = on_peer_session_closed
         self._local_is_simulated = local_is_simulated
         self._local_platform_family = local_platform_family
@@ -1042,6 +1078,25 @@ class PeerTransportManager:
         if sent_count > 1:
             self.wire_cache_saves += sent_count - 1
         return sent_count
+
+    def broadcast_history_message(self, msg_type: str, payload: dict[str, Any]) -> int:
+        """Broadcast opt-in encrypted history item/metadata/delete across eligible peers."""
+        if not self._running or self._sync_paused or self._suspended:
+            return 0
+        if not self._config.history_enabled or not self._config.history_sync_enabled:
+            return 0
+        sent = 0
+        msg_id = str(payload.get("item_id") or (payload.get("item") or {}).get("item_id") or uuid.uuid4().hex[:12])
+        for device_id, session in list(self._sessions.items()):
+            if session._closed or device_id in self._paused_peers:
+                continue
+            peer = self._trust_store.get(device_id)
+            if peer is None or peer.suspended or not peer.allow_send:
+                continue
+            session.peer = peer
+            if session.enqueue_file_control(msg_type, msg_id, payload):
+                sent += 1
+        return sent
 
     def refresh_live_peer(self, device_id: str) -> None:
         """Apply updated trust-store permissions/suspension immediately onto an active session."""
@@ -1898,6 +1953,7 @@ class PeerTransportManager:
             on_receipt=self._on_receipt,
             on_closed=self._on_session_closed,
             on_file_message=self._on_file_message,
+            on_history_message=self._on_history_message,
             on_health_changed=self._on_session_health_changed,
         )
         accepted = await self._register_session(session)
@@ -1956,6 +2012,7 @@ class PeerTransportManager:
                 on_receipt=self._on_receipt,
                 on_closed=self._on_session_closed,
                 on_file_message=self._on_file_message,
+                on_history_message=self._on_history_message,
                 on_health_changed=self._on_session_health_changed,
             )
             accepted = await self._register_session(session)

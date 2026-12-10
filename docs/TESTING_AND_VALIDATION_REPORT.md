@@ -298,3 +298,34 @@ This report records actual test executions observed on **Windows 11 (`win32`, Py
 | **10** | 45 | 812.0 | 100.0% | 5.09 | 18.37 | 80 | 33.8 | 1.725 s / 10.44 | 8 | 105.78 / +55.67 |
 
 - **Status**: **PASS (Loopback Benchmark) / PENDING (Physical Multi-PC Wi-Fi Benchmarks)**
+
+---
+
+### TC-37: v0.7.0 Multi-Format History Capture, Restart Persistence & ChaCha20-Poly1305 Vault Verification (`tests/test_history_v070.py`)
+- **Objective**: Verify plain text, URL links (with domain), sanitized HTML, RTF, transparent PNG images (with downsampled encrypted thumbnails), `CF_HDROP` file/folder metadata, restart durability, `UNAVAILABLE_FILES` detection when source files disappear, and absence of plaintext inside `history.db`, `blobs/*.uclipenc`, and `thumbs/*.uclipenc`.
+- **Actual Result**: Passed cleanly on Windows 11. Caught and fixed a real `SharingPolicy.sensitive_reason` missing-method bug silently trapped in background worker logs plus `VirtualClipboardAdapter.set_local_bundle` state update bug.
+- **Status**: **PASS (Loopback + Automated Security Check)**
+
+### TC-38: v0.7.0 Organization, Blinded Search, Exclusions, DB Corruption Recovery & Opt-In Multi-Device Sync (`tests/test_history_v070.py`)
+- **Objective**: Verify partial-word/tag/collection/snippet search, `promote`/`skip`/`allow` dedupe, non-mutating custom rename, app/type/pause/sensitive exclusions, entry-count pruning with pinned immunity, `.tmp` orphan cleanup, `history.db` header corruption quarantine & rebuild (`_connect()` handle close fix), opt-in incremental `hist_item`/`hist_meta`/`hist_delete` sync without pre-existing archive dumps or live clipboard overwrites, `(meta_clock, updated_at_ms)` LWW protection, unpinned remote purge on trust revocation, CAS blob deduplication, and `parse_hotkey_chord` `Win+V` refusal.
+- **Actual Result**: All assertions passed cleanly (`6/6` V0.7 tests). Caught and resolved missing outbound `on_history_message` session hook in `PeerTransportManager` plus 64-bit Win32 `CreateWindowExW.argtypes` overflow inside `Win32HotkeyListener`.
+- **Status**: **PASS (Automated Loopback + Win32 UI + Virtualized List Model)**
+
+### TC-39: v0.7.0 Virtualized UI, Quick Picker & V0.5–V0.7 Visual Audit (`tests/test_history_v070.py`, `scripts/capture_v070_screenshots.py`)
+- **Objective**: Verify virtualized `HistoryView` (`HistoryListModel` with 1,200 injected records), `QuickHistoryDialog` keyboard search & selection, `SettingsView` History controls accessibility parity, and inspect Light/Dark screenshots (`14_v070_history_light.png` – `17_v070_settings_history_light.png`).
+- **Actual Result**: Passed cleanly; visual inspection caught and resolved default dark `QListView` viewport background in Light Mode and splitter line contrast.
+- **Status**: **PASS (PySide6 UI + Visual Verification) / PENDING (Physical Multi-Laptop History & System-Wide Hotkey Test)**
+
+### TC-40: v0.7.0 History Scalability & Concurrency Latency Benchmarks (`scripts/benchmark_history.py`)
+- **Objective**: Measure bulk insert, single incremental insert, cold reopen, recent 200 query, blinded HMAC search, retention prune, disk growth, WorkingSet RSS (`K32GetProcessMemoryInfo`), and live sync latency while 10,000 encrypted history entries are active.
+- **Actual Result** *(Single-Host Windows 11 NVMe/SSD Loopback Measurements)*:
+
+| Entries | Bulk Insert (ms) | Single Insert (ms) | Cold Reopen (ms) | Recent 200 Query (ms) | Blinded Search (ms) | Retention Prune Half (ms) | Total Disk (MB) | Process RSS (MiB) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **100** | 32.43 | 3.43 | 12.01 | 2.29 | 0.29 | 5.48 | 0.35 | 44.04 |
+| **1,000** | 308.33 | 3.49 | 23.52 | 4.73 | 1.12 | 48.57 | 2.77 | 50.20 |
+| **10,000** | 3192.21 | 6.67 | 78.68 | 2.28 | 3.69 | 372.55 | 27.61 | 59.36 |
+| **50,000** | 21778.80 | 7.18 | 648.70 | 4.05 | 31.07 | 3044.47 | 140.01 | 90.69 |
+
+- **Live Sync Impact Under 10,000 Active History Items**: Average **`15.16 ms`** (max `15.62 ms`) across 5 simulated clipboard copies (`0.09–0.22 ms` Stage 10 apply; `2.1–2.5 ms` receipt RTT).
+- **Status**: **PASS (Scalability & Latency Targets Exceeded on Single Host) / PENDING (Physical Two-PC Confirmation)**

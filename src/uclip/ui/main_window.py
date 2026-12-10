@@ -24,10 +24,17 @@ from PySide6.QtWidgets import (
 
 from uclip import __version__
 from uclip.app.controller import ApplicationController
+from uclip.app.hotkey import (
+    Win32HotkeyListener,
+    capture_foreground_hwnd,
+    restore_foreground_hwnd,
+    send_explicit_ctrl_v_to_foreground,
+)
 from uclip.app.single_instance import SingleInstanceGuard
 from uclip.app.tray_icon import WindowsSystemTray, build_tray_status_model
+from uclip.history.models import HistorySearchQuery
 from uclip.ui.components import ActionButton, SidebarNavButton, StatusPill, ToastManager
-from uclip.ui.dialogs import DeveloperDialog, GuidedPairingDialog, NetworkHelpDialog
+from uclip.ui.dialogs import DeveloperDialog, GuidedPairingDialog, NetworkHelpDialog, QuickHistoryDialog
 from uclip.ui.icons import render_svg_icon, render_svg_pixmap
 from uclip.ui.tokens import DesignSystem, ThemeMode, apply_dwm_window_theme
 from uclip.ui.viewmodels import (
@@ -38,7 +45,7 @@ from uclip.ui.viewmodels import (
     build_settings_vm,
     build_transfer_vms,
 )
-from uclip.ui.views import ActivityView, DashboardView, DevicesView, SettingsView, TransfersView
+from uclip.ui.views import ActivityView, DashboardView, DevicesView, HistoryView, SettingsView, TransfersView
 from uclip.ui.views._common import tone_palette
 
 
@@ -56,6 +63,7 @@ class UniversalClipboardWindow(QMainWindow):
         single_instance_guard: SingleInstanceGuard | None = None,
         start_hidden: bool = False,
         enable_tray: bool = True,
+        enable_hotkey: bool = True,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -63,6 +71,7 @@ class UniversalClipboardWindow(QMainWindow):
         self._single_instance_guard = single_instance_guard
         self._start_hidden = start_hidden
         self._enable_tray = enable_tray
+        self._enable_hotkey = enable_hotkey
         self._explicit_exit = False
         self._is_closing = False
         self._hidden_notice_shown = False
@@ -72,6 +81,9 @@ class UniversalClipboardWindow(QMainWindow):
 
         self._ui_actions: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         self._tray: WindowsSystemTray | None = None
+        self._hotkey_listener: Win32HotkeyListener | None = None
+        self._quick_history_dialog: QuickHistoryDialog | None = None
+        self._last_history_sig: tuple[int, int, int] = (-1, -1, -1)
         self._dev_dialog: DeveloperDialog | None = None
         self._active_pairing_dialog: GuidedPairingDialog | None = None
         self._active_net_dialog: NetworkHelpDialog | None = None
@@ -86,6 +98,7 @@ class UniversalClipboardWindow(QMainWindow):
         self._build_shell()
         self._setup_shortcuts()
         self._init_tray()
+        self._init_hotkey()
         self._register_native_hwnd()
 
         self._controller_ping.connect(self.refresh, Qt.ConnectionType.QueuedConnection)
@@ -146,6 +159,7 @@ class UniversalClipboardWindow(QMainWindow):
             ("overview", "Overview", "overview", "Ctrl+1"),
             ("devices", "Devices", "devices", "Ctrl+2"),
             ("activity", "Activity & Inbox", "activity", "Ctrl+3"),
+            ("history", "History", "history", "Ctrl+H"),
             ("transfers", "File Transfers", "transfers", "Ctrl+4"),
             ("settings", "Settings", "settings", "Ctrl+5"),
         ]
@@ -186,6 +200,7 @@ class UniversalClipboardWindow(QMainWindow):
         self.dashboard_view = DashboardView(self.ds)
         self.devices_view = DevicesView(self.ds)
         self.activity_view = ActivityView(self.ds)
+        self.history_view = HistoryView(self.ds)
         self.transfers_view = TransfersView(self.ds)
         self.settings_view = SettingsView(self.ds)
 
@@ -193,6 +208,7 @@ class UniversalClipboardWindow(QMainWindow):
             "overview": self.dashboard_view,
             "devices": self.devices_view,
             "activity": self.activity_view,
+            "history": self.history_view,
             "transfers": self.transfers_view,
             "settings": self.settings_view,
         }
@@ -249,10 +265,24 @@ class UniversalClipboardWindow(QMainWindow):
         # Settings
         self.settings_view.theme_changed.connect(self.set_theme)
         self.settings_view.flags_changed.connect(self._apply_settings_flags)
+        self.settings_view.history_flags_changed.connect(self._apply_history_flags)
         self.settings_view.open_developer_requested.connect(self.open_developer_mode)
         self.settings_view.open_network_help_requested.connect(self.open_network_help)
         self.settings_view.clear_staging_requested.connect(self._clear_staging)
+        self.settings_view.clear_history_category_requested.connect(self._clear_history_category)
+        self.settings_view.clear_all_history_requested.connect(self._clear_all_history)
         self.settings_view.copy_fingerprint_requested.connect(self._copy_fingerprint)
+
+        # History
+        self.history_view.query_changed.connect(lambda q: self._refresh_history(q))
+        self.history_view.item_selected.connect(self._load_history_inspector)
+        self.history_view.copy_item_requested.connect(self._copy_history_item)
+        self.history_view.delete_items_requested.connect(self._delete_history_items)
+        self.history_view.update_metadata_requested.connect(self._update_history_metadata)
+        self.history_view.create_snippet_requested.connect(self._create_history_snippet)
+        self.history_view.create_collection_requested.connect(self._create_history_collection)
+        self.history_view.delete_collection_requested.connect(self._delete_history_collection)
+        self.history_view.move_to_collection_requested.connect(self._move_history_to_collection)
 
     def _setup_shortcuts(self) -> None:
         bindings = [
@@ -261,6 +291,8 @@ class UniversalClipboardWindow(QMainWindow):
             ("Ctrl+3", lambda: self.navigate_to("activity")),
             ("Ctrl+4", lambda: self.navigate_to("transfers")),
             ("Ctrl+5", lambda: self.navigate_to("settings")),
+            ("Ctrl+6", lambda: self.navigate_to("history")),
+            ("Ctrl+H", lambda: self.navigate_to("history")),
             ("Ctrl+,", lambda: self.navigate_to("settings")),
             ("Ctrl+P", self._toggle_pause_resume),
             ("Ctrl+D", self.open_developer_mode),
@@ -308,6 +340,7 @@ class UniversalClipboardWindow(QMainWindow):
         self.dashboard_view.refresh_theme()
         self.devices_view.refresh_theme()
         self.activity_view.refresh_theme()
+        self.history_view.refresh_theme()
         self.transfers_view.refresh_theme()
         self.settings_view.refresh_theme()
 
@@ -347,6 +380,7 @@ class UniversalClipboardWindow(QMainWindow):
             on_toggle_pause=lambda: self._dispatch_ui(self._toggle_pause_resume),
             on_open_settings=lambda: self._dispatch_ui(self.open_settings),
             on_exit=lambda: self._dispatch_ui(self.exit_application),
+            on_quick_history=lambda: self._dispatch_ui(lambda: self.open_quick_history(prev_hwnd=0)),
         )
         tray_hwnd = tray.start()
         if tray_hwnd == 0:
@@ -355,6 +389,59 @@ class UniversalClipboardWindow(QMainWindow):
             return
         self._tray = tray
         self.controller.set_notification_callback(self._on_controller_notification)
+
+    def _init_hotkey(self) -> None:
+        if not (self._enable_hotkey and self._enable_tray and sys.platform == "win32"):
+            return
+        if not self.controller.config.history_hotkey_enabled:
+            return
+        listener = Win32HotkeyListener(
+            self.controller.config.history_hotkey,
+            on_triggered=lambda hwnd: self._dispatch_ui(lambda h=hwnd: self.open_quick_history(prev_hwnd=h)),
+        )
+        if listener.start():
+            self._hotkey_listener = listener
+        else:
+            self.controller.logger.warning(
+                "Quick history global hotkey '%s' failed to register (may conflict with another app).",
+                self.controller.config.history_hotkey,
+            )
+
+    def _reload_hotkey(self) -> None:
+        if self._hotkey_listener is not None:
+            self._hotkey_listener.stop()
+            self._hotkey_listener = None
+        self._init_hotkey()
+
+    def open_quick_history(self, prev_hwnd: int = 0) -> QuickHistoryDialog:
+        if prev_hwnd == 0:
+            prev_hwnd = capture_foreground_hwnd()
+        if self._quick_history_dialog is None:
+            dlg = QuickHistoryDialog(self.ds, self)
+            dlg.query_changed.connect(self._refresh_quick_history)
+            dlg.item_chosen.connect(self._on_quick_history_chosen)
+            self._quick_history_dialog = dlg
+        self._quick_history_dialog.set_direct_paste_enabled(self.controller.config.history_direct_paste)
+        self._quick_history_dialog.open_popup(prev_hwnd=prev_hwnd)
+        return self._quick_history_dialog
+
+    def _refresh_quick_history(self, query: HistorySearchQuery) -> None:
+        if self._quick_history_dialog is None:
+            return
+        entries = self.controller.search_history(query)
+        self._quick_history_dialog.set_results(entries)
+
+    def _on_quick_history_chosen(self, item_id: str, plain_only: bool, prev_hwnd: int) -> None:
+        ok, msg = self.controller.copy_history_item_sync(item_id, plain_only=plain_only)
+        if not ok:
+            self.toast.show_toast(msg, level="error")
+            return
+        self.refresh()
+        if prev_hwnd and prev_hwnd != int(self.winId()):
+            restore_foreground_hwnd(prev_hwnd)
+            if self.controller.config.history_direct_paste:
+                QTimer.singleShot(45, lambda h=prev_hwnd: send_explicit_ctrl_v_to_foreground(h))
+        self.toast.show_toast("Copied history entry to clipboard", level="success")
 
     def _register_native_hwnd(self) -> None:
         if self._single_instance_guard is None or sys.platform != "win32":
@@ -436,6 +523,12 @@ class UniversalClipboardWindow(QMainWindow):
             self.controller.set_notification_callback(None)
         except Exception:
             pass
+        if self._hotkey_listener is not None:
+            self._hotkey_listener.stop()
+            self._hotkey_listener = None
+        if self._quick_history_dialog is not None:
+            self._quick_history_dialog.close()
+            self._quick_history_dialog = None
         if self._tray is not None:
             self._tray.stop()
             self._tray = None
@@ -618,6 +711,94 @@ class UniversalClipboardWindow(QMainWindow):
         self.controller.set_sync_flags(**flags)
         self.refresh()
 
+    def _apply_history_flags(self, flags: dict) -> None:
+        self.controller.set_history_flags(**flags)
+        if "history_hotkey_enabled" in flags or "history_hotkey" in flags:
+            self._reload_hotkey()
+        self._last_history_sig = (-1, -1, -1)
+        self.refresh()
+
+    def _refresh_history(self, query: HistorySearchQuery | None = None) -> None:
+        q = query or self.history_view.build_query()
+        entries = self.controller.search_history(q)
+        collections = self.controller.list_history_collections()
+        snap = self.controller.snapshot()
+        known_devs = [(snap.device_id, f"{snap.device_name} (This PC)")] + [
+            (p.device_id, p.device_name) for p in snap.paired_peers
+        ]
+        total = snap.history_stats.total_items if snap.history_stats is not None else len(entries)
+        self.history_view.set_results(
+            entries,
+            total_count=total,
+            collections=collections,
+            known_devices=known_devs,
+        )
+
+    def _load_history_inspector(self, item_id: str) -> None:
+        entry = self.controller.get_history_entry(item_id)
+        if entry is None:
+            return
+        thumb = self.controller.read_history_thumbnail(entry.thumbnail_sha256) if entry.thumbnail_sha256 else None
+        extracted = self.controller.extract_history_plain_text(item_id)
+        self.history_view.set_inspector_preview(entry, thumbnail_bytes=thumb, extracted_text=extracted)
+
+    def _copy_history_item(self, item_id: str, plain_only: bool) -> None:
+        ok, msg = self.controller.copy_history_item_sync(item_id, plain_only=plain_only)
+        self.toast.show_toast(
+            "Copied to clipboard" if ok else msg,
+            level="success" if ok else "error",
+        )
+        self._last_history_sig = (-1, -1, -1)
+        self.refresh()
+
+    def _delete_history_items(self, item_ids: list[str]) -> None:
+        n = self.controller.delete_history_items(item_ids)
+        self._last_history_sig = (-1, -1, -1)
+        self.refresh()
+        if n:
+            self.toast.show_toast(f"Deleted {n} history item(s)", level="info")
+
+    def _update_history_metadata(self, item_id: str, patch: dict) -> None:
+        updated = self.controller.update_history_metadata(item_id, **patch)
+        if updated is not None:
+            self._last_history_sig = (-1, -1, -1)
+            self.refresh()
+            self._load_history_inspector(item_id)
+
+    def _create_history_snippet(self, title: str, text: str, tags: list[str]) -> None:
+        self.controller.create_history_snippet(title, text, tags=tags)
+        self._last_history_sig = (-1, -1, -1)
+        self.refresh()
+        self.toast.show_toast("Saved reusable snippet", level="success")
+
+    def _create_history_collection(self, name: str) -> None:
+        self.controller.create_history_collection(name)
+        self._last_history_sig = (-1, -1, -1)
+        self.refresh()
+
+    def _delete_history_collection(self, col_id: str) -> None:
+        self.controller.delete_history_collection(col_id)
+        self._last_history_sig = (-1, -1, -1)
+        self.refresh()
+
+    def _move_history_to_collection(self, item_ids: list[str], col_id: str) -> None:
+        for item_id in item_ids:
+            self.controller.update_history_metadata(item_id, collection_id=col_id)
+        self._last_history_sig = (-1, -1, -1)
+        self.refresh()
+
+    def _clear_history_category(self, category: str) -> None:
+        n = self.controller.clear_history_category(category, keep_pinned=True)
+        self._last_history_sig = (-1, -1, -1)
+        self.refresh()
+        self.toast.show_toast(f"Cleared {n} {category} item(s)", level="info")
+
+    def _clear_all_history(self, keep_pinned: bool) -> None:
+        n = self.controller.clear_all_history(keep_pinned=keep_pinned)
+        self._last_history_sig = (-1, -1, -1)
+        self.refresh()
+        self.toast.show_toast(f"Cleared {n} history item(s)", level="info")
+
     def _copy_fingerprint(self, fp: str) -> None:
         if not fp:
             return
@@ -651,10 +832,21 @@ class UniversalClipboardWindow(QMainWindow):
         )
         self.settings_view.update_settings(settings_vm)
 
+        stats = snap.history_stats
+        hist_sig = (
+            stats.total_items if stats is not None else 0,
+            stats.total_bytes if stats is not None else 0,
+            len(snap.history_collections or ()),
+        )
+        if hist_sig != self._last_history_sig:
+            self._last_history_sig = hist_sig
+            self._refresh_history()
+
         # Sidebar badges & rail status pill
         c = self.ds.colors
         self.nav_buttons["devices"].set_badge(dash_vm.connected_count)
         self.nav_buttons["activity"].set_badge(dash_vm.pending_inbox_count)
+        self.nav_buttons["history"].set_badge(hist_sig[0] if hist_sig[0] > 0 else 0)
         self.nav_buttons["transfers"].set_badge(dash_vm.active_transfer_count)
 
         fg, bg, bord, ico = tone_palette(c, dash_vm.sync_state_tone)

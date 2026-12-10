@@ -28,6 +28,22 @@ SETTINGS_KEYS: tuple[str, ...] = (
     "auto_accept_files",
     "max_file_transfer_bytes",
     "theme",
+    "history_enabled",
+    "history_paused",
+    "history_sync_enabled",
+    "history_encrypt_at_rest",
+    "history_max_entries",
+    "history_max_storage_bytes",
+    "history_retention_days",
+    "history_retention_days_images",
+    "history_retention_days_files",
+    "history_expire_pinned",
+    "history_dedupe_mode",
+    "history_excluded_apps",
+    "history_excluded_types",
+    "history_hotkey_enabled",
+    "history_hotkey",
+    "history_direct_paste",
 )
 
 
@@ -64,6 +80,24 @@ class SettingsStore:
             elif key == "max_file_transfer_bytes":
                 if isinstance(val, int) and not isinstance(val, bool) and val >= 1_048_576:
                     out[key] = val
+            elif key == "history_max_entries":
+                if isinstance(val, int) and not isinstance(val, bool) and 10 <= val <= 100_000:
+                    out[key] = val
+            elif key == "history_max_storage_bytes":
+                if isinstance(val, int) and not isinstance(val, bool) and val >= 1_048_576:
+                    out[key] = val
+            elif key in ("history_retention_days", "history_retention_days_images", "history_retention_days_files"):
+                if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                    out[key] = val
+            elif key == "history_dedupe_mode":
+                if val in ("promote", "skip", "allow"):
+                    out[key] = val
+            elif key in ("history_excluded_apps", "history_excluded_types"):
+                if isinstance(val, (list, tuple)):
+                    out[key] = tuple(str(x).strip() for x in val if str(x).strip())[:128]
+            elif key == "history_hotkey":
+                if isinstance(val, str) and len(val.strip()) <= 40:
+                    out[key] = val.strip()
             elif isinstance(val, bool):
                 out[key] = val
         return out
@@ -73,8 +107,9 @@ class SettingsStore:
         existing = self.load()
         for key in SETTINGS_KEYS:
             if key in values:
-                existing[key] = values[key]
-        existing["version"] = 1
+                val = values[key]
+                existing[key] = list(val) if isinstance(val, tuple) else val
+        existing["version"] = 2
         tmp = self.path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(existing, indent=2, sort_keys=True), encoding="utf-8")
         os.replace(tmp, self.path)

@@ -1,12 +1,18 @@
-# Universal Clipboard — Windows Prototype (v0.6.0)
+# Universal Clipboard — Windows Prototype (v0.7.0)
 
-An educational, security-first, modular prototype for Windows-to-Windows local-network encrypted multi-device clipboard synchronization (plain text, HTML/RTF rich text, lossless PNG/DIB images, and streamed files/folders), grounded directly in the project's foundational research (*Clipboard Project — Foundational Research and Technical Education*, Dec 8, 2026).
+An educational, security-first, modular prototype for Windows-to-Windows local-network encrypted multi-device clipboard synchronization (plain text, HTML/RTF rich text, lossless PNG/DIB images, and streamed files/folders) and **encrypted persistent clipboard history & content management**, grounded directly in the project's foundational research (*Clipboard Project — Foundational Research and Technical Education*, Dec 8, 2026).
 
-> **Verified Platform Scope (v0.6.0)**: **Advanced Multi-Device Direct Peer-to-Peer Mesh Architecture** (explicit pairwise Mutual TLS 1.3 + ChaCha20-Poly1305 AEAD tested up to **10 connected loopback nodes / 45 TLS links** at `100%` delivery, `O(1)` shared wire encoding `wire_cache_saves` and single-walk multi-peer file fanout `shared_walk_saves`, live per-device permission & **Suspend sync** toggles, DPAPI persistent **Block / Unblock** `schema v2`, `DEGRADED` slow-peer health isolation, SYN-retry session protection, deterministic `(lamport_clock, origin_device_id)` conflict convergence, plus the flagship PySide6 fleet management UI) combined with V0.1–V0.5 rich text, lossless images, `128 KiB` SHA-256 `CF_HDROP` streaming, Win32 system tray, sleep/lock recovery, and standalone PyInstaller executable (`dist/UniversalClipboard.exe`) are **tested and verified on Windows 11 (`x86_64`)**. Live 3+ physical PC Wi-Fi validation and third-party desktop app paste matrix remain pending user testing with the updated checklist in [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](docs/PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md). Secondary OS adapters (Linux/macOS/mobile) remain **untested**.
+> **Verified Platform Scope (v0.7.0)**: **Encrypted Persistent Clipboard History & Content Management (`uclip.history`, `HistoryView`, `QuickHistoryDialog`, `Win32HotkeyListener`)** alongside V0.6 multi-device direct P2P mesh (tested to 10 nodes / 45 TLS links), V0.5 PySide6 Design System, V0.4 `CF_HDROP` streaming file transfers, V0.3 rich text & lossless images, V0.2.3 system tray & sleep/wake resilience, and standalone Windows executable (`dist/UniversalClipboard.exe`) are **verified on Windows 11 (`x86_64`)** (`75 passed` automated suite + 100–50,000 entry benchmarks). Physical multi-laptop Wi-Fi testing and third-party desktop app paste compatibility await user validation using [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](docs/PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md). Secondary OS adapters (Linux/macOS/mobile) remain **untested**.
 
 ---
 
-## Key Capabilities (v0.6.0)
+## Key Capabilities (v0.7.0)
+
+- **Encrypted Persistent Clipboard History & Content Management (New in v0.7.0 — [User Guide](docs/CLIPBOARD_HISTORY_USER_GUIDE.md))**:
+  - **Multi-Format Vault & Deduplicated CAS Storage**: Captures plain text, HTML, RTF, URLs (with domain extraction), lossless images (with pure-stdlib encrypted PNG thumbnails), file/folder selections (detecting moved/deleted `UNAVAILABLE_FILES`), and source app executable (`GetClipboardOwner`/`GetForegroundWindow`), stored in SQLite WAL (`SCHEMA_VERSION = 1`) + refcounted content-addressed blobs under `%LOCALAPPDATA%\UniversalClipboard\default\history\`.
+  - **At-Rest Encryption & Blinded Search**: Encrypts metadata rows and all blobs/thumbnails via `ChaCha20-Poly1305` with HKDF subkeys from a DPAPI-protected 256-bit `history_master_key_v1` — leaving **zero plaintext** in `history.db` — paired with a two-pass keyed `HMAC-SHA256` blinded token `WITHOUT ROWID` index (`~3.69 ms` search at 10k items, `~31.07 ms` at 50k items).
+  - **Virtualized `HistoryView` (`Ctrl+H`/`Ctrl+6`) & Quick Picker (`Ctrl+Alt+V`)**: `QListView` + `QAbstractListModel` renders 10k–50k items cleanly; full search (`Ctrl+F`), facet filters, sorting, script-safe HTML/image inspector, tags, collections, custom non-mutating labels, pin/favorite/reusable snippets, plain-text extraction, loop-free recall, and Win32 `RegisterHotKey` popup (`Ctrl+Alt+V` default, never hijacking `Win+V`) + tray menu action with optional opt-in direct paste.
+  - **Privacy Exclusions, Retention & Opt-In Incremental History Sync**: Supports app exclusions (`keepass.exe`), category exclusions, OS password-manager privacy markers, heuristic sensitive filters across HTML/RTF/text, entry/byte/age retention caps (preserving pinned items by default), DB corruption quarantine recovery, and **opt-in** incremental `hist_item`/`hist_meta`/`hist_delete` sync (off by default, never dumps existing history on pairing, never overwrites active live clipboards, LWW metadata convergence, and unpinned remote purge on revocation).
 
 - **Multi-Device Peer-to-Peer Mesh & Fleet Controls (New in v0.6.0)**:
   - **Authenticated Non-Forwarding Mesh (Tested to 10 Nodes / 45 Links)**: Connect multiple Windows PCs directly without central coordinators or relays while preserving strict zero transitive trust (`A <-> B <-> C` never relays `A` to `C`).
@@ -79,7 +85,7 @@ powershell -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1
 ```
 Output artifacts (ignored by Git, audited for zero bundled secrets):
 - `dist\UniversalClipboard.exe` (`--onefile --windowed`, launches GUI cleanly on double-click; supports `gui --background` for silent tray start)
-- `dist\UniversalClipboard-v0.6.0-win64-portable.zip` (`.exe` + design system, architecture, installation, pairing, file transfer, formats, security & reliability guides)
+- `dist\UniversalClipboard-v0.7.0-win64-portable.zip` (`.exe` + design system, clipboard history user guide, architecture, installation, pairing, file transfer, formats, security & reliability guides)
 
 ---
 
@@ -123,7 +129,11 @@ Terminal 2 (isolated **Virtual Peer** simulator window in Dark theme so both app
 
 *(Across two separate Windows PCs on the same Wi-Fi, run `--backend windows` on both!)*
 
-### 5. UI Screenshots (v0.5.0 & v0.6.0)
+### 5. UI Screenshots (v0.5.0 – v0.7.0)
+
+| Clipboard History (Light, v0.7.0) | Clipboard History (Dark, v0.7.0) | Quick Picker `Ctrl+Alt+V` (Dark, v0.7.0) | Settings: History & Retention (v0.7.0) |
+| :---: | :---: | :---: | :---: |
+| [![History Light v0.7](docs/screenshots/14_v070_history_light.png)](docs/screenshots/14_v070_history_light.png) | [![History Dark v0.7](docs/screenshots/15_v070_history_dark.png)](docs/screenshots/15_v070_history_dark.png) | [![Quick History v0.7](docs/screenshots/16_v070_quick_history_dark.png)](docs/screenshots/16_v070_quick_history_dark.png) | [![Settings History v0.7](docs/screenshots/17_v070_settings_history_light.png)](docs/screenshots/17_v070_settings_history_light.png) |
 
 | Multi-Device Fleet (Light, v0.6.0) | Fleet Overview (Dark, v0.6.0) | Mesh Developer Console (Dark, v0.6.0) |
 | :---: | :---: | :---: |
@@ -152,17 +162,19 @@ Type `help` in the daemon console for commands (`pair`, `peers`, `inbox`, `apply
   - `storage/` — `secret_store.py` (Win32 DPAPI), `trust_store.py`, `settings_store.py`
   - `crypto/` — `identity.py`, `pairing.py`, `e2ee.py`
   - `clipboard/` — `base.py`, `windows_win32.py`, `win_files.py`, `image_codec.py`, `rich_text.py`, `virtual.py`, `linux_adapter.py`, `macos_adapter.py`, `factory.py`
+  - `history/` — `models.py`, `crypto_vault.py` (ChaCha20-Poly1305 + DPAPI key + HMAC search), `thumbnails.py`, `store.py` (SQLite WAL + CAS blobs), `manager.py` (non-blocking worker, exclusions, opt-in incremental sync)
   - `files/` — `models.py`, `security.py`, `staging.py`, `manager.py` (dedicated streaming file/folder transfer subsystem)
   - `sync/` — `models.py`, `policy.py`, `loop_guard.py`, `engine.py`
   - `discovery/` — `mdns.py`, `network_info.py`
   - `network/` — `framing.py`, `state_machine.py`, `transport.py`
-  - `ui/` — `tokens.py`, `icons.py`, `components.py`, `viewmodels.py`, `main_window.py`, `views/{dashboard,devices,activity,transfers,settings}_view.py`, `dialogs/{pairing,developer,network_help}_dialog.py`
-  - `app/` — `controller.py`, `cli.py`, `gui.py` (PySide6 entry wrapper), `single_instance.py`, `power_monitor.py`, `tray_icon.py`, `startup.py`
+  - `ui/` — `tokens.py`, `icons.py`, `components.py`, `viewmodels.py`, `main_window.py`, `views/{dashboard,devices,activity,history,transfers,settings}_view.py`, `dialogs/{pairing,developer,network_help,quick_history}_dialog.py`
+  - `app/` — `controller.py`, `cli.py`, `gui.py` (PySide6 entry wrapper), `hotkey.py`, `single_instance.py`, `power_monitor.py`, `tray_icon.py`, `startup.py`
 - **Windows Packaging (`packaging/`)**:
   - `make_icon.py`, `win_entry.py`, `universal_clipboard.spec`, `file_version_info.txt`, `build_windows.ps1`, `assets/uclip.ico`
 - **Automated Tests (`tests/`)**:
-  - `test_crypto_and_storage.py`, `test_sync_engine.py`, `test_network_and_e2e.py`, `test_multiprocess_ipc.py`, `test_gui_v011.py`, `test_v02_networking_and_packaging.py`, `test_security_audit_v021.py`, `test_reliability_v022.py`, `test_background_tray_v023.py`, `test_multiformat_v030.py`, `test_physical_regressions_v031.py`, `test_file_transfers_v040.py`, `test_ui_v050.py`, `test_multidevice_v060.py`
+  - `test_crypto_and_storage.py`, `test_sync_engine.py`, `test_network_and_e2e.py`, `test_multiprocess_ipc.py`, `test_gui_v011.py`, `test_v02_networking_and_packaging.py`, `test_security_audit_v021.py`, `test_reliability_v022.py`, `test_background_tray_v023.py`, `test_multiformat_v030.py`, `test_physical_regressions_v031.py`, `test_file_transfers_v040.py`, `test_ui_v050.py`, `test_multidevice_v060.py`, `test_history_v070.py`
 - **Deliverable Documentation (`docs/`)**:
+  - [CLIPBOARD_HISTORY_USER_GUIDE.md](docs/CLIPBOARD_HISTORY_USER_GUIDE.md) — Search, pinning, snippets, collections, exclusions, encrypted vault, `Ctrl+Alt+V` picker & opt-in sync guide
   - [DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md) — Frontend framework evaluation, Design System tokens, component library, ViewModels & keyboard shortcuts
   - [FILE_TRANSFER_ARCHITECTURE.md](docs/FILE_TRANSFER_ARCHITECTURE.md) — `CF_HDROP` + `Preferred DropEffect` design, bounded streaming, AEAD priority scheduler, staging & threat mitigations
   - [CLIPBOARD_FORMATS_AND_COMPATIBILITY.md](docs/CLIPBOARD_FORMATS_AND_COMPATIBILITY.md) — Supported formats, PNG<->DIB & CF_HTML internals, delayed rendering notes & app compatibility matrix

@@ -213,3 +213,7 @@ class ClipboardAdapter(ABC):
             sequence_number=self.get_sequence_number(),
             detail="File selection publishing not implemented on this adapter",
         )
+
+    def get_source_app_name(self) -> str | None:
+        """Safely return executable basename (e.g. 'notepad.exe') if available, else None."""
+        return None

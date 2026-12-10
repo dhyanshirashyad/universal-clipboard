@@ -1,6 +1,6 @@
 # System Architecture
 
-Universal Clipboard v0.6 separates **OS clipboard integration**, **synchronization logic**, **cryptographic trust**, **multi-device TLS 1.3 mesh transport**, **LAN discovery**, **chunked file transfers**, and the **PySide6 user interface** behind explicit module boundaries. This structure directly implements the architectural vocabulary from **Part II.6**, the **Three Gates** model from **Part V**, and the V0.6 multi-device peer-mesh design.
+Universal Clipboard v0.7 separates **OS clipboard integration**, **synchronization logic**, **cryptographic trust**, **multi-device TLS 1.3 mesh transport**, **LAN discovery**, **chunked file transfers**, **encrypted persistent clipboard history**, and the **PySide6 user interface** behind explicit module boundaries. This structure directly implements the architectural vocabulary from **Part II.6**, the **Three Gates** model from **Part V**, V0.6 multi-device peer-mesh design, and V0.7 content management.
 
 ---
 
@@ -86,7 +86,8 @@ flowchart LR
 | `uclip.network.framing` | 4-byte big-endian length-prefixed JSON wire protocol with strict `2 MiB` ceiling. | No |
 | `uclip.network.transport` | TLS 1.3 TCP server/client, channel-bound Ed25519 auth, simultaneous-dial tie-breaking, heartbeats, exponential-backoff reconnect. | No |
 | `uclip.discovery.mdns` | `_uclip._tcp.local.` mDNS advertisement & browsing with graceful fallback when multicast is blocked. | Minor network variance |
-| `uclip.app.*` | `ApplicationController`, PySide6 `UniversalClipboardWindow` (`uclip.ui`), `WindowsSystemTray`, `SingleInstanceGuard`, and `cli`. | UI/Tray Win32 |
+| `uclip.history.*` | Encrypted SQLite WAL + CAS vault (`HistoryStore`, `HistoryCryptoVault`), stdlib PNG thumbnails, `HistoryManager` async worker, exclusions, retention & opt-in incremental LWW history sync. | No (uses `SecretStore`) |
+| `uclip.app.*` | `ApplicationController`, PySide6 `UniversalClipboardWindow` (`uclip.ui`), `WindowsSystemTray`, `Win32HotkeyListener` (`hotkey.py`), `SingleInstanceGuard`, and `cli`. | UI/Tray/Hotkey Win32 |
 | `uclip.files.*` | `FileTransferManager`, `StagingManager`, shared single-walk multi-peer `CF_HDROP` streaming & SHA-256 verification (`128 KiB` chunks). | Staging FS |
 
 ---
@@ -112,4 +113,13 @@ flowchart LR
 
 1. **Win32 Clipboard Thread (`uclip-win32-clipboard`)**: Runs a blocking `GetMessageW` pump for the invisible `HWND_MESSAGE` window so `WM_CLIPBOARDUPDATE` arrives instantaneously without polling.
 2. **Asyncio Networking Thread (`uclip-asyncio`)**: Runs `PeerTransportManager`, `FileTransferManager`, `MdnsDiscoveryService`, heartbeats, encryption/decryption, and `SyncEngine` state transitions cleanly on one single-threaded event loop (preventing socket race conditions).
-3. **UI Main Thread (PySide6 Qt 6)**: Owns Qt widgets exclusively via immutable `AppStatusSnapshot` -> `uclip.ui.viewmodels` projections and dispatches controller actions via `submit_coro`.
+3. **History Background Worker (`uclip-history-worker`) & Hotkey Pump (`uclip-win32-hotkey`)**: Serializes SQLite WAL + `ChaCha20-Poly1305` disk encryption off the sync and UI threads so live clipboard sync stays unaffected, while `Win32HotkeyListener` waits on a message-only window for `WM_HOTKEY`.
+4. **UI Main Thread (PySide6 Qt 6)**: Owns Qt widgets exclusively via immutable `AppStatusSnapshot` -> `uclip.ui.viewmodels` projections, virtualized `QAbstractListModel` views, and controller action dispatch via `submit_coro`.
+
+---
+
+## 6. Encrypted Clipboard History & Content Management Pipeline (V0.7.0)
+
+- **Privacy Gates First**: Capture evaluates `history_enabled`, `history_paused`, OS privacy exclusion formats, excluded source-app `.exe` names (`get_source_app_name`), excluded content categories, `LoopGuard` recall suppression (avoiding duplicates when copying an item back out of history), and `SharingPolicy.sensitive_reason` across plain text/HTML/RTF before writing any disk record.
+- **Encrypted Vault (`%LOCALAPPDATA%\UniversalClipboard\<profile>\history\`)**: `HistoryStore` stores AEAD-encrypted rows inside `history.db` + blinded 63-bit HMAC tokens inside `item_tokens` (`WITHOUT ROWID`), plus refcounted `.uclipenc` CAS blobs & thumbnails.
+- **Opt-In Sync Boundary**: Enabling `history_sync_enabled` replicates only newly copied items and metadata/deletion deltas (`hist_item`/`hist_meta`/`hist_delete`), preserves existing archive privacy on initial pairing, converges deterministically via `(meta_clock, updated_at_ms)` LWW, and never mutates the recipient's live Windows clipboard.

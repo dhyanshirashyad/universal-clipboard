@@ -14,6 +14,7 @@ from uclip.network import PeerConnectionState
 
 if TYPE_CHECKING:
     from uclip.app.controller import AppStatusSnapshot
+    from uclip.history.models import HistoryEntry
 
 
 PRIVACY_HEURISTIC_NOTE = (
@@ -244,7 +245,134 @@ class SettingsVM:
     cert_fingerprint_sha256: str
     secret_protection_level: str
     clipboard_backend_name: str
+    history_enabled: bool = True
+    history_paused: bool = False
+    history_sync_enabled: bool = False
+    history_encrypt_at_rest: bool = True
+    history_max_entries: int = 5000
+    history_max_storage_mib: int = 256
+    history_retention_days: int = 30
+    history_retention_days_images: int = 14
+    history_retention_days_files: int = 14
+    history_expire_pinned: bool = False
+    history_dedupe_mode: str = "promote"
+    history_excluded_apps_text: str = ""
+    history_excluded_types: tuple[str, ...] = ()
+    history_hotkey_enabled: bool = True
+    history_hotkey: str = "Ctrl+Alt+V"
+    history_direct_paste: bool = False
+    history_usage_text: str = "0 B"
+    history_total_count: int = 0
     privacy_limitation_note: str = PRIVACY_HEURISTIC_NOTE
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryItemVM:
+    item_id: str
+    title: str
+    type_label: str
+    content_type: str
+    availability_label: str
+    availability_tone: str
+    sync_label: str
+    source_summary: str
+    age_text: str
+    size_text: str
+    is_pinned: bool
+    is_favorite: bool
+    is_snippet: bool
+    has_thumbnail: bool
+    tags_text: str
+    collection_id: str
+
+
+_HISTORY_TYPE_LABELS: dict[str, str] = {
+    "plain_text": "Text",
+    "rich_text": "Rich Text",
+    "html": "HTML",
+    "link": "Link",
+    "image": "Image",
+    "file": "File",
+    "files": "Files",
+    "folder": "Folder",
+}
+
+
+def format_epoch_ms_relative(epoch_ms: int, now_ms: int | None = None) -> str:
+    now = int(time.time() * 1000) if now_ms is None else now_ms
+    delta_s = max(0, (now - int(epoch_ms)) // 1000)
+    if delta_s < 10:
+        return "Just now"
+    if delta_s < 60:
+        return f"{delta_s}s ago"
+    mins = delta_s // 60
+    if mins < 60:
+        return f"{mins}m ago"
+    hours = mins // 60
+    if hours < 24:
+        return f"{hours}h ago"
+    days = hours // 24
+    return f"{days}d ago"
+
+
+def build_history_item_vm(entry: HistoryEntry, now_ms: int | None = None) -> HistoryItemVM:
+    type_val = entry.content_type.value if hasattr(entry.content_type, "value") else str(entry.content_type)
+    avail_val = entry.availability.value if hasattr(entry.availability, "value") else str(entry.availability)
+    sync_val = entry.sync_state.value if hasattr(entry.sync_state, "value") else str(entry.sync_state)
+
+    if avail_val == "available":
+        avail_label, avail_tone = ("Available", "success")
+    elif avail_val == "unavailable_files":
+        avail_label, avail_tone = ("Files Missing", "warning")
+    elif avail_val == "metadata_only":
+        avail_label, avail_tone = ("Metadata Only", "neutral")
+    else:
+        avail_label, avail_tone = ("Expired", "danger")
+
+    if sync_val == "synced":
+        sync_label = "Synced"
+    elif sync_val == "remote":
+        sync_label = "From Peer"
+    elif sync_val == "pending_sync":
+        sync_label = "Syncing"
+    else:
+        sync_label = "Local"
+
+    parts: list[str] = []
+    if entry.origin_device_name:
+        parts.append(entry.origin_device_name)
+    if entry.source_app:
+        parts.append(entry.source_app)
+    if entry.domain:
+        parts.append(entry.domain)
+    source_summary = " · ".join(parts) if parts else "This device"
+
+    if type_val == "image" and entry.image_width and entry.image_height:
+        size_text = f"{entry.image_width}x{entry.image_height} · {format_bytes(entry.byte_length)}"
+    elif type_val in ("file", "files", "folder"):
+        count = len(entry.file_paths) or len(entry.file_names)
+        size_text = f"{count} item(s)"
+    else:
+        size_text = format_bytes(entry.byte_length)
+
+    return HistoryItemVM(
+        item_id=entry.item_id,
+        title=entry.display_title(),
+        type_label=_HISTORY_TYPE_LABELS.get(type_val, type_val),
+        content_type=type_val,
+        availability_label=avail_label,
+        availability_tone=avail_tone,
+        sync_label=sync_label,
+        source_summary=source_summary,
+        age_text=format_epoch_ms_relative(entry.updated_at_ms, now_ms),
+        size_text=size_text,
+        is_pinned=entry.is_pinned,
+        is_favorite=entry.is_favorite,
+        is_snippet=entry.is_snippet,
+        has_thumbnail=bool(entry.thumbnail_sha256),
+        tags_text=" ".join(f"#{t}" for t in entry.tags),
+        collection_id=entry.collection_id,
+    )
 
 
 def build_dashboard_vm(snap: AppStatusSnapshot) -> DashboardVM:
@@ -636,6 +764,9 @@ def build_transfer_vms(snap: AppStatusSnapshot) -> list[TransferItemVM]:
 
 def build_settings_vm(snap: AppStatusSnapshot, saved_theme: str) -> SettingsVM:
     caps = snap.capabilities
+    stats = getattr(snap, "history_stats", None)
+    hist_bytes = stats.total_bytes if stats is not None else 0
+    hist_count = stats.total_items if stats is not None else 0
     return SettingsVM(
         sync_enabled=snap.sync_enabled,
         send_enabled=snap.send_enabled,
@@ -658,4 +789,22 @@ def build_settings_vm(snap: AppStatusSnapshot, saved_theme: str) -> SettingsVM:
         cert_fingerprint_sha256=snap.cert_fingerprint_sha256,
         secret_protection_level=snap.secret_protection_level,
         clipboard_backend_name=caps.backend_name,
+        history_enabled=getattr(snap, "history_enabled", True),
+        history_paused=getattr(snap, "history_paused", False),
+        history_sync_enabled=getattr(snap, "history_sync_enabled", False),
+        history_encrypt_at_rest=getattr(snap, "history_encrypt_at_rest", True),
+        history_max_entries=getattr(snap, "history_max_entries", 5000),
+        history_max_storage_mib=max(8, int(round(getattr(snap, "history_max_storage_bytes", 268_435_456) / (1024 * 1024)))),
+        history_retention_days=getattr(snap, "history_retention_days", 30),
+        history_retention_days_images=getattr(snap, "history_retention_days_images", 14),
+        history_retention_days_files=getattr(snap, "history_retention_days_files", 14),
+        history_expire_pinned=getattr(snap, "history_expire_pinned", False),
+        history_dedupe_mode=getattr(snap, "history_dedupe_mode", "promote"),
+        history_excluded_apps_text=", ".join(getattr(snap, "history_excluded_apps", ()) or ()),
+        history_excluded_types=tuple(getattr(snap, "history_excluded_types", ()) or ()),
+        history_hotkey_enabled=getattr(snap, "history_hotkey_enabled", True),
+        history_hotkey=getattr(snap, "history_hotkey", "Ctrl+Alt+V"),
+        history_direct_paste=getattr(snap, "history_direct_paste", False),
+        history_usage_text=f"{format_bytes(hist_bytes)} ({hist_count} items)",
+        history_total_count=hist_count,
     )

@@ -188,6 +188,13 @@ def validate_rtf(raw_rtf: bytes, *, max_bytes: int) -> bytes:
     return cleaned
 
 
+def html_fragment_to_plain_text(html_payload: str) -> str:
+    """Safely extract plain visible text from an HTML or CF_HTML string (never executes scripts)."""
+    m = _RE_FRAGMENT_MARKERS.search(html_payload)
+    frag = m.group(1) if m else html_payload
+    return " ".join(html.unescape(_RE_TAGS.sub(" ", frag)).split())
+
+
 def extract_policy_inspection_text(
     *,
     plain_text: str | None = None,
@@ -201,10 +208,8 @@ def extract_policy_inspection_text(
     if cf_html_bytes:
         try:
             body = extract_html_payload(cf_html_bytes)
-            m = _RE_FRAGMENT_MARKERS.search(body)
-            frag = m.group(1) if m else body
-            stripped = html.unescape(_RE_TAGS.sub(" ", frag))
-            if stripped.strip():
+            stripped = html_fragment_to_plain_text(body)
+            if stripped:
                 parts.append(stripped)
         except Exception:
             pass

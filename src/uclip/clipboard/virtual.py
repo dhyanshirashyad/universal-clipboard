@@ -40,6 +40,16 @@ class VirtualClipboardAdapter(ClipboardAdapter):
         self._busy_failures_remaining = 0
         self._on_change: ClipboardChangeCallback | None = None
         self._running = False
+        self._source_app: str | None = None
+
+    def set_source_app(self, app_name: str | None) -> None:
+        """Set simulated foreground source executable name for exclusion/history testing."""
+        with self._lock:
+            self._source_app = app_name.strip() if app_name else None
+
+    def get_source_app_name(self) -> str | None:
+        with self._lock:
+            return self._source_app
 
     def capabilities(self) -> AdapterCapabilities:
         return AdapterCapabilities(
@@ -99,10 +109,13 @@ class VirtualClipboardAdapter(ClipboardAdapter):
         *,
         preferred_drop_effect: int = DROPEFFECT_COPY,
         sensitive_excluded: bool = False,
+        source_app: str | None = None,
     ) -> int:
         """Simulate a user pressing Ctrl+C (or Ctrl+X) on files/folders in Explorer."""
         clean = tuple(str(p) for p in paths if str(p))
         with self._lock:
+            if source_app is not None:
+                self._source_app = source_app
             self._seq += 1
             self._text = None
             self._representations = ()
@@ -116,10 +129,18 @@ class VirtualClipboardAdapter(ClipboardAdapter):
             cb(seq)
         return seq
 
-    def set_local_text(self, text: str, *, sensitive_excluded: bool = False) -> int:
+    def set_local_text(
+        self,
+        text: str,
+        *,
+        sensitive_excluded: bool = False,
+        source_app: str | None = None,
+    ) -> int:
         """Simulate a user pressing Ctrl+C on plain text inside this isolated peer."""
         rep = ClipboardRepresentation(format_id=ClipboardFormatKind.PLAIN_TEXT.value, data=text.encode("utf-8"))
         with self._lock:
+            if source_app is not None:
+                self._source_app = source_app
             self._seq += 1
             self._text = text
             self._representations = (rep,)
@@ -137,6 +158,7 @@ class VirtualClipboardAdapter(ClipboardAdapter):
         representations: tuple[ClipboardRepresentation, ...],
         *,
         sensitive_excluded: bool = False,
+        source_app: str | None = None,
     ) -> int:
         """Simulate copying a rich multi-format or image item inside this isolated peer."""
         plain: str | None = None
@@ -145,6 +167,8 @@ class VirtualClipboardAdapter(ClipboardAdapter):
                 plain = rep.data.decode("utf-8", errors="replace")
                 break
         with self._lock:
+            if source_app is not None:
+                self._source_app = source_app
             self._seq += 1
             self._text = plain
             self._representations = tuple(representations)

@@ -29,6 +29,14 @@ from uclip.discovery import (
     list_local_ipv4_interfaces,
 )
 from uclip.files import FileTransferManager, TransferProgress
+from uclip.history import (
+    HistoryCollection,
+    HistoryEntry,
+    HistoryManager,
+    HistorySearchQuery,
+    HistoryStats,
+    HistoryStore,
+)
 from uclip.logging_setup import TraceEntry, TraceRingBuffer, configure_logging
 from uclip.network import PeerConnectionState, PeerConnectionStatus, PeerSessionInfo, PeerTransportManager
 from uclip.storage import (
@@ -91,6 +99,24 @@ class AppStatusSnapshot:
     blocked_peers: list[BlockedPeer] = None  # type: ignore[assignment]
     wire_cache_saves: int = 0
     blocked_rejections: int = 0
+    history_enabled: bool = True
+    history_paused: bool = False
+    history_sync_enabled: bool = False
+    history_encrypt_at_rest: bool = True
+    history_max_entries: int = 5000
+    history_max_storage_bytes: int = 268_435_456
+    history_retention_days: int = 30
+    history_retention_days_images: int = 14
+    history_retention_days_files: int = 14
+    history_expire_pinned: bool = False
+    history_dedupe_mode: str = "promote"
+    history_excluded_apps: tuple[str, ...] = ()
+    history_excluded_types: tuple[str, ...] = ()
+    history_hotkey_enabled: bool = True
+    history_hotkey: str = "Ctrl+Alt+V"
+    history_direct_paste: bool = False
+    history_stats: HistoryStats | None = None
+    history_collections: list[HistoryCollection] | None = None
 
 
 class ApplicationController:
@@ -154,9 +180,26 @@ class ApplicationController:
             get_lamport_clock=lambda: self.sync_engine.lamport_clock,
             on_peer_sync_ready=self._on_peer_sync_ready,
             on_file_message=self._handle_file_message,
+            on_history_message=self._handle_history_message,
             on_peer_session_closed=self._handle_peer_session_closed,
             local_is_simulated=local_is_sim,
             local_platform_family=caps.platform_family,
+        )
+        self.history_store = HistoryStore(
+            history_dir=config.data_dir / "history",
+            secret_store=self.secret_store,
+            encrypt_at_rest=config.history_encrypt_at_rest,
+            logger=self.logger,
+        )
+        self.history_manager = HistoryManager(
+            config=config,
+            store=self.history_store,
+            local_device_id=self.identity.device_id,
+            local_device_name=config.device_name,
+            policy=self.sync_engine.policy,
+            logger=self.logger,
+            on_change=self._notify_ui,
+            on_sync_publish=self._publish_history_sync,
         )
         self.file_manager = FileTransferManager(
             local_device_id=self.identity.device_id,
@@ -167,6 +210,7 @@ class ApplicationController:
             send_file_chunk=self.transport.send_file_chunk,
             get_eligible_file_peers=self.transport.eligible_file_peers,
             on_files_staged=self._on_files_staged_locally,
+            on_history_files=self._on_remote_history_files,
             on_state_change=self._notify_ui,
         )
         self.sync_engine.set_has_eligible_peers_callback(
@@ -231,6 +275,13 @@ class ApplicationController:
             "notifications_enabled",
             "file_sync_enabled",
             "auto_accept_files",
+            "history_enabled",
+            "history_paused",
+            "history_sync_enabled",
+            "history_encrypt_at_rest",
+            "history_expire_pinned",
+            "history_hotkey_enabled",
+            "history_direct_paste",
         ):
             if attr in saved:
                 setattr(self.config, attr, bool(saved[attr]))
@@ -239,6 +290,23 @@ class ApplicationController:
             if val >= 1_048_576:
                 self.config.max_file_transfer_bytes = val
                 self.config.max_auto_accept_file_bytes = val
+        for int_attr in (
+            "history_max_entries",
+            "history_max_storage_bytes",
+            "history_retention_days",
+            "history_retention_days_images",
+            "history_retention_days_files",
+        ):
+            if int_attr in saved:
+                setattr(self.config, int_attr, int(saved[int_attr]))
+        if "history_dedupe_mode" in saved and saved["history_dedupe_mode"] in ("promote", "skip", "allow"):
+            self.config.history_dedupe_mode = str(saved["history_dedupe_mode"])
+        if "history_excluded_apps" in saved:
+            self.config.history_excluded_apps = tuple(saved["history_excluded_apps"])
+        if "history_excluded_types" in saved:
+            self.config.history_excluded_types = tuple(saved["history_excluded_types"])
+        if "history_hotkey" in saved:
+            self.config.history_hotkey = str(saved["history_hotkey"])
 
     def _persist_settings(self) -> None:
         self.settings_store.save(
@@ -258,6 +326,22 @@ class ApplicationController:
                 "auto_accept_files": self.config.auto_accept_files,
                 "max_file_transfer_bytes": self.config.max_file_transfer_bytes,
                 "theme": self._saved_theme,
+                "history_enabled": self.config.history_enabled,
+                "history_paused": self.config.history_paused,
+                "history_sync_enabled": self.config.history_sync_enabled,
+                "history_encrypt_at_rest": self.config.history_encrypt_at_rest,
+                "history_max_entries": self.config.history_max_entries,
+                "history_max_storage_bytes": self.config.history_max_storage_bytes,
+                "history_retention_days": self.config.history_retention_days,
+                "history_retention_days_images": self.config.history_retention_days_images,
+                "history_retention_days_files": self.config.history_retention_days_files,
+                "history_expire_pinned": self.config.history_expire_pinned,
+                "history_dedupe_mode": self.config.history_dedupe_mode,
+                "history_excluded_apps": self.config.history_excluded_apps,
+                "history_excluded_types": self.config.history_excluded_types,
+                "history_hotkey_enabled": self.config.history_hotkey_enabled,
+                "history_hotkey": self.config.history_hotkey,
+                "history_direct_paste": self.config.history_direct_paste,
             }
         )
 
@@ -501,6 +585,67 @@ class ApplicationController:
     def _handle_peer_revoked(self, peer_device_id: str) -> None:
         self.sync_engine.purge_peer_state(peer_device_id)
         self.file_manager.cancel_for_peer(peer_device_id, reason="Device trust revoked")
+        self.history_store.purge_remote_items_from_peer(peer_device_id)
+
+    def _publish_history_sync(self, msg_type: str, payload: dict[str, object]) -> None:
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(self.transport.broadcast_history_message, msg_type, payload)
+
+    def _handle_history_message(self, peer: PairedPeer, msg_type: str, payload: dict[str, object]) -> None:
+        self.history_manager.handle_remote_sync_message(
+            peer_device_id=peer.device_id,
+            msg_type=msg_type,
+            payload=payload,
+        )
+
+    def _on_history_bundle(
+        self,
+        representations,
+        origin_device_id: str,
+        origin_device_name: str,
+        source_app: str,
+        is_remote: bool,
+    ) -> None:
+        self.history_manager.record_bundle_async(
+            representations=representations,
+            origin_device_id=origin_device_id,
+            origin_device_name=origin_device_name,
+            source_app=source_app,
+            is_remote=is_remote,
+        )
+
+    def _on_local_history_files(
+        self,
+        paths: tuple[str, ...],
+        origin_device_id: str,
+        origin_device_name: str,
+        source_app: str,
+    ) -> None:
+        self.history_manager.record_file_selection_async(
+            paths=paths,
+            origin_device_id=origin_device_id,
+            origin_device_name=origin_device_name,
+            source_app=source_app,
+            is_remote=False,
+        )
+
+    def _on_remote_history_files(
+        self,
+        staged_paths: tuple[str, ...],
+        peer_device_id: str,
+        peer_device_name: str,
+        total_bytes: int,
+    ) -> None:
+        self.history_manager.record_file_selection_async(
+            paths=staged_paths,
+            origin_device_id=peer_device_id,
+            origin_device_name=peer_device_name,
+            source_app="",
+            is_remote=True,
+            total_bytes=total_bytes,
+            transfer_state="completed",
+        )
 
     def _handle_peer_session_closed(self, peer_device_id: str) -> None:
         self.file_manager.cancel_for_peer(peer_device_id, reason="Peer disconnected")
@@ -582,7 +727,7 @@ class ApplicationController:
         # Recover if another Windows app, shell notification, or ClipSvc transiently held OpenClipboard()
         # or if EmptyClipboard()->SetClipboardData() extended past initial 25ms settle window.
         last_status = self.sync_engine.last_local_read_status
-        max_retries = 8 if last_status == ClipboardReadStatus.BUSY_LOCKED else (3 if last_status == ClipboardReadStatus.EMPTY else 0)
+        max_retries = 20 if last_status == ClipboardReadStatus.BUSY_LOCKED else (4 if last_status == ClipboardReadStatus.EMPTY else 0)
         if (
             self._started
             and self._pending_clipboard_seq is None
@@ -601,10 +746,13 @@ class ApplicationController:
         if self._started:
             return self.transport.bound_port
         self._loop = asyncio.get_running_loop()
+        self.history_manager.start()
         self.file_manager.bind_loop(self._loop)
         self.sync_engine.set_callbacks(
             on_outgoing_event=self._on_outgoing_event,
             on_local_file_selection=self._on_local_file_selection,
+            on_history_bundle=self._on_history_bundle,
+            on_history_files=self._on_local_history_files,
             on_state_change=self._notify_ui,
         )
         self.sync_engine.establish_clipboard_baseline()
@@ -651,6 +799,8 @@ class ApplicationController:
         self.file_manager.bind_loop(None)
         await self.discovery.stop()
         await self.transport.stop()
+        self.history_manager.stop()
+        self.history_store.close()
         self.sync_engine.clear_inbox()
         self._notify_ui()
 
@@ -969,6 +1119,139 @@ class ApplicationController:
         self._notify_ui()
         return cnt
 
+    # ── V0.7 Persistent Clipboard History API ──
+    def search_history(self, query: HistorySearchQuery | None = None) -> list[HistoryEntry]:
+        return self.history_manager.search(query)
+
+    def get_history_entry(self, item_id: str) -> HistoryEntry | None:
+        return self.history_manager.get_entry(item_id)
+
+    def read_history_thumbnail(self, thumbnail_sha256: str) -> bytes | None:
+        return self.history_store.read_thumbnail_bytes(thumbnail_sha256)
+
+    def extract_history_plain_text(self, item_id: str) -> str:
+        return self.history_store.extract_plain_text(item_id)
+
+    def copy_history_item_sync(self, item_id: str, *, plain_only: bool = False) -> tuple[bool, str]:
+        ok, msg, reps, file_paths, _sha = self.history_manager.load_recall_payload(item_id, plain_only=plain_only)
+        if not ok:
+            return False, msg
+        if file_paths:
+            res = self.clipboard.write_file_selection(file_paths)
+            return res.success, (msg if res.success else res.detail)
+        if reps:
+            res = self.clipboard.write_bundle(reps)
+            return res.success, (msg if res.success else res.detail)
+        return False, "No clipboard payload to apply"
+
+    def create_history_snippet(
+        self,
+        title: str,
+        text: str,
+        *,
+        tags: tuple[str, ...] = (),
+        collection_id: str = "",
+        pinned: bool = True,
+    ) -> HistoryEntry:
+        return self.history_manager.create_snippet(
+            title,
+            text,
+            tags=tags,
+            collection_id=collection_id,
+            pinned=pinned,
+        )
+
+    def update_history_metadata(
+        self,
+        item_id: str,
+        *,
+        custom_title: str | None = None,
+        is_pinned: bool | None = None,
+        is_favorite: bool | None = None,
+        is_snippet: bool | None = None,
+        tags: tuple[str, ...] | None = None,
+        collection_id: str | None = None,
+    ) -> HistoryEntry | None:
+        return self.history_manager.update_item_metadata(
+            item_id,
+            custom_title=custom_title,
+            is_pinned=is_pinned,
+            is_favorite=is_favorite,
+            is_snippet=is_snippet,
+            tags=tags,
+            collection_id=collection_id,
+        )
+
+    def delete_history_items(self, item_ids: list[str] | tuple[str, ...]) -> int:
+        return self.history_manager.delete_items(item_ids)
+
+    def clear_history_category(self, category: str, *, keep_pinned: bool = True) -> int:
+        return self.history_manager.clear_category(category, keep_pinned=keep_pinned)
+
+    def clear_all_history(self, *, keep_pinned: bool = False) -> int:
+        return self.history_manager.clear_all(keep_pinned=keep_pinned)
+
+    def list_history_collections(self) -> list[HistoryCollection]:
+        return self.history_manager.list_collections()
+
+    def create_history_collection(self, name: str, *, color_token: str = "accent") -> HistoryCollection:
+        return self.history_manager.create_collection(name, color_token=color_token)
+
+    def delete_history_collection(self, collection_id: str) -> bool:
+        return self.history_manager.delete_collection(collection_id)
+
+    def set_history_flags(
+        self,
+        *,
+        history_enabled: bool | None = None,
+        history_paused: bool | None = None,
+        history_sync_enabled: bool | None = None,
+        history_max_entries: int | None = None,
+        history_max_storage_bytes: int | None = None,
+        history_retention_days: int | None = None,
+        history_retention_days_images: int | None = None,
+        history_retention_days_files: int | None = None,
+        history_expire_pinned: bool | None = None,
+        history_dedupe_mode: str | None = None,
+        history_excluded_apps: tuple[str, ...] | None = None,
+        history_excluded_types: tuple[str, ...] | None = None,
+        history_hotkey_enabled: bool | None = None,
+        history_hotkey: str | None = None,
+        history_direct_paste: bool | None = None,
+    ) -> None:
+        if history_enabled is not None:
+            self.config.history_enabled = history_enabled
+        if history_paused is not None:
+            self.config.history_paused = history_paused
+        if history_sync_enabled is not None:
+            self.config.history_sync_enabled = history_sync_enabled
+        if history_max_entries is not None and 10 <= history_max_entries <= 100_000:
+            self.config.history_max_entries = history_max_entries
+        if history_max_storage_bytes is not None and history_max_storage_bytes >= 1_048_576:
+            self.config.history_max_storage_bytes = history_max_storage_bytes
+        if history_retention_days is not None and history_retention_days >= 0:
+            self.config.history_retention_days = history_retention_days
+        if history_retention_days_images is not None and history_retention_days_images >= 0:
+            self.config.history_retention_days_images = history_retention_days_images
+        if history_retention_days_files is not None and history_retention_days_files >= 0:
+            self.config.history_retention_days_files = history_retention_days_files
+        if history_expire_pinned is not None:
+            self.config.history_expire_pinned = history_expire_pinned
+        if history_dedupe_mode in ("promote", "skip", "allow"):
+            self.config.history_dedupe_mode = history_dedupe_mode
+        if history_excluded_apps is not None:
+            self.config.history_excluded_apps = tuple(a.strip() for a in history_excluded_apps if a.strip())[:128]
+        if history_excluded_types is not None:
+            self.config.history_excluded_types = tuple(t.strip() for t in history_excluded_types if t.strip())[:32]
+        if history_hotkey_enabled is not None:
+            self.config.history_hotkey_enabled = history_hotkey_enabled
+        if history_hotkey is not None and history_hotkey.strip():
+            self.config.history_hotkey = history_hotkey.strip()[:40]
+        if history_direct_paste is not None:
+            self.config.history_direct_paste = history_direct_paste
+        self._persist_settings()
+        self._notify_ui()
+
     def trace_entries(self) -> list[TraceEntry]:
         return self.trace_buffer.snapshot()
 
@@ -1023,4 +1306,22 @@ class ApplicationController:
             blocked_peers=self.trust_store.list_blocked(),
             wire_cache_saves=self.transport.wire_cache_saves,
             blocked_rejections=self.transport.blocked_rejections,
+            history_enabled=self.config.history_enabled,
+            history_paused=self.config.history_paused,
+            history_sync_enabled=self.config.history_sync_enabled,
+            history_encrypt_at_rest=self.config.history_encrypt_at_rest,
+            history_max_entries=self.config.history_max_entries,
+            history_max_storage_bytes=self.config.history_max_storage_bytes,
+            history_retention_days=self.config.history_retention_days,
+            history_retention_days_images=self.config.history_retention_days_images,
+            history_retention_days_files=self.config.history_retention_days_files,
+            history_expire_pinned=self.config.history_expire_pinned,
+            history_dedupe_mode=self.config.history_dedupe_mode,
+            history_excluded_apps=self.config.history_excluded_apps,
+            history_excluded_types=self.config.history_excluded_types,
+            history_hotkey_enabled=self.config.history_hotkey_enabled,
+            history_hotkey=self.config.history_hotkey,
+            history_direct_paste=self.config.history_direct_paste,
+            history_stats=self.history_manager.stats(),
+            history_collections=self.history_manager.list_collections(),
         )

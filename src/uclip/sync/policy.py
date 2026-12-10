@@ -70,6 +70,16 @@ class SharingPolicy:
     def __init__(self, config: AppConfig) -> None:
         self._config = config
 
+    @staticmethod
+    def sensitive_reason(text: str) -> str | None:
+        """Return heuristic sensitive-pattern label if text matches a recognizable secret."""
+        if not text:
+            return None
+        for label, pattern in _SENSITIVE_PATTERNS:
+            if pattern.search(text):
+                return f"sensitive_heuristic:{label}"
+        return None
+
     def evaluate_outgoing(self, text: str) -> PolicyDecision:
         if not self._config.sync_enabled:
             return PolicyDecision(False, "sync_paused")
@@ -84,9 +94,9 @@ class SharingPolicy:
                 f"exceeds_max_text_bytes ({byte_len} > {self._config.max_text_bytes})",
             )
         if self._config.sensitive_pattern_filter:
-            for label, pattern in _SENSITIVE_PATTERNS:
-                if pattern.search(text):
-                    return PolicyDecision(False, f"sensitive_heuristic:{label}")
+            reason = self.sensitive_reason(text)
+            if reason is not None:
+                return PolicyDecision(False, reason)
         return PolicyDecision(True, "ok")
 
     def evaluate_outgoing_bundle(self, bundle: ClipboardBundleReadResult) -> PolicyDecision:
@@ -135,9 +145,9 @@ class SharingPolicy:
                 rtf_bytes=rtf_b,
             )
             if inspectable:
-                for label, pattern in _SENSITIVE_PATTERNS:
-                    if pattern.search(inspectable):
-                        return PolicyDecision(False, f"sensitive_heuristic:{label}")
+                reason = self.sensitive_reason(inspectable)
+                if reason is not None:
+                    return PolicyDecision(False, reason)
         return PolicyDecision(True, "ok")
 
     def evaluate_incoming(

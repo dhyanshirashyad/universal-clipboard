@@ -90,6 +90,8 @@ class SyncEngine:
         self._has_eligible_peers: Callable[[], bool] | None = has_eligible_peers
         self._on_outgoing_event: Callable[[ClipboardEvent], None] | None = None
         self._on_local_file_selection: Callable[[tuple[str, ...]], None] | None = None
+        self._on_history_bundle: Callable[[tuple[ClipboardRepresentation, ...], str, str, str, bool], None] | None = None
+        self._on_history_files: Callable[[tuple[str, ...], str, str, str], None] | None = None
         self._on_state_change: Callable[[], None] | None = None
 
     def set_has_eligible_peers_callback(self, callback: Callable[[], bool] | None) -> None:
@@ -133,11 +135,37 @@ class SyncEngine:
         *,
         on_outgoing_event: Callable[[ClipboardEvent], None] | None = None,
         on_local_file_selection: Callable[[tuple[str, ...]], None] | None = None,
+        on_history_bundle: Callable[[tuple[ClipboardRepresentation, ...], str, str, str, bool], None] | None = None,
+        on_history_files: Callable[[tuple[str, ...], str, str, str], None] | None = None,
         on_state_change: Callable[[], None] | None = None,
     ) -> None:
         self._on_outgoing_event = on_outgoing_event
         self._on_local_file_selection = on_local_file_selection
+        if on_history_bundle is not None:
+            self._on_history_bundle = on_history_bundle
+        if on_history_files is not None:
+            self._on_history_files = on_history_files
         self._on_state_change = on_state_change
+
+    def _emit_history_bundle(
+        self,
+        representations: tuple[ClipboardRepresentation, ...],
+        origin_device_id: str,
+        origin_device_name: str,
+        source_app: str,
+        is_remote: bool,
+    ) -> None:
+        if self._on_history_bundle is not None:
+            try:
+                self._on_history_bundle(
+                    representations,
+                    origin_device_id,
+                    origin_device_name,
+                    source_app,
+                    is_remote,
+                )
+            except Exception:
+                pass
 
     def _notify_state_change(self) -> None:
         cb = self._on_state_change
@@ -293,6 +321,16 @@ class SyncEngine:
                     extra={"stage": "policy"},
                 )
                 return None
+
+        # Record safe local copy in encrypted history even while offline (never queued for replay).
+        source_app = self.clipboard.get_source_app_name() or ""
+        self._emit_history_bundle(
+            bundle.representations,
+            self.device_id,
+            self.device_name,
+            source_app,
+            False,
+        )
 
         # When disconnected (zero eligible online peers), record as local baseline & do NOT emit/queue
         # automatic background copies. Explicit manual triggers (`bypass_offline_gate=True`) still
@@ -605,6 +643,14 @@ class SyncEngine:
                 )
             )
 
+        if write_ok:
+            self._emit_history_bundle(
+                event.effective_representations(),
+                event.origin_device_id,
+                event.origin_device_name,
+                "",
+                True,
+            )
         receipt = SyncReceipt(
             event_id=event.event_id,
             responder_device_id=self.device_id,
@@ -763,6 +809,13 @@ class SyncEngine:
             ):
                 self.stats.suppressed_policy += 1
                 return None
+
+        source_app = self.clipboard.get_source_app_name() or ""
+        if self._on_history_files is not None:
+            try:
+                self._on_history_files(fsel.paths, self.device_id, self.device_name, source_app)
+            except Exception:
+                pass
 
         offline_now = self._has_eligible_peers is not None and not self._has_eligible_peers()
         if offline_now and not bypass_offline_gate:
