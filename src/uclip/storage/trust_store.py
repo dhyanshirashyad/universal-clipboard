@@ -9,7 +9,7 @@ are not persisted in plaintext.
 from __future__ import annotations
 
 import base64
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -155,12 +155,12 @@ class TrustedPeerStore:
 
     def list_peers(self) -> list[PairedPeer]:
         with self._lock:
-            return [PairedPeer(**asdict(p)) for p in self._peers.values()]
+            return [replace(p) for p in self._peers.values()]
 
     def get(self, device_id: str) -> PairedPeer | None:
         with self._lock:
             peer = self._peers.get(device_id)
-            return PairedPeer(**asdict(peer)) if peer is not None else None
+            return replace(peer) if peer is not None else None
 
     def is_trusted_cert(self, device_id: str, cert_fingerprint_sha256: str) -> bool:
         with self._lock:
@@ -185,7 +185,7 @@ class TrustedPeerStore:
             if len(raw_pub) != 32 or len(raw_secret) != 32 or hashlib.sha256(raw_pub).hexdigest() != peer.device_id:
                 raise TrustStoreError("Refusing to store peer whose device_id does not match Ed25519 key")
             existing = self._peers.get(peer.device_id)
-            record = PairedPeer(**asdict(peer))
+            record = replace(peer)
             refreshed = existing is not None
             if existing is not None:
                 same_identity = (

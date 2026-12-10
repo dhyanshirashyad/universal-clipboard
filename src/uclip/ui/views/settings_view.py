@@ -32,6 +32,7 @@ class SettingsView(QWidget):
         self._switches: list[ToggleSwitch] = []
         self._current_fingerprint = ""
         self._current_theme = "system"
+        self._last_render_key: object = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -530,6 +531,10 @@ class SettingsView(QWidget):
         self._sync_theme_buttons()
 
     def update_settings(self, vm: SettingsVM) -> None:
+        render_key = (vm, self.inp_hotkey.hasFocus(), self.inp_excluded_apps.hasFocus())
+        if render_key == self._last_render_key:
+            return
+        self._last_render_key = render_key
         self._updating_ui = True
         try:
             self._current_theme = vm.saved_theme

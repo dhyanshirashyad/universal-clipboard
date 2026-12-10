@@ -13,6 +13,7 @@ import logging
 import secrets
 import socket
 import ssl
+import struct
 import sys
 import time
 from typing import Any, Awaitable, Callable
@@ -27,7 +28,15 @@ from uclip.config import AppConfig
 from uclip.crypto.e2ee import CipherError, EncryptedEnvelope, SessionCipher
 from uclip.crypto.identity import DeviceIdentity, extract_ed25519_pub_from_cert_der
 from uclip.crypto.pairing import PairingError, PairingManager
-from uclip.network.framing import FrameError, read_frame, write_frame
+from uclip.network.framing import (
+    BINARY_TYPE_TO_MSG_CODE,
+    FrameError,
+    read_frame,
+    write_binary_frame,
+    write_frame,
+)
+
+_BIN_META_LEN = struct.Struct(">I")
 from uclip.network.state_machine import (
     PeerConnectionState,
     PeerConnectionStateTracker,
@@ -121,7 +130,7 @@ class PeerSessionInfo:
     is_degraded: bool = False
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _PreparedWireEvent:
     """Shared serialized & optionally zlib-compressed wire representation for 1-to-N fanout."""
 
@@ -130,10 +139,17 @@ class _PreparedWireEvent:
     single_frame: bool
     total_wire_bytes: int
     wire_sha256: str
-    chunks_b64: tuple[str, ...]
+    raw_json: bytes = b""
+    raw_chunks: tuple[bytes, ...] = ()
+    chunks_b64: tuple[str, ...] = ()
+
+    def get_chunks_b64(self) -> tuple[str, ...]:
+        if not self.chunks_b64 and self.raw_chunks:
+            self.chunks_b64 = tuple(base64.b64encode(c).decode("ascii") for c in self.raw_chunks)
+        return self.chunks_b64
 
 
-def _prepare_wire_event(item: ClipboardEvent, config: AppConfig) -> _PreparedWireEvent:
+def _prepare_wire_event(item: ClipboardEvent, config: AppConfig, *, need_b64: bool = False) -> _PreparedWireEvent:
     payload_dict = item.to_payload_dict(enable_compression=config.enable_compression)
     raw_json = json.dumps(payload_dict, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     chunk_size = max(1024, config.chunk_size_bytes)
@@ -145,21 +161,20 @@ def _prepare_wire_event(item: ClipboardEvent, config: AppConfig) -> _PreparedWir
             single_frame=True,
             total_wire_bytes=len(raw_json),
             wire_sha256="",
-            chunks_b64=(),
+            raw_json=raw_json,
         )
     wire_sha = hashlib.sha256(raw_json).hexdigest()
     total_chunks = (len(raw_json) + chunk_size - 1) // chunk_size
-    chunks = tuple(
-        base64.b64encode(raw_json[idx * chunk_size : (idx + 1) * chunk_size]).decode("ascii")
-        for idx in range(total_chunks)
-    )
+    raw_chunks = tuple(raw_json[idx * chunk_size : (idx + 1) * chunk_size] for idx in range(total_chunks))
+    chunks_b64 = tuple(base64.b64encode(c).decode("ascii") for c in raw_chunks) if need_b64 else ()
     return _PreparedWireEvent(
         event=item,
         payload_dict=None,
         single_frame=False,
         total_wire_bytes=len(raw_json),
         wire_sha256=wire_sha,
-        chunks_b64=chunks,
+        raw_chunks=raw_chunks,
+        chunks_b64=chunks_b64,
     )
 
 
@@ -196,6 +211,7 @@ class ActivePeerSession:
         on_file_message: Callable[[PairedPeer, str, dict[str, Any]], Awaitable[None]] | None = None,
         on_history_message: Callable[[PairedPeer, str, dict[str, Any]], None] | None = None,
         on_health_changed: Callable[["ActivePeerSession"], None] | None = None,
+        peer_features: frozenset[str] = frozenset(),
     ) -> None:
         self.peer = peer
         self.cipher = cipher
@@ -206,6 +222,8 @@ class ActivePeerSession:
         self.remote_port = remote_port
         self.config = config
         self.logger = logger
+        self.peer_features = peer_features
+        self._supports_binary = "bin_aead_v1" in peer_features
         self._on_remote_event = on_remote_event
         self._on_receipt = on_receipt
         self._on_closed = on_closed
@@ -354,7 +372,13 @@ class ActivePeerSession:
         )
         self._on_closed(self)
 
-    async def _send_raw(self, payload: dict[str, Any]) -> None:
+    async def _send_raw(self, payload: dict[str, Any] | bytes) -> None:
+        if isinstance(payload, bytes):
+            await asyncio.wait_for(
+                write_binary_frame(self.writer, payload, max_frame_bytes=self.config.max_frame_bytes),
+                timeout=10.0,
+            )
+            return
         await asyncio.wait_for(
             write_frame(self.writer, payload, max_frame_bytes=self.config.max_frame_bytes),
             timeout=10.0,
@@ -373,26 +397,72 @@ class ActivePeerSession:
         wire = prepared if prepared is not None else _prepare_wire_event(item, self.config)
 
         if wire.single_frame and wire.payload_dict is not None:
-            envelope = self.cipher.encrypt_json(
-                msg_type="clipboard_event",
-                event_id=item.event_id,
-                origin_device_id=item.origin_device_id,
-                lamport_clock=item.lamport_clock,
-                origin_seq=item.origin_seq,
-                created_at_ms=item.created_at_ms,
-                ttl_seconds=item.ttl_seconds,
-                payload=wire.payload_dict,
-            )
-            await self._send_raw({"type": "clipboard_event", "envelope": envelope.to_dict()})
+            if self._supports_binary and wire.raw_json:
+                raw_body = self.cipher.encrypt_binary(
+                    type_code=BINARY_TYPE_TO_MSG_CODE["clipboard_event"],
+                    event_id=item.event_id,
+                    lamport_clock=item.lamport_clock,
+                    origin_seq=item.origin_seq,
+                    created_at_ms=item.created_at_ms,
+                    ttl_seconds=item.ttl_seconds,
+                    raw_plaintext=wire.raw_json,
+                )
+                await self._send_raw(raw_body)
+            else:
+                envelope = self.cipher.encrypt_json(
+                    msg_type="clipboard_event",
+                    event_id=item.event_id,
+                    origin_device_id=item.origin_device_id,
+                    lamport_clock=item.lamport_clock,
+                    origin_seq=item.origin_seq,
+                    created_at_ms=item.created_at_ms,
+                    ttl_seconds=item.ttl_seconds,
+                    payload=wire.payload_dict,
+                )
+                await self._send_raw({"type": "clipboard_event", "envelope": envelope.to_dict()})
             self.logger.info(
                 "Stage 5-6 Transmit: sent encrypted event=%s -> %s",
                 item.event_id[:8],
                 self.peer.short_id,
                 extra={"stage": "transmit"},
             )
+        elif self._supports_binary and wire.raw_chunks:
+            total_chunks = len(wire.raw_chunks)
+            type_code = BINARY_TYPE_TO_MSG_CODE["clipboard_event_chunk"]
+            for chunk_idx, chunk_raw in enumerate(wire.raw_chunks):
+                meta_bytes = json.dumps(
+                    {
+                        "chunk_index": chunk_idx,
+                        "total_chunks": total_chunks,
+                        "total_wire_bytes": wire.total_wire_bytes,
+                        "wire_sha256": wire.wire_sha256,
+                    },
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                plain = _BIN_META_LEN.pack(len(meta_bytes)) + meta_bytes + chunk_raw
+                raw_body = self.cipher.encrypt_binary(
+                    type_code=type_code,
+                    event_id=item.event_id,
+                    lamport_clock=item.lamport_clock,
+                    origin_seq=item.origin_seq,
+                    created_at_ms=item.created_at_ms,
+                    ttl_seconds=item.ttl_seconds,
+                    raw_plaintext=plain,
+                )
+                await self._send_raw(raw_body)
+                await asyncio.sleep(0)
+            self.logger.info(
+                "Stage 5-6 Transmit: sent encrypted chunked event=%s (%d chunks, %dB) -> %s",
+                item.event_id[:8],
+                total_chunks,
+                wire.total_wire_bytes,
+                self.peer.short_id,
+                extra={"stage": "transmit"},
+            )
         else:
-            total_chunks = len(wire.chunks_b64)
-            for chunk_idx, chunk_b64 in enumerate(wire.chunks_b64):
+            chunks_b64 = wire.get_chunks_b64()
+            total_chunks = len(chunks_b64)
+            for chunk_idx, chunk_b64 in enumerate(chunks_b64):
                 chunk_env = self.cipher.encrypt_json(
                     msg_type="clipboard_event_chunk",
                     event_id=item.event_id,
@@ -423,6 +493,27 @@ class ActivePeerSession:
         self._evaluate_health()
 
     async def _send_file_frame(self, msg_type: str, transfer_id: str, payload: dict[str, Any]) -> None:
+        if self._supports_binary and msg_type in ("ft_chunk", "ft_batch"):
+            raw_blob = payload.get("chunk_bytes")
+            if isinstance(raw_blob, (bytes, bytearray)):
+                meta = {k: v for k, v in payload.items() if k != "chunk_bytes"}
+                meta_bytes = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                plain = _BIN_META_LEN.pack(len(meta_bytes)) + meta_bytes + bytes(raw_blob)
+                raw_body = self.cipher.encrypt_binary(
+                    type_code=BINARY_TYPE_TO_MSG_CODE[msg_type],
+                    event_id=transfer_id,
+                    lamport_clock=0,
+                    origin_seq=0,
+                    created_at_ms=int(time.time() * 1000),
+                    ttl_seconds=300,
+                    raw_plaintext=plain,
+                )
+                await self._send_raw(raw_body)
+                return
+        if "chunk_bytes" in payload and "chunk_b64" not in payload:
+            raw_blob = payload["chunk_bytes"]
+            payload = {k: v for k, v in payload.items() if k != "chunk_bytes"}
+            payload["chunk_b64"] = base64.b64encode(bytes(raw_blob)).decode("ascii")
         env = self.cipher.encrypt_json(
             msg_type=msg_type,
             event_id=transfer_id,
@@ -529,19 +620,28 @@ class ActivePeerSession:
                     continue
 
                 if mtype == "clipboard_event":
-                    await self._handle_encrypted_event(msg)
+                    if "_raw_binary" in msg:
+                        await self._handle_binary_event(msg["_raw_binary"])
+                    else:
+                        await self._handle_encrypted_event(msg)
                     continue
 
                 if mtype == "clipboard_event_chunk":
-                    await self._handle_encrypted_event_chunk(msg)
+                    if "_raw_binary" in msg:
+                        await self._handle_binary_event_chunk(msg["_raw_binary"])
+                    else:
+                        await self._handle_encrypted_event_chunk(msg)
                     continue
 
                 if mtype == "clipboard_receipt":
                     await self._handle_encrypted_receipt(msg)
                     continue
 
-                if mtype in ("ft_offer", "ft_accept", "ft_chunk", "ft_ack", "ft_complete", "ft_cancel"):
-                    await self._handle_encrypted_file_frame(mtype, msg)
+                if mtype in ("ft_offer", "ft_accept", "ft_chunk", "ft_ack", "ft_complete", "ft_cancel", "ft_batch"):
+                    if "_raw_binary" in msg:
+                        await self._handle_binary_file_frame(mtype, msg["_raw_binary"])
+                    else:
+                        await self._handle_encrypted_file_frame(mtype, msg)
                     continue
 
                 if mtype in ("hist_item", "hist_meta", "hist_delete"):
@@ -590,12 +690,31 @@ class ActivePeerSession:
             return
 
     async def _deliver_verified_event(self, env: EncryptedEnvelope, event: ClipboardEvent) -> None:
+        await self._deliver_verified_metadata(
+            event_id=env.event_id,
+            origin_device_id=env.origin_device_id,
+            lamport_clock=env.lamport_clock,
+            created_at_ms=env.created_at_ms,
+            ttl_seconds=env.ttl_seconds,
+            event=event,
+        )
+
+    async def _deliver_verified_metadata(
+        self,
+        *,
+        event_id: str,
+        origin_device_id: str,
+        lamport_clock: int,
+        created_at_ms: int,
+        ttl_seconds: int,
+        event: ClipboardEvent,
+    ) -> None:
         if (
-            event.event_id != env.event_id
-            or event.origin_device_id != env.origin_device_id
-            or event.lamport_clock != env.lamport_clock
-            or event.created_at_ms != env.created_at_ms
-            or event.ttl_seconds != env.ttl_seconds
+            event.event_id != event_id
+            or event.origin_device_id != origin_device_id
+            or event.lamport_clock != lamport_clock
+            or event.created_at_ms != created_at_ms
+            or event.ttl_seconds != ttl_seconds
         ):
             raise CipherError("Inner ClipboardEvent metadata disagrees with authenticated AAD")
 
@@ -622,6 +741,163 @@ class ActivePeerSession:
         )
         await self._send_raw({"type": "clipboard_receipt", "envelope": receipt_env.to_dict()})
 
+    async def _handle_binary_event(self, raw_frame: bytes) -> None:
+        try:
+            plain, meta = self.cipher.decrypt_binary(
+                raw_frame,
+                expected_type_code=BINARY_TYPE_TO_MSG_CODE["clipboard_event"],
+            )
+            payload = json.loads(plain.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("Binary clipboard_event payload must decode to JSON object")
+            event = ClipboardEvent.from_payload_dict(
+                payload,
+                max_payload_bytes=self.config.max_clipboard_payload_bytes,
+            )
+            await self._deliver_verified_metadata(
+                event_id=meta["event_id"],
+                origin_device_id=self.peer.device_id,
+                lamport_clock=meta["lamport_clock"],
+                created_at_ms=meta["created_at_ms"],
+                ttl_seconds=meta["ttl_seconds"],
+                event=event,
+            )
+        except (CipherError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self.logger.warning(
+                "Stage 9 Security: rejected tampered/invalid binary event from %s (%s)",
+                self.peer.short_id,
+                exc,
+                extra={"stage": "security"},
+            )
+            return
+
+    async def _handle_binary_event_chunk(self, raw_frame: bytes) -> None:
+        max_wire_bytes = self.config.max_clipboard_payload_bytes * 2 + 65_536
+        try:
+            plain, meta = self.cipher.decrypt_binary(
+                raw_frame,
+                expected_type_code=BINARY_TYPE_TO_MSG_CODE["clipboard_event_chunk"],
+            )
+            if len(plain) < 4:
+                raise ValueError("Truncated binary clipboard_event_chunk")
+            (meta_len,) = _BIN_META_LEN.unpack_from(plain, 0)
+            if meta_len == 0 or meta_len > 65_536 or 4 + meta_len > len(plain):
+                raise ValueError("Invalid binary chunk metadata length")
+            hdr = json.loads(plain[4 : 4 + meta_len].decode("utf-8"))
+            if not isinstance(hdr, dict):
+                raise ValueError("Binary chunk metadata must be JSON object")
+            chunk_bytes = plain[4 + meta_len :]
+            await self._accumulate_event_chunk(
+                event_id=meta["event_id"],
+                origin_device_id=self.peer.device_id,
+                lamport_clock=meta["lamport_clock"],
+                created_at_ms=meta["created_at_ms"],
+                ttl_seconds=meta["ttl_seconds"],
+                chunk_idx=hdr.get("chunk_index"),
+                total_chunks=hdr.get("total_chunks"),
+                total_wire_bytes=hdr.get("total_wire_bytes"),
+                wire_sha256=str(hdr.get("wire_sha256", "")),
+                chunk_bytes=chunk_bytes,
+                max_wire_bytes=max_wire_bytes,
+            )
+        except (CipherError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self.logger.warning(
+                "Stage 9 Security: rejected invalid binary chunked event from %s (%s)",
+                self.peer.short_id,
+                exc,
+                extra={"stage": "security"},
+            )
+            return
+
+    async def _accumulate_event_chunk(
+        self,
+        *,
+        event_id: str,
+        origin_device_id: str,
+        lamport_clock: int,
+        created_at_ms: int,
+        ttl_seconds: int,
+        chunk_idx: Any,
+        total_chunks: Any,
+        total_wire_bytes: Any,
+        wire_sha256: str,
+        chunk_bytes: bytes,
+        max_wire_bytes: int,
+    ) -> None:
+        if (
+            not isinstance(chunk_idx, int)
+            or not isinstance(total_chunks, int)
+            or not isinstance(total_wire_bytes, int)
+        ):
+            raise ValueError("Invalid chunk header types")
+        if total_chunks < 2 or total_chunks > 512 or chunk_idx < 0 or chunk_idx >= total_chunks:
+            raise ValueError(f"Chunk index {chunk_idx}/{total_chunks} out of bounds")
+        if total_wire_bytes <= 0 or total_wire_bytes > max_wire_bytes:
+            raise ValueError(f"Chunk total_wire_bytes {total_wire_bytes} exceeds cap")
+
+        total_buffered = sum(a.bytes_buffered for a in self._pending_chunks.values())
+        if total_buffered + len(chunk_bytes) > self.config.max_pending_reassembly_bytes:
+            self._pending_chunks.clear()
+            raise ValueError("Pending chunk reassembly budget exceeded; cleared buffers")
+
+        asm = self._pending_chunks.get(event_id)
+        if asm is None:
+            if len(self._pending_chunks) >= 8:
+                oldest_id = next(iter(self._pending_chunks))
+                self._pending_chunks.pop(oldest_id, None)
+            asm = _PendingChunkAssembly(
+                total_chunks=total_chunks,
+                total_wire_bytes=total_wire_bytes,
+                wire_sha256=wire_sha256,
+                origin_device_id=origin_device_id,
+                lamport_clock=lamport_clock,
+                created_at_ms=created_at_ms,
+                ttl_seconds=ttl_seconds,
+            )
+            self._pending_chunks[event_id] = asm
+        else:
+            if (
+                asm.total_chunks != total_chunks
+                or asm.total_wire_bytes != total_wire_bytes
+                or asm.wire_sha256 != wire_sha256
+                or chunk_idx in asm.chunks
+            ):
+                self._pending_chunks.pop(event_id, None)
+                raise ValueError("Inconsistent or duplicate chunk metadata")
+
+        if asm.bytes_buffered + len(chunk_bytes) > asm.total_wire_bytes:
+            self._pending_chunks.pop(event_id, None)
+            raise ValueError("Accumulated chunk bytes exceed declared total_wire_bytes")
+
+        asm.chunks[chunk_idx] = chunk_bytes
+        asm.bytes_buffered += len(chunk_bytes)
+
+        if len(asm.chunks) < asm.total_chunks:
+            return
+
+        self._pending_chunks.pop(event_id, None)
+        full_wire = b"".join(asm.chunks[i] for i in range(asm.total_chunks))
+        if len(full_wire) != asm.total_wire_bytes:
+            raise ValueError("Reassembled wire length mismatch")
+        if hashlib.sha256(full_wire).hexdigest() != asm.wire_sha256:
+            raise ValueError("Reassembled wire SHA-256 mismatch")
+
+        full_payload = json.loads(full_wire.decode("utf-8"))
+        if not isinstance(full_payload, dict):
+            raise ValueError("Reassembled chunk payload must be JSON object")
+        event = ClipboardEvent.from_payload_dict(
+            full_payload,
+            max_payload_bytes=self.config.max_clipboard_payload_bytes,
+        )
+        await self._deliver_verified_metadata(
+            event_id=event_id,
+            origin_device_id=origin_device_id,
+            lamport_clock=lamport_clock,
+            created_at_ms=created_at_ms,
+            ttl_seconds=ttl_seconds,
+            event=event,
+        )
+
     async def _handle_encrypted_event_chunk(self, msg: dict[str, Any]) -> None:
         raw_env = msg.get("envelope")
         if not isinstance(raw_env, dict):
@@ -636,81 +912,25 @@ class ActivePeerSession:
             payload = self.cipher.decrypt_json(env)
 
             event_id = str(payload.get("event_id", ""))
-            chunk_idx = payload.get("chunk_index")
-            total_chunks = payload.get("total_chunks")
-            total_wire_bytes = payload.get("total_wire_bytes")
-            wire_sha256 = str(payload.get("wire_sha256", ""))
             chunk_b64 = payload.get("chunk_b64")
             if event_id != env.event_id:
                 raise CipherError("Chunk event_id mismatch with AAD")
-            if (
-                not isinstance(chunk_idx, int)
-                or not isinstance(total_chunks, int)
-                or not isinstance(total_wire_bytes, int)
-                or not isinstance(chunk_b64, str)
-            ):
+            if not isinstance(chunk_b64, str):
                 raise ValueError("Invalid chunk header types")
-            if total_chunks < 2 or total_chunks > 512 or chunk_idx < 0 or chunk_idx >= total_chunks:
-                raise ValueError(f"Chunk index {chunk_idx}/{total_chunks} out of bounds")
-            if total_wire_bytes <= 0 or total_wire_bytes > max_wire_bytes:
-                raise ValueError(f"Chunk total_wire_bytes {total_wire_bytes} exceeds cap")
-
             chunk_bytes = base64.b64decode(chunk_b64.encode("ascii"), validate=True)
-            total_buffered = sum(a.bytes_buffered for a in self._pending_chunks.values())
-            if total_buffered + len(chunk_bytes) > self.config.max_pending_reassembly_bytes:
-                self._pending_chunks.clear()
-                raise ValueError("Pending chunk reassembly budget exceeded; cleared buffers")
-
-            asm = self._pending_chunks.get(event_id)
-            if asm is None:
-                if len(self._pending_chunks) >= 8:
-                    oldest_id = next(iter(self._pending_chunks))
-                    self._pending_chunks.pop(oldest_id, None)
-                asm = _PendingChunkAssembly(
-                    total_chunks=total_chunks,
-                    total_wire_bytes=total_wire_bytes,
-                    wire_sha256=wire_sha256,
-                    origin_device_id=env.origin_device_id,
-                    lamport_clock=env.lamport_clock,
-                    created_at_ms=env.created_at_ms,
-                    ttl_seconds=env.ttl_seconds,
-                )
-                self._pending_chunks[event_id] = asm
-            else:
-                if (
-                    asm.total_chunks != total_chunks
-                    or asm.total_wire_bytes != total_wire_bytes
-                    or asm.wire_sha256 != wire_sha256
-                    or chunk_idx in asm.chunks
-                ):
-                    self._pending_chunks.pop(event_id, None)
-                    raise ValueError("Inconsistent or duplicate chunk metadata")
-
-            if asm.bytes_buffered + len(chunk_bytes) > asm.total_wire_bytes:
-                self._pending_chunks.pop(event_id, None)
-                raise ValueError("Accumulated chunk bytes exceed declared total_wire_bytes")
-
-            asm.chunks[chunk_idx] = chunk_bytes
-            asm.bytes_buffered += len(chunk_bytes)
-
-            if len(asm.chunks) < asm.total_chunks:
-                return
-
-            self._pending_chunks.pop(event_id, None)
-            full_wire = b"".join(asm.chunks[i] for i in range(asm.total_chunks))
-            if len(full_wire) != asm.total_wire_bytes:
-                raise ValueError("Reassembled wire length mismatch")
-            if hashlib.sha256(full_wire).hexdigest() != asm.wire_sha256:
-                raise ValueError("Reassembled wire SHA-256 mismatch")
-
-            full_payload = json.loads(full_wire.decode("utf-8"))
-            if not isinstance(full_payload, dict):
-                raise ValueError("Reassembled chunk payload must be JSON object")
-            event = ClipboardEvent.from_payload_dict(
-                full_payload,
-                max_payload_bytes=self.config.max_clipboard_payload_bytes,
+            await self._accumulate_event_chunk(
+                event_id=event_id,
+                origin_device_id=env.origin_device_id,
+                lamport_clock=env.lamport_clock,
+                created_at_ms=env.created_at_ms,
+                ttl_seconds=env.ttl_seconds,
+                chunk_idx=payload.get("chunk_index"),
+                total_chunks=payload.get("total_chunks"),
+                total_wire_bytes=payload.get("total_wire_bytes"),
+                wire_sha256=str(payload.get("wire_sha256", "")),
+                chunk_bytes=chunk_bytes,
+                max_wire_bytes=max_wire_bytes,
             )
-            await self._deliver_verified_event(env, event)
         except (CipherError, ValueError) as exc:
             self.logger.warning(
                 "Stage 9 Security: rejected invalid chunked event from %s (%s)",
@@ -765,7 +985,37 @@ class ActivePeerSession:
                 extra={"stage": "security"},
             )
             return
-        if self.peer.suspended and msg_type in ("ft_offer", "ft_chunk"):
+        if self.peer.suspended and msg_type in ("ft_offer", "ft_chunk", "ft_batch"):
+            return
+        await self._on_file_message(self.peer, msg_type, payload)
+
+    async def _handle_binary_file_frame(self, msg_type: str, raw_frame: bytes) -> None:
+        if self._on_file_message is None:
+            return
+        type_code = BINARY_TYPE_TO_MSG_CODE.get(msg_type)
+        if type_code is None:
+            return
+        try:
+            plain, _meta = self.cipher.decrypt_binary(raw_frame, expected_type_code=type_code)
+            if len(plain) < 4:
+                raise ValueError("Truncated binary file frame")
+            (meta_len,) = _BIN_META_LEN.unpack_from(plain, 0)
+            if meta_len == 0 or meta_len > 65_536 or 4 + meta_len > len(plain):
+                raise ValueError("Invalid binary file metadata length")
+            payload = json.loads(plain[4 : 4 + meta_len].decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("Binary file metadata must be JSON object")
+            payload["chunk_bytes"] = plain[4 + meta_len :]
+        except (CipherError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self.logger.warning(
+                "Security: rejected tampered binary file frame %s from %s (%s)",
+                msg_type,
+                self.peer.short_id,
+                exc,
+                extra={"stage": "security"},
+            )
+            return
+        if self.peer.suspended and msg_type in ("ft_offer", "ft_chunk", "ft_batch"):
             return
         await self._on_file_message(self.peer, msg_type, payload)
 
@@ -939,6 +1189,10 @@ class PeerTransportManager:
         if self._trust_store.get(peer_device_id) is None:
             raise RuntimeError("Peer trust revoked during file transfer")
         await session.enqueue_file_chunk(msg_type, transfer_id, payload)
+
+    def session_supports_feature(self, peer_device_id: str, feature: str) -> bool:
+        session = self._sessions.get(peer_device_id)
+        return session is not None and not session._closed and feature in session.peer_features
 
     def temporarily_disconnected_peers(self) -> frozenset[str]:
         return frozenset(self._paused_peers)
@@ -1270,7 +1524,7 @@ class PeerTransportManager:
             # initial attempt so symmetric reconnects establish one clean TLS session
             # without concurrent duplicate-session churn.
             if self._identity.device_id > device_id:
-                await asyncio.sleep(0.035)
+                await asyncio.sleep(0.22)
             while self._running and not self._suspended:
                 peer = self._trust_store.get(device_id)
                 if peer is None or device_id in self._paused_peers:
@@ -1795,6 +2049,7 @@ class PeerTransportManager:
                 "ready": True,
                 "device_id": self._identity.device_id,
                 "lamport_clock": local_lamport,
+                "features": ["bin_aead_v1", "ft_batch_v1"],
             },
         )
         await write_frame(
@@ -1819,7 +2074,13 @@ class PeerTransportManager:
             peer_lamport = int(raw_peer_lamport) if isinstance(raw_peer_lamport, int) and raw_peer_lamport >= 0 else 0
             self._on_peer_sync_ready(peer.device_id, peer_lamport)
 
-        return cipher
+        raw_features = ready_payload.get("features")
+        peer_features = (
+            frozenset(str(f) for f in raw_features if isinstance(f, str))
+            if isinstance(raw_features, list)
+            else frozenset()
+        )
+        return cipher, peer_features
 
     async def _register_session(self, session: ActivePeerSession) -> bool:
         existing = self._sessions.get(session.peer.device_id)
@@ -1931,7 +2192,7 @@ class PeerTransportManager:
             self._trust_store.update_endpoint(peer_id, remote_host, peer_port)
 
         self._state_tracker.transition(peer.device_id, PeerConnectionState.AUTHENTICATING)
-        cipher = await self._establish_sync_cipher(
+        cipher, peer_features = await self._establish_sync_cipher(
             role="responder",
             reader=reader,
             writer=writer,
@@ -1955,6 +2216,7 @@ class PeerTransportManager:
             on_file_message=self._on_file_message,
             on_history_message=self._on_history_message,
             on_health_changed=self._on_session_health_changed,
+            peer_features=peer_features,
         )
         accepted = await self._register_session(session)
         return accepted
@@ -1991,7 +2253,7 @@ class PeerTransportManager:
 
             self._trust_store.update_endpoint(peer_id, host, port)
             self._state_tracker.transition(peer.device_id, PeerConnectionState.AUTHENTICATING)
-            cipher = await self._establish_sync_cipher(
+            cipher, peer_features = await self._establish_sync_cipher(
                 role="initiator",
                 reader=reader,
                 writer=writer,
@@ -2014,6 +2276,7 @@ class PeerTransportManager:
                 on_file_message=self._on_file_message,
                 on_history_message=self._on_history_message,
                 on_health_changed=self._on_session_health_changed,
+                peer_features=peer_features,
             )
             accepted = await self._register_session(session)
             if accepted:

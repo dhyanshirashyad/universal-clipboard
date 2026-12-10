@@ -10,9 +10,7 @@ import sys
 import tempfile
 
 from uclip import __version__
-from uclip.app.controller import ApplicationController
 from uclip.app.single_instance import SingleInstanceGuard
-from uclip.clipboard import VirtualClipboardAdapter
 from uclip.config import DEFAULT_LISTEN_PORT, AppConfig, default_data_dir
 
 
@@ -32,8 +30,6 @@ def _build_config_from_args(args: argparse.Namespace) -> AppConfig:
 
 
 def _run_gui(args: argparse.Namespace) -> int:
-    from uclip.app.gui import UniversalClipboardGUI
-
     cfg = _build_config_from_args(args)
     guard = SingleInstanceGuard(
         cfg.data_dir,
@@ -43,6 +39,9 @@ def _run_gui(args: argparse.Namespace) -> int:
         guard.activate_existing_window()
         print("Universal Clipboard is already running; activating existing window.")
         return 0
+
+    from uclip.app.controller import ApplicationController
+    from uclip.app.gui import UniversalClipboardGUI
 
     try:
         controller = ApplicationController(cfg, log_level=logging.INFO)
@@ -77,6 +76,8 @@ async def _run_daemon_async(args: argparse.Namespace) -> int:
     if not guard.try_acquire():
         print("Universal Clipboard daemon is already running for this profile.")
         return 0
+
+    from uclip.app.controller import ApplicationController
 
     controller = ApplicationController(cfg, log_level=logging.INFO)
     port = await controller.start_async()
@@ -191,6 +192,9 @@ async def _run_daemon_async(args: argparse.Namespace) -> int:
 
 async def _run_demo_sync_async() -> int:
     """Self-contained synthetic dual-instance demo (never reads user's OS clipboard)."""
+    from uclip.app.controller import ApplicationController
+    from uclip.clipboard import VirtualClipboardAdapter
+
     print("Running synthetic dual-instance Universal Clipboard v0.1 demonstration...")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)

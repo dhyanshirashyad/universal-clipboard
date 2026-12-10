@@ -20,6 +20,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import os
+import struct
 from typing import Any
 
 from cryptography.exceptions import InvalidTag
@@ -28,6 +29,9 @@ from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from uclip import PROTOCOL_VERSION
+
+_BIN_HDR = struct.Struct(">BBQQIqI12sB")
+_BIN_MAGIC = 0x02
 
 
 class CipherError(RuntimeError):
@@ -58,20 +62,21 @@ class EncryptedEnvelope:
 
     def aad_bytes(self) -> bytes:
         """Canonical JSON bytes authenticated (but not encrypted) by AEAD."""
+        # Pre-sorted key insertion order matches `sort_keys=True` identically without sort overhead.
         aad_obj = {
-            "protocol_version": self.protocol_version,
-            "msg_type": self.msg_type,
-            "event_id": self.event_id,
-            "origin_device_id": self.origin_device_id,
-            "target_device_id": self.target_device_id,
-            "lamport_clock": self.lamport_clock,
-            "origin_seq": self.origin_seq,
             "created_at_ms": self.created_at_ms,
-            "ttl_seconds": self.ttl_seconds,
-            "session_id": self.session_id,
+            "event_id": self.event_id,
+            "lamport_clock": self.lamport_clock,
             "msg_counter": self.msg_counter,
+            "msg_type": self.msg_type,
+            "origin_device_id": self.origin_device_id,
+            "origin_seq": self.origin_seq,
+            "protocol_version": self.protocol_version,
+            "session_id": self.session_id,
+            "target_device_id": self.target_device_id,
+            "ttl_seconds": self.ttl_seconds,
         }
-        return json.dumps(aad_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return json.dumps(aad_obj, separators=(",", ":")).encode("utf-8")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -184,6 +189,12 @@ class SessionCipher:
         self._nonce_prefix = os.urandom(4)
         self._send_counter = 0
         self._highest_recv_counter = 0
+        self._bin_send_suffix = (
+            f"|{local_device_id}|{peer_device_id}|{session_id}".encode("ascii")
+        )
+        self._bin_recv_suffix = (
+            f"|{peer_device_id}|{local_device_id}|{session_id}".encode("ascii")
+        )
 
     @staticmethod
     def compute_session_salt(nonce_a: bytes, nonce_b: bytes) -> bytes:
@@ -277,3 +288,86 @@ class SessionCipher:
         if not isinstance(decoded, dict):
             raise CipherError("Decrypted payload must be a JSON object")
         return decoded
+
+    def encrypt_binary(
+        self,
+        *,
+        type_code: int,
+        event_id: str,
+        lamport_clock: int,
+        origin_seq: int,
+        created_at_ms: int,
+        ttl_seconds: int,
+        raw_plaintext: bytes | bytearray | memoryview,
+    ) -> bytes:
+        """Encrypt raw payload bytes into a zero-base64 binary AEAD frame."""
+        eid_bytes = event_id.encode("utf-8")
+        if len(eid_bytes) > 128:
+            raise CipherError("event_id exceeds binary header limit")
+        self._send_counter += 1
+        counter = self._send_counter
+        nonce = self._nonce_prefix + counter.to_bytes(8, "big")
+        hdr = _BIN_HDR.pack(
+            _BIN_MAGIC,
+            type_code & 0xFF,
+            counter,
+            max(0, int(lamport_clock)),
+            max(0, int(origin_seq)) & 0xFFFFFFFF,
+            int(created_at_ms),
+            max(1, int(ttl_seconds)) & 0xFFFFFFFF,
+            nonce,
+            len(eid_bytes),
+        )
+        aad = hdr + eid_bytes + self._bin_send_suffix
+        ct = self._send_aead.encrypt(nonce, raw_plaintext, aad)
+        return hdr + eid_bytes + ct
+
+    def decrypt_binary(
+        self,
+        raw_frame: bytes,
+        *,
+        expected_type_code: int | None = None,
+    ) -> tuple[bytes, dict[str, Any]]:
+        """Authenticate & decrypt a zero-base64 binary AEAD frame cleanly."""
+        if len(raw_frame) < _BIN_HDR.size + 16:
+            raise CipherError("Truncated binary AEAD frame")
+        magic, type_code, counter, lamport, origin_seq, created_ms, ttl_s, nonce, eid_len = _BIN_HDR.unpack_from(
+            raw_frame, 0
+        )
+        if magic != _BIN_MAGIC:
+            raise CipherError("Invalid binary AEAD frame magic")
+        if expected_type_code is not None and type_code != expected_type_code:
+            raise CipherError(f"Binary frame type_code mismatch: {type_code}")
+        hdr_end = _BIN_HDR.size + eid_len
+        if len(raw_frame) < hdr_end + 16 or eid_len == 0 or eid_len > 128:
+            raise CipherError("Invalid binary frame event_id length")
+        if ttl_s <= 0 or ttl_s > 86400:
+            raise CipherError(f"Invalid ttl_seconds in binary frame: {ttl_s}")
+        if counter <= self._highest_recv_counter:
+            raise ReplayError(f"Replay/out-of-order counter {counter} <= {self._highest_recv_counter}")
+        if int.from_bytes(nonce[4:12], "big") != counter:
+            raise CipherError("Nonce counter suffix does not match binary msg_counter")
+
+        eid_bytes = raw_frame[_BIN_HDR.size : hdr_end]
+        aad = raw_frame[:hdr_end] + self._bin_recv_suffix
+        ct = raw_frame[hdr_end:]
+        try:
+            plain = self._recv_aead.decrypt(nonce, ct, aad)
+        except InvalidTag:
+            raise CipherError("AEAD authentication tag verification failed") from None
+
+        self._highest_recv_counter = counter
+        try:
+            event_id = eid_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise CipherError("Malformed UTF-8 event_id in binary frame") from exc
+        meta = {
+            "type_code": type_code,
+            "event_id": event_id,
+            "lamport_clock": lamport,
+            "origin_seq": origin_seq,
+            "created_at_ms": created_ms,
+            "ttl_seconds": ttl_s,
+            "msg_counter": counter,
+        }
+        return plain, meta

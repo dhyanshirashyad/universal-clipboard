@@ -57,7 +57,7 @@ class AppConfig:
     max_auto_accept_file_bytes: int = 536_870_912
     max_files_per_transfer: int = 10_000
     max_staging_storage_bytes: int = 1_073_741_824  # 1 GiB completed staging cap
-    file_chunk_bytes: int = 131_072  # 128 KiB streaming file chunk
+    file_chunk_bytes: int = 262_144  # 256 KiB streaming file chunk
     file_disk_reserve_bytes: int = 67_108_864  # 64 MiB free headroom required
     max_handshake_frame_bytes: int = 16_384  # 16 KiB strict ceiling before authentication
     max_concurrent_inbound_connections: int = 32

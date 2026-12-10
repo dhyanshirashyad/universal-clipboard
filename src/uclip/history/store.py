@@ -30,7 +30,7 @@ from uclip.history.models import (
 )
 from uclip.storage.secret_store import SecretStore
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class HistoryStoreError(RuntimeError):
@@ -65,7 +65,11 @@ class HistoryStore:
         self.recovered_from_corruption = False
 
         self._conn = self._open_and_init_db()
+        self._cached_stats: HistoryStats | None = None
         self.cleanup_orphan_temp_files()
+
+    def _invalidate_stats_cache(self) -> None:
+        self._cached_stats = None
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0, check_same_thread=False)
@@ -74,6 +78,8 @@ class HistoryStore:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute("PRAGMA cache_size=-16384")
+            conn.execute("PRAGMA mmap_size=67108864")
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA busy_timeout=5000")
             return conn
@@ -195,6 +201,13 @@ class HistoryStore:
 
                 CREATE INDEX IF NOT EXISTS idx_tokens_rowid
                     ON item_tokens(item_rowid);
+                """
+            )
+        if current_ver < 2:
+            conn.executescript(
+                """
+                CREATE INDEX IF NOT EXISTS idx_items_stats_cover
+                    ON items(deleted, content_type, byte_length, is_pinned, is_favorite, is_snippet);
                 """
             )
             conn.execute(
@@ -323,7 +336,13 @@ class HistoryStore:
             "transfer_state": entry.transfer_state,
         }
 
-    def _row_to_entry(self, row: sqlite3.Row, *, check_files: bool = True) -> HistoryEntry:
+    def _row_to_entry(
+        self,
+        row: sqlite3.Row,
+        *,
+        check_files: bool = True,
+        path_exists_cache: dict[str, bool] | None = None,
+    ) -> HistoryEntry:
         item_id = str(row["item_id"])
         meta = self._decode_payload(bytes(row["payload_enc"]), key_id=item_id)
         blob_refs = tuple(
@@ -344,7 +363,16 @@ class HistoryStore:
             and avail == HistoryAvailability.AVAILABLE
             and ctype in (HistoryContentType.FILE, HistoryContentType.FILES, HistoryContentType.FOLDER)
         ):
-            if not file_paths or not any(os.path.exists(p) for p in file_paths):
+            def _exists(p: str) -> bool:
+                if path_exists_cache is None:
+                    return os.path.exists(p)
+                res = path_exists_cache.get(p)
+                if res is None:
+                    res = os.path.exists(p)
+                    path_exists_cache[p] = res
+                return res
+
+            if not file_paths or not any(_exists(p) for p in file_paths):
                 avail = HistoryAvailability.UNAVAILABLE_FILES
 
         return HistoryEntry(
@@ -431,6 +459,7 @@ class HistoryStore:
                         (new_ts, cur.availability.value, payload_enc, cur.item_id),
                     )
                     self._replace_item_tokens(self._conn, int(existing["item_rowid"]), cur)
+                    self._invalidate_stats_cache()
                     self._conn.commit()
                     return cur
 
@@ -515,6 +544,7 @@ class HistoryStore:
             )
             rowid = int(cur_sql.lastrowid)
             self._replace_item_tokens(self._conn, rowid, stored)
+            self._invalidate_stats_cache()
             self._conn.commit()
             return stored
 
@@ -572,6 +602,7 @@ class HistoryStore:
                     "INSERT OR IGNORE INTO item_tokens(token_hmac, item_rowid) VALUES (?, ?)",
                     token_rows,
                 )
+            self._invalidate_stats_cache()
             self._conn.commit()
         return count
 
@@ -695,9 +726,10 @@ class HistoryStore:
             app_needle = q.source_app.strip().lower()
 
             results: list[HistoryEntry] = []
+            path_exists_cache: dict[str, bool] = {}
             for r in rows:
                 try:
-                    entry = self._row_to_entry(r, check_files=True)
+                    entry = self._row_to_entry(r, check_files=True, path_exists_cache=path_exists_cache)
                 except HistoryCryptoError:
                     continue
                 if tag_needle and all(t.lower() != tag_needle for t in entry.tags):
@@ -794,6 +826,7 @@ class HistoryStore:
                 ),
             )
             self._replace_item_tokens(self._conn, int(row["item_rowid"]), entry)
+            self._invalidate_stats_cache()
             self._conn.commit()
             return entry
 
@@ -839,6 +872,7 @@ class HistoryStore:
                     self._purge_row_internal(row, keep_tombstone=keep_tombstone)
                     removed += 1
             if removed:
+                self._invalidate_stats_cache()
                 self._conn.commit()
         return removed
 
@@ -859,6 +893,7 @@ class HistoryStore:
             rows = self._conn.execute(f"SELECT * FROM items WHERE {' AND '.join(where)}", tuple(params)).fetchall()
             for r in rows:
                 self._purge_row_internal(r, keep_tombstone=True)
+            self._invalidate_stats_cache()
             self._conn.commit()
             return len(rows)
 
@@ -872,6 +907,7 @@ class HistoryStore:
             if not keep_pinned:
                 self._conn.execute("DELETE FROM items")
                 self._conn.execute("DELETE FROM item_tokens")
+            self._invalidate_stats_cache()
             self._conn.commit()
             return len(rows)
 
@@ -885,6 +921,7 @@ class HistoryStore:
                 "INSERT INTO collections(collection_id, updated_at_ms, deleted, payload_enc) VALUES (?, ?, 0, ?)",
                 (cid, now_ms, payload),
             )
+            self._invalidate_stats_cache()
             self._conn.commit()
         return HistoryCollection(
             collection_id=cid,
@@ -937,6 +974,7 @@ class HistoryStore:
                 "UPDATE collections SET deleted=1, updated_at_ms=?, payload_enc=? WHERE collection_id=? AND deleted=0",
                 (now_ms, b"", collection_id),
             )
+            self._invalidate_stats_cache()
             self._conn.commit()
             return cur.rowcount > 0
 
@@ -1015,6 +1053,7 @@ class HistoryStore:
             # Trim old tombstone rows > 7 days cleanly
             tomb_cutoff = now_ms - 7 * 86_400_000
             self._conn.execute("DELETE FROM items WHERE deleted=1 AND updated_at_ms < ?", (tomb_cutoff,))
+            self._invalidate_stats_cache()
             self._conn.commit()
         return removed
 
@@ -1042,6 +1081,8 @@ class HistoryStore:
 
     def stats(self) -> HistoryStats:
         with self._lock:
+            if self._cached_stats is not None:
+                return self._cached_stats
             agg = self._conn.execute(
                 """
                 SELECT
@@ -1073,7 +1114,7 @@ class HistoryStore:
             if wal.exists():
                 db_bytes += wal.stat().st_size
 
-            return HistoryStats(
+            computed = HistoryStats(
                 total_items=int(agg["total"]),
                 pinned_count=int(agg["pinned"]),
                 favorite_count=int(agg["favs"]),
@@ -1092,6 +1133,8 @@ class HistoryStore:
                     else "plaintext"
                 ),
             )
+            self._cached_stats = computed
+            return computed
 
     def upsert_remote_sync_item(
         self,
@@ -1118,6 +1161,7 @@ class HistoryStore:
                 if deleted:
                     if not existing_row["deleted"]:
                         self._purge_row_internal(existing_row, keep_tombstone=True)
+                        self._invalidate_stats_cache()
                         self._conn.commit()
                     return None
                 return self.update_metadata(
@@ -1188,5 +1232,6 @@ class HistoryStore:
             ).fetchall()
             for r in rows:
                 self._purge_row_internal(r, keep_tombstone=False)
+            self._invalidate_stats_cache()
             self._conn.commit()
             return len(rows)

@@ -110,7 +110,8 @@ class UniversalClipboardWindow(QMainWindow):
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setInterval(650)
         self._refresh_timer.timeout.connect(self.refresh)
-        self._refresh_timer.start()
+        if not self._start_hidden:
+            self._refresh_timer.start()
 
         self.apply_design_system()
         self.refresh()
@@ -487,6 +488,7 @@ class UniversalClipboardWindow(QMainWindow):
             self._finalize_shutdown()
 
     def hide_to_tray(self) -> None:
+        self._refresh_timer.stop()
         self.hide()
         if self._tray is not None and not self._hidden_notice_shown and self.controller.config.notifications_enabled:
             self._hidden_notice_shown = True
@@ -502,6 +504,8 @@ class UniversalClipboardWindow(QMainWindow):
         self.showNormal()
         self.raise_()
         self.activateWindow()
+        if not self._refresh_timer.isActive():
+            self._refresh_timer.start(650)
         self.refresh()
 
     def exit_application(self) -> None:

@@ -212,6 +212,7 @@ class ApplicationController:
             on_files_staged=self._on_files_staged_locally,
             on_history_files=self._on_remote_history_files,
             on_state_change=self._notify_ui,
+            peer_supports_feature=self.transport.session_supports_feature,
         )
         self.sync_engine.set_has_eligible_peers_callback(
             lambda: self.transport.eligible_connected_peer_count() > 0
@@ -713,7 +714,7 @@ class ApplicationController:
         if self._clipboard_settle_handle is not None:
             self._clipboard_settle_handle.cancel()
         self._clipboard_settle_handle = loop.call_later(
-            0.025,
+            0.008,
             self._flush_settled_clipboard_capture,
         )
 

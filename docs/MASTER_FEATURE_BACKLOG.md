@@ -1,6 +1,6 @@
 # Universal Clipboard — Persistent Master Feature Backlog
 
-**Last Updated:** 2026-12-10 (V0.7.0 Clipboard History & Content Management Release)  
+**Last Updated:** 2026-12-10 (V0.8.0 Comprehensive Performance Engineering Release)  
 **Product Vision:** A lightweight, zero-trust, encrypted, local-first flagship clipboard management and device continuity platform—starting with rock-solid Windows reliability before expanding cleanly across desktop and mobile operating systems.
 
 > **Governance Rule:** No planned feature is silently abandoned. Technically challenging features (including rich formatting, mobile OS background constraints, and resumable transfers) remain tracked here with explicit research notes, OS boundaries, and acceptance criteria.
@@ -8,7 +8,7 @@
 ---
 
 ## Status Legend
-- **Implemented (V0.1 – V0.7.0)**: Built and verified in automated/local tests (or physically validated as noted).
+- **Implemented (V0.1 – V0.8.0)**: Built and verified in automated/local tests (or physically validated as noted).
 - **Planned**: Scheduled for a dedicated upcoming development phase.
 - **Requires Research / OS Constraint**: Feasible only within explicit operating-system security boundaries or needing deeper protocol/API investigation.
 
@@ -50,8 +50,8 @@
 | **History & Productivity** | Opt-in incremental multi-device history sync & LWW conflict convergence | V0.7.0 | `hist_item`/`hist_meta`/`hist_delete` | **Implemented (V0.7.0)** | Off by default; never dumps pre-existing history on pairing; never overwrites active OS clipboard; physical multi-PC pending | Incremental delta sync, LWW metadata & unpinned revocation purge |
 | **History & Productivity** | Clipboard transformations (strip formatting, JSON prettify, URL clean) | V0.5 | Transformation pipeline | **Planned** | Never silently mutate original copy without user trigger | One-click or hotkey text transforms |
 | **History & Productivity** | Local on-device OCR & image format conversion | V0.6 | Windows.Media.Ocr API | **Requires Research** | Offline-only Windows OCR keeps sensitive screenshots on-device | Extract copyable text from synced images locally |
-| **Performance & Battery** | Memory footprint optimization (<20–30 MB packaged background RAM) | V0.3.1 | PyInstaller / Nuitka / minimal GUI runtime | **Planned** | Separate headless core vs lazy-loaded Tk GUI frees GUI heap while minimized | Idle tray mode <30 MB RAM, <0.5% CPU |
-| **Performance & Battery** | LAN latency tuning (<20 ms stretch goal) & delta compression | V0.3.1 | `TCP_NODELAY`, zstd compression | **Planned** | Measure over physical LAN using Echo-Probe RTT/2 methodology | Median LAN small-text sync <50 ms (<20 ms stretch) |
+| **Performance & Battery** | Memory footprint & idle resource efficiency (`0.0%` idle CPU, hidden-tray timer pause, `SettingsView` diffing, `<1 MB` transfer RAM delta) | V0.8.0 | `MainWindow`, `HistoryStore`, `StagingManager`, `cli.py` lazy imports | **Implemented (V0.8.0)** | Packaged Qt single-file `--onefile` binary unpacks ~50 MB runtime; idle tray CPU `0.0%`, WorkingSet `72.18 MB` dev / packaged documented; background headless split preserved for V0.9+ | Idle CPU `0.0%`, `6.2×` faster `snapshot()`, `20.2×` faster 100k history cold `stats()` |
+| **Performance & Battery** | LAN latency & high-throughput wire protocol (`bin_aead_v1` zero-base64 AEAD, `ft_batch_v1`, `256 KiB` chunks, `8 ms` Win32 coalesce) | V0.8.0 | `e2ee.py`, `framing.py`, `transport.py`, `files/manager.py` | **Implemented (V0.8.0)** | Negotiated in TLS+AEAD `sync_ready` with automatic V0.7 JSON fallback; physical cross-laptop NIC measurements pending user test | Loopback text p50 `2.13 ms`, PNG `21.36 ms` (`80×`), 64 MiB E2E `89.03 MB/s` (`8.48×`), mid-stream preemption `19.27 ms` |
 | **Developer & Platform** | Deep Windows integration (`Win+V` coexistence, Share Sheet, Jump Lists) | V0.6 | MSIX / AppIdentity research | **Requires Research** | Win10/11 Share target requires packaged Appx/MSIX manifest | Appear cleanly in Windows Share & Jump List targets |
 | **Developer & Platform** | Command-line interface (`uclip`) & secure local developer API (named pipe + ACL + token) | V0.6 | Per-user DACL named pipe | **Planned** | Must reject cross-user or unauthenticated local callers | Scriptable copy/status/pair with explicit token auth |
 | **Developer & Platform** | Permission-controlled extension architecture (plugins/transforms) | V0.7 | Capability sandbox & manifest | **Requires Research** | Extensions must never access raw keys or unauthorized clipboard streams | Sandboxed text transform plugins with explicit user grants |

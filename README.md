@@ -1,12 +1,17 @@
-# Universal Clipboard — Windows Prototype (v0.7.0)
+# Universal Clipboard — Windows Prototype (v0.8.0)
 
 An educational, security-first, modular prototype for Windows-to-Windows local-network encrypted multi-device clipboard synchronization (plain text, HTML/RTF rich text, lossless PNG/DIB images, and streamed files/folders) and **encrypted persistent clipboard history & content management**, grounded directly in the project's foundational research (*Clipboard Project — Foundational Research and Technical Education*, Dec 8, 2026).
 
-> **Verified Platform Scope (v0.7.0)**: **Encrypted Persistent Clipboard History & Content Management (`uclip.history`, `HistoryView`, `QuickHistoryDialog`, `Win32HotkeyListener`)** alongside V0.6 multi-device direct P2P mesh (tested to 10 nodes / 45 TLS links), V0.5 PySide6 Design System, V0.4 `CF_HDROP` streaming file transfers, V0.3 rich text & lossless images, V0.2.3 system tray & sleep/wake resilience, and standalone Windows executable (`dist/UniversalClipboard.exe`) are **verified on Windows 11 (`x86_64`)** (`75 passed` automated suite + 100–50,000 entry benchmarks). Physical multi-laptop Wi-Fi testing and third-party desktop app paste compatibility await user validation using [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](docs/PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md). Secondary OS adapters (Linux/macOS/mobile) remain **untested**.
+> **Verified Platform Scope (v0.8.0)**: **Comprehensive Performance Engineering (`bin_aead_v1` zero-base64 binary AEAD transport, `ft_batch_v1` small-file batching, `256 KiB` file streaming at `89.03 MB/s`, `80.1×` PNG sync speedup at `21.36 ms`, `HistoryStore` `SCHEMA_VERSION = 2` covering index + stats cache, `0.0%` idle tray CPU)** alongside V0.7 Encrypted History Vault (`HistoryView`, `QuickHistoryDialog`), V0.6 multi-device direct P2P mesh (tested to 20 loopback nodes / 190 TLS links), V0.5 PySide6 Design System, V0.4 `CF_HDROP` transfers, V0.3 rich text & images, V0.2.3 system tray & sleep/wake resilience, and standalone Windows executable (`dist/UniversalClipboard.exe`) are **verified on Windows 11 (`x86_64`)** (full suite + 1k–100k history & 2–20 node benchmarks). Physical multi-laptop Wi-Fi testing and third-party desktop app paste compatibility await user validation using [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](docs/PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md). Secondary OS adapters (Linux/macOS/mobile) remain **untested**.
 
 ---
 
-## Key Capabilities (v0.7.0)
+## Key Capabilities (v0.8.0)
+
+- **High-Throughput, Low-Latency Synchronization Engine (New in v0.8.0 — [Performance Report](docs/PERFORMANCE_ENGINEERING.md))**:
+  - **Feature-Negotiated Zero-Base64 Binary AEAD (`bin_aead_v1`)**: Negotiated inside the encrypted `sync_ready` handshake (`0x02` binary wire framing + 47-byte structured `ChaCha20-Poly1305` AAD header sharing monotonic replay counters, seamlessly falling back to legacy JSON for V0.7.0 peers), raising bulk AEAD/framing throughput from `13.77 MB/s` to **`667.92 MB/s`** and accelerating lossless `800×450` PNG sync **80.1×** (`1,710.31 ms` -> **`21.36 ms`**).
+  - **Streaming File Transfers at `89.03 MB/s` + Small-File Batching (`ft_batch_v1`)**: Streams files in **256 KiB** binary AEAD chunks (`6.089 s / 10.50 MB/s` -> **`0.718 s / 89.03 MB/s`** on `64 MiB` with **`+0.91 MB`** WorkingSet delta & **`7.6×`** less CPU), bundles consecutive small files (`<= 32 KiB`, up to 64 files/batch -> `2.42×` faster for 200 files), cuts mid-stream text preemption **6.5×** (`19.27 ms`), and caches staging disk usage (`4.53 ms` -> **`0.09 ms`**).
+  - **History `SCHEMA_VERSION = 2`, Mesh Scaling & `0.0%` Idle Tray CPU**: Covering SQLite index + write-invalidated `HistoryStats` cache (`420.4 ms` -> **`20.8 ms`** cold / `< 0.01 ms` cached at `100k` entries), `6.2×` faster `snapshot()` (`67.1 us`), lazy CLI imports, `8 ms` Win32 settle coalesce, `SettingsView` diffing, and pausing `UniversalClipboardWindow._refresh_timer` when hidden to tray (`0.0%` idle CPU).
 
 - **Encrypted Persistent Clipboard History & Content Management (New in v0.7.0 — [User Guide](docs/CLIPBOARD_HISTORY_USER_GUIDE.md))**:
   - **Multi-Format Vault & Deduplicated CAS Storage**: Captures plain text, HTML, RTF, URLs (with domain extraction), lossless images (with pure-stdlib encrypted PNG thumbnails), file/folder selections (detecting moved/deleted `UNAVAILABLE_FILES`), and source app executable (`GetClipboardOwner`/`GetForegroundWindow`), stored in SQLite WAL (`SCHEMA_VERSION = 1`) + refcounted content-addressed blobs under `%LOCALAPPDATA%\UniversalClipboard\default\history\`.
@@ -85,7 +90,7 @@ powershell -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1
 ```
 Output artifacts (ignored by Git, audited for zero bundled secrets):
 - `dist\UniversalClipboard.exe` (`--onefile --windowed`, launches GUI cleanly on double-click; supports `gui --background` for silent tray start)
-- `dist\UniversalClipboard-v0.7.0-win64-portable.zip` (`.exe` + design system, clipboard history user guide, architecture, installation, pairing, file transfer, formats, security & reliability guides)
+- `dist\UniversalClipboard-v0.8.0-win64-portable.zip` (`.exe` + performance report, design system, clipboard history user guide, architecture, installation, pairing, file transfer, formats, security & reliability guides)
 
 ---
 
@@ -105,7 +110,7 @@ $env:PYTHONPATH = "$PWD\src"
 ```powershell
 .\.venv\Scripts\pytest.exe tests -v -s -rs
 ```
-Expected result in a standard Windows desktop session: **`69 passed`** (all v0.1–v0.5 regression suites + 6 new V0.6 multi-device mesh, convergence, isolation, blocking, and fleet UI tests). *(Inside restricted sandboxes, Win32 clipboard write tests skip cleanly with `winerror=5`.)*
+Expected result in a standard Windows desktop session: **`81 passed`** (all v0.1–v0.7 regression suites + 6 new V0.8 binary AEAD, file-batch, 10k history, 16-node mesh, soak & tray efficiency tests). *(Inside restricted sandboxes, Win32 clipboard write tests skip cleanly with `winerror=5`.)*
 
 ### 3. Run the Self-Contained Dual-Instance Loopback Demo
 ```powershell
@@ -172,8 +177,9 @@ Type `help` in the daemon console for commands (`pair`, `peers`, `inbox`, `apply
 - **Windows Packaging (`packaging/`)**:
   - `make_icon.py`, `win_entry.py`, `universal_clipboard.spec`, `file_version_info.txt`, `build_windows.ps1`, `assets/uclip.ico`
 - **Automated Tests (`tests/`)**:
-  - `test_crypto_and_storage.py`, `test_sync_engine.py`, `test_network_and_e2e.py`, `test_multiprocess_ipc.py`, `test_gui_v011.py`, `test_v02_networking_and_packaging.py`, `test_security_audit_v021.py`, `test_reliability_v022.py`, `test_background_tray_v023.py`, `test_multiformat_v030.py`, `test_physical_regressions_v031.py`, `test_file_transfers_v040.py`, `test_ui_v050.py`, `test_multidevice_v060.py`, `test_history_v070.py`
+  - `test_crypto_and_storage.py`, `test_sync_engine.py`, `test_network_and_e2e.py`, `test_multiprocess_ipc.py`, `test_gui_v011.py`, `test_v02_networking_and_packaging.py`, `test_security_audit_v021.py`, `test_reliability_v022.py`, `test_background_tray_v023.py`, `test_multiformat_v030.py`, `test_physical_regressions_v031.py`, `test_file_transfers_v040.py`, `test_ui_v050.py`, `test_multidevice_v060.py`, `test_history_v070.py`, `test_performance_v080.py`
 - **Deliverable Documentation (`docs/`)**:
+  - [PERFORMANCE_ENGINEERING.md](docs/PERFORMANCE_ENGINEERING.md) — Before/After V0.8 benchmarks (`64 MiB` at `89.03 MB/s`, `100k` history, `20`-node mesh, packaged EXE startup/RAM) & 72h soak procedure
   - [CLIPBOARD_HISTORY_USER_GUIDE.md](docs/CLIPBOARD_HISTORY_USER_GUIDE.md) — Search, pinning, snippets, collections, exclusions, encrypted vault, `Ctrl+Alt+V` picker & opt-in sync guide
   - [DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md) — Frontend framework evaluation, Design System tokens, component library, ViewModels & keyboard shortcuts
   - [FILE_TRANSFER_ARCHITECTURE.md](docs/FILE_TRANSFER_ARCHITECTURE.md) — `CF_HDROP` + `Preferred DropEffect` design, bounded streaming, AEAD priority scheduler, staging & threat mitigations

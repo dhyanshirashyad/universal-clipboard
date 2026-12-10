@@ -35,6 +35,67 @@ from uclip.files.security import (
 from uclip.files.staging import StagingManager
 
 _MAX_RETAINED_TRANSFERS = 25
+_SMALL_FILE_BATCH_THRESHOLD = 32_768
+_SMALL_FILE_BATCH_MAX_ITEMS = 64
+
+
+def _read_single_chunk_file(src_path: Path, expected_size: int, expected_sha256: str) -> bytes:
+    """Read an entire single-chunk source file, validate length and SHA-256, and close immediately."""
+    with src_path.open("rb") as fh:
+        buf = fh.read(expected_size + 1)
+    if len(buf) < expected_size:
+        raise RuntimeError(f"Source file shrunk mid-transfer: {src_path.name}")
+    if len(buf) > expected_size:
+        raise RuntimeError(f"Source file grew mid-transfer: {src_path.name}")
+    if hashlib.sha256(buf).hexdigest() != expected_sha256:
+        raise RuntimeError(f"Source file checksum changed mid-transfer: {src_path.name}")
+    return buf
+
+
+def _read_small_files_batch(
+    batch: list[tuple[int, FileEntrySpec, Path]],
+) -> tuple[bytes, list[dict[str, Any]]]:
+    """Read and verify multiple small files in one executor call without per-file thread hops."""
+    chunks: list[bytes] = []
+    metas: list[dict[str, Any]] = []
+    for fidx, entry, src_path in batch:
+        if not os.path.lexists(src_path):
+            raise FileNotFoundError(f"Source file missing during transfer: {entry.rel_path}")
+        if entry.size == 0:
+            data = b""
+            with src_path.open("rb") as fh:
+                if fh.read(1):
+                    raise RuntimeError(f"Source file grew mid-transfer: {entry.rel_path}")
+        else:
+            data = _read_single_chunk_file(src_path, entry.size, entry.sha256)
+        chunks.append(data)
+        metas.append(
+            {
+                "file_index": fidx,
+                "rel_path": entry.rel_path,
+                "size": entry.size,
+                "sha256": entry.sha256,
+            }
+        )
+    return b"".join(chunks), metas
+
+
+def _write_small_files_batch(
+    targets: list[tuple[Path, str, memoryview | bytes]],
+) -> None:
+    """Verify SHA-256 slices and atomically stage each small file in one executor call."""
+    suffix_base = uuid.uuid4().hex[:8]
+    for idx, (target_final, expected_sha, data_slice) in enumerate(targets):
+        if hashlib.sha256(data_slice).hexdigest() != expected_sha:
+            raise FileSecurityError(f"SHA-256 verification failed on {target_final.name}")
+        parent = target_final.parent
+        if not parent.exists():
+            parent.mkdir(parents=True, exist_ok=True)
+        part_path = target_final.with_name(f".{target_final.name}.{suffix_base}.{idx}.part")
+        with part_path.open("wb") as fh:
+            if len(data_slice) > 0:
+                fh.write(data_slice)
+        os.replace(part_path, target_final)
 
 
 @dataclass(slots=True)
@@ -99,6 +160,7 @@ class FileTransferManager:
         on_files_staged: Callable[[tuple[str, ...]], None],
         on_history_files: Callable[[tuple[str, ...], str, str, int], None] | None = None,
         on_state_change: Callable[[], None] | None = None,
+        peer_supports_feature: Callable[[str, str], bool] | None = None,
     ) -> None:
         self.local_device_id = local_device_id
         self.local_device_name = local_device_name
@@ -110,6 +172,7 @@ class FileTransferManager:
         self._on_files_staged = on_files_staged
         self._on_history_files = on_history_files
         self._on_state_change = on_state_change
+        self._peer_supports_feature = peer_supports_feature
 
         self.staging = StagingManager(
             config.data_dir / "staging",
@@ -122,6 +185,7 @@ class FileTransferManager:
         self._outgoing: dict[str, _OutgoingTransferState] = {}
         self._incoming: dict[str, _IncomingTransferState] = {}
         self._history_order: deque[str] = deque(maxlen=max(25, config.max_file_transfer_history))
+        self._last_notify_monotonic: float = 0.0
         self.shared_walk_saves: int = 0
 
         # Stats
@@ -136,7 +200,19 @@ class FileTransferManager:
         self._loop = loop
 
     def _notify(self) -> None:
+        self._last_notify_monotonic = time.monotonic()
         if self._on_state_change is not None:
+            try:
+                self._on_state_change()
+            except Exception:
+                pass
+
+    def _notify_throttled(self, min_interval_s: float = 0.06) -> None:
+        if self._on_state_change is None:
+            return
+        now = time.monotonic()
+        if (now - self._last_notify_monotonic) >= min_interval_s:
+            self._last_notify_monotonic = now
             try:
                 self._on_state_change()
             except Exception:
@@ -367,22 +443,76 @@ class FileTransferManager:
                 self._notify()
                 return
 
-            # Step 3: Stream chunks sequentially with bounded in-memory chunk window.
+            # Step 3: Stream chunks/batches sequentially with bounded memory window.
             prog.state = TransferState.TRANSFERRING
             prog.started_monotonic = time.monotonic()
             prog.updated_monotonic = prog.started_monotonic
             self._notify()
 
             chunk_size = self.config.file_chunk_bytes
-            window_bytes = chunk_size * 16  # Max ~2 MiB unacknowledged in flight
+            window_bytes = chunk_size * 16  # 4 MiB default unacknowledged flow window
             file_entries = [e for e in manifest.entries if not e.is_dir]
+            peer_can_batch = (
+                self._peer_supports_feature is not None
+                and self._peer_supports_feature(state.peer_device_id, "ft_batch_v1")
+            )
 
-            for file_idx, entry in enumerate(file_entries):
+            file_idx = 0
+            total_files = len(file_entries)
+            while file_idx < total_files:
                 if state.cancelled:
                     raise asyncio.CancelledError()
+                entry = file_entries[file_idx]
                 src_path = state.source_map.get(entry.rel_path)
                 if src_path is None or not os.path.lexists(src_path):
                     raise FileNotFoundError(f"Source file missing during transfer: {entry.rel_path}")
+
+                # Fast path A: Batch consecutive small files into one encrypted `ft_batch` frame.
+                if peer_can_batch and entry.size <= _SMALL_FILE_BATCH_THRESHOLD and file_idx + 1 < total_files:
+                    batch: list[tuple[int, FileEntrySpec, Path]] = []
+                    batch_bytes = 0
+                    j = file_idx
+                    while j < total_files and len(batch) < _SMALL_FILE_BATCH_MAX_ITEMS:
+                        cand = file_entries[j]
+                        if cand.size > _SMALL_FILE_BATCH_THRESHOLD:
+                            break
+                        if batch and (batch_bytes + cand.size) > chunk_size:
+                            break
+                        cand_path = state.source_map.get(cand.rel_path)
+                        if cand_path is None:
+                            raise FileNotFoundError(f"Source file missing during transfer: {entry.rel_path}")
+                        batch.append((j, cand, cand_path))
+                        batch_bytes += cand.size
+                        j += 1
+                    if len(batch) >= 2:
+                        raw_blob, item_metas = await loop.run_in_executor(None, _read_small_files_batch, batch)
+                        while (prog.bytes_transferred - state.acked_bytes) > window_bytes and not state.cancelled:
+                            state.ack_event.clear()
+                            await asyncio.wait_for(state.ack_event.wait(), timeout=15.0)
+                        if state.cancelled:
+                            raise asyncio.CancelledError()
+                        await self._send_chunk(
+                            state.peer_device_id,
+                            "ft_batch",
+                            tid,
+                            {
+                                "transfer_id": tid,
+                                "start_index": file_idx,
+                                "items": item_metas,
+                                "chunk_bytes": raw_blob,
+                            },
+                        )
+                        prog.bytes_transferred += len(raw_blob)
+                        prog.files_completed += len(batch)
+                        now = time.monotonic()
+                        elapsed = max(0.001, now - (prog.started_monotonic or now))
+                        prog.speed_bps = prog.bytes_transferred / elapsed
+                        rem = max(0, prog.total_bytes - prog.bytes_transferred)
+                        prog.eta_seconds = (rem / prog.speed_bps) if prog.speed_bps > 1.0 else None
+                        prog.updated_monotonic = now
+                        self._notify_throttled()
+                        file_idx += len(batch)
+                        continue
 
                 # Zero-byte file sends single empty EOF chunk cleanly.
                 if entry.size == 0:
@@ -395,16 +525,58 @@ class FileTransferManager:
                             "file_index": file_idx,
                             "rel_path": entry.rel_path,
                             "offset": 0,
-                            "chunk_b64": "",
+                            "chunk_bytes": b"",
                             "eof": True,
                             "file_sha256": entry.sha256,
                         },
                     )
                     prog.files_completed += 1
                     prog.updated_monotonic = time.monotonic()
-                    self._notify()
+                    self._notify_throttled()
+                    file_idx += 1
                     continue
 
+                # Fast path B: Single-chunk file read/verified/closed in ONE executor hop.
+                if entry.size <= chunk_size:
+                    buf = await loop.run_in_executor(
+                        None,
+                        _read_single_chunk_file,
+                        src_path,
+                        entry.size,
+                        entry.sha256,
+                    )
+                    while (prog.bytes_transferred - state.acked_bytes) > window_bytes and not state.cancelled:
+                        state.ack_event.clear()
+                        await asyncio.wait_for(state.ack_event.wait(), timeout=15.0)
+                    if state.cancelled:
+                        raise asyncio.CancelledError()
+                    await self._send_chunk(
+                        state.peer_device_id,
+                        "ft_chunk",
+                        tid,
+                        {
+                            "transfer_id": tid,
+                            "file_index": file_idx,
+                            "rel_path": entry.rel_path,
+                            "offset": 0,
+                            "chunk_bytes": buf,
+                            "eof": True,
+                            "file_sha256": entry.sha256,
+                        },
+                    )
+                    prog.bytes_transferred += len(buf)
+                    prog.files_completed += 1
+                    now = time.monotonic()
+                    elapsed = max(0.001, now - (prog.started_monotonic or now))
+                    prog.speed_bps = prog.bytes_transferred / elapsed
+                    rem = max(0, prog.total_bytes - prog.bytes_transferred)
+                    prog.eta_seconds = (rem / prog.speed_bps) if prog.speed_bps > 1.0 else None
+                    prog.updated_monotonic = now
+                    self._notify_throttled()
+                    file_idx += 1
+                    continue
+
+                # Multi-chunk bounded-memory streaming for large files (> chunk_size).
                 live_hasher = hashlib.sha256()
                 offset = 0
                 fh = await loop.run_in_executor(None, lambda p=src_path: p.open("rb"))
@@ -429,7 +601,7 @@ class FileTransferManager:
                             if live_hasher.hexdigest() != entry.sha256:
                                 raise RuntimeError(f"Source file checksum changed mid-transfer: {entry.rel_path}")
 
-                        # Flow-control window: wait briefly if unacked bytes exceed 2 MiB.
+                        # Flow-control window: wait briefly if unacked bytes exceed window.
                         while (prog.bytes_transferred - state.acked_bytes) > window_bytes and not state.cancelled:
                             state.ack_event.clear()
                             await asyncio.wait_for(state.ack_event.wait(), timeout=15.0)
@@ -441,7 +613,7 @@ class FileTransferManager:
                             "file_index": file_idx,
                             "rel_path": entry.rel_path,
                             "offset": offset,
-                            "chunk_b64": base64.b64encode(buf).decode("ascii"),
+                            "chunk_bytes": buf,
                             "eof": is_eof,
                         }
                         if is_eof:
@@ -458,9 +630,10 @@ class FileTransferManager:
                         prog.updated_monotonic = now
                         if is_eof:
                             prog.files_completed += 1
-                        self._notify()
+                        self._notify_throttled()
                 finally:
                     await loop.run_in_executor(None, fh.close)
+                file_idx += 1
 
             # Wait for receiver cryptographic SHA-256 finalization ACK
             prog.state = TransferState.FINALIZING
@@ -524,6 +697,8 @@ class FileTransferManager:
             self._handle_accept(peer_device_id, payload)
         elif msg_type == "ft_chunk":
             await self._handle_chunk(peer_device_id, payload)
+        elif msg_type == "ft_batch":
+            await self._handle_batch(peer_device_id, payload)
         elif msg_type == "ft_ack":
             self._handle_ack(peer_device_id, payload)
         elif msg_type == "ft_complete":
@@ -724,6 +899,139 @@ class FileTransferManager:
         st.remote_complete_reason = str(payload.get("reason", ""))
         st.complete_event.set()
 
+    async def _finalize_incoming_if_complete(self, inc: _IncomingTransferState, peer_device_id: str) -> None:
+        if inc.cur_file_index < len(inc.file_entries) or inc.inc_dir is None:
+            return
+        tid = inc.transfer_id
+        inc.progress.state = TransferState.FINALIZING
+        self._notify()
+        staged_roots = self.staging.finalize_transfer(inc.manifest, inc.inc_dir)
+        inc.inc_dir = None
+        inc.progress.state = TransferState.COMPLETED
+        inc.progress.staged_paths = staged_roots
+        inc.progress.stage_dir = str(Path(staged_roots[0]).parent) if staged_roots else ""
+        inc.progress.eta_seconds = 0.0
+        inc.progress.updated_monotonic = time.monotonic()
+        self.files_received_count += max(1, inc.manifest.file_count)
+        self.bytes_received_total += inc.manifest.total_bytes
+        self.last_speed_bps = inc.progress.speed_bps
+        self._send_control(
+            peer_device_id,
+            "ft_complete",
+            tid,
+            {"transfer_id": tid, "success": True, "reason": "ok"},
+        )
+        self.logger.info(
+            "FileRx Complete: tid=%s peer=%s files=%d bytes=%d speed=%.2f MB/s",
+            tid[:10],
+            peer_device_id[:12],
+            inc.manifest.file_count,
+            inc.manifest.total_bytes,
+            inc.progress.speed_bps / (1024 * 1024),
+            extra={"stage": "apply"},
+        )
+        if staged_roots:
+            if self._on_history_files is not None:
+                try:
+                    self._on_history_files(
+                        staged_roots,
+                        peer_device_id,
+                        inc.progress.peer_device_name,
+                        inc.manifest.total_bytes,
+                    )
+                except Exception:
+                    pass
+            self._on_files_staged(staged_roots)
+        self._notify()
+
+    async def _handle_batch(self, peer_device_id: str, payload: dict[str, Any]) -> None:
+        tid = str(payload.get("transfer_id", ""))
+        inc = self._incoming.get(tid)
+        if inc is None or inc.peer_device_id != peer_device_id or inc.cancelled or inc.inc_dir is None:
+            return
+        if inc.progress.state != TransferState.TRANSFERRING:
+            return
+
+        try:
+            if inc.cur_fh is not None or inc.cur_file_bytes != 0:
+                raise FileSecurityError("Cannot accept ft_batch mid-file")
+            raw_blob = payload.get("chunk_bytes")
+            if isinstance(raw_blob, (bytes, bytearray)):
+                blob = bytes(raw_blob)
+            else:
+                b64 = payload.get("data_b64") or payload.get("chunk_b64")
+                if not isinstance(b64, str):
+                    raise FileSecurityError("Malformed ft_batch payload")
+                blob = base64.b64decode(b64.encode("ascii"), validate=True) if b64 else b""
+
+            if len(blob) > self.config.file_chunk_bytes * 2:
+                raise FileSecurityError("ft_batch payload exceeds allowed chunk bound")
+            items = payload.get("items")
+            if not isinstance(items, list) or not (1 <= len(items) <= _SMALL_FILE_BATCH_MAX_ITEMS):
+                raise FileSecurityError("Invalid ft_batch item count")
+
+            blob_mv = memoryview(blob)
+            offset = 0
+            write_targets: list[tuple[Path, str, memoryview]] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    raise FileSecurityError("Invalid ft_batch item object")
+                fidx = item.get("file_index")
+                rel_path = item.get("rel_path")
+                item_size = item.get("size")
+                item_sha = item.get("sha256")
+                if (
+                    not isinstance(fidx, int)
+                    or fidx != inc.cur_file_index + len(write_targets)
+                    or fidx >= len(inc.file_entries)
+                    or not isinstance(rel_path, str)
+                    or not isinstance(item_size, int)
+                    or item_size < 0
+                    or not isinstance(item_sha, str)
+                ):
+                    raise FileSecurityError("Invalid or out-of-order ft_batch item metadata")
+                entry = inc.file_entries[fidx]
+                if rel_path != entry.rel_path or item_size != entry.size or item_sha != entry.sha256:
+                    raise FileSecurityError("ft_batch item disagrees with signed manifest")
+                if offset + item_size > len(blob):
+                    raise FileSecurityError("ft_batch slice exceeds buffer length")
+                target_final = safe_resolve_within(inc.inc_dir, entry.rel_path)
+                write_targets.append((target_final, entry.sha256, blob_mv[offset : offset + item_size]))
+                offset += item_size
+
+            if offset != len(blob):
+                raise FileSecurityError("ft_batch trailing unreferenced bytes")
+
+            loop = self._loop or asyncio.get_running_loop()
+            await loop.run_in_executor(None, _write_small_files_batch, write_targets)
+
+            inc.cur_file_index += len(write_targets)
+            inc.cur_file_bytes = 0
+            inc.progress.files_completed += len(write_targets)
+            inc.progress.bytes_transferred += len(blob)
+            now = time.monotonic()
+            elapsed = max(0.001, now - (inc.progress.started_monotonic or now))
+            inc.progress.speed_bps = inc.progress.bytes_transferred / elapsed
+            rem = max(0, inc.progress.total_bytes - inc.progress.bytes_transferred)
+            inc.progress.eta_seconds = (rem / inc.progress.speed_bps) if inc.progress.speed_bps > 1.0 else None
+            inc.progress.updated_monotonic = now
+
+            inc.chunks_since_ack = 0
+            self._send_control(
+                peer_device_id,
+                "ft_ack",
+                tid,
+                {"transfer_id": tid, "bytes_received": inc.progress.bytes_transferred},
+            )
+            if inc.cur_file_index >= len(inc.file_entries):
+                await self._finalize_incoming_if_complete(inc, peer_device_id)
+            else:
+                self._notify_throttled()
+        except Exception as exc:
+            err_msg = str(exc) or exc.__class__.__name__
+            self._fail_incoming(inc, err_msg)
+            self._send_control(peer_device_id, "ft_complete", tid, {"transfer_id": tid, "success": False, "reason": err_msg})
+
     async def _handle_chunk(self, peer_device_id: str, payload: dict[str, Any]) -> None:
         tid = str(payload.get("transfer_id", ""))
         inc = self._incoming.get(tid)
@@ -736,7 +1044,8 @@ class FileTransferManager:
             fidx = payload.get("file_index")
             rel_path = payload.get("rel_path")
             offset = payload.get("offset")
-            chunk_b64 = payload.get("chunk_b64")
+            raw_blob = payload.get("chunk_bytes")
+            chunk_b64 = payload.get("chunk_b64") or payload.get("data_b64")
             eof = bool(payload.get("eof", False))
             if (
                 not isinstance(fidx, int)
@@ -744,13 +1053,17 @@ class FileTransferManager:
                 or fidx >= len(inc.file_entries)
                 or not isinstance(rel_path, str)
                 or not isinstance(offset, int)
-                or not isinstance(chunk_b64, str)
             ):
+                raise FileSecurityError("Malformed or out-of-order file chunk")
+            if isinstance(raw_blob, (bytes, bytearray)):
+                raw_chunk = bytes(raw_blob)
+            elif isinstance(chunk_b64, str):
+                raw_chunk = base64.b64decode(chunk_b64.encode("ascii"), validate=True) if chunk_b64 else b""
+            else:
                 raise FileSecurityError("Malformed or out-of-order file chunk")
             entry = inc.file_entries[fidx]
             if rel_path != entry.rel_path or offset != inc.cur_file_bytes:
                 raise FileSecurityError("File chunk rel_path/offset mismatch")
-            raw_chunk = base64.b64decode(chunk_b64.encode("ascii"), validate=True) if chunk_b64 else b""
             if len(raw_chunk) > self.config.file_chunk_bytes * 2:
                 raise FileSecurityError("Chunk size exceeds allowed transfer bound")
             if inc.cur_file_bytes + len(raw_chunk) > entry.size:
@@ -758,7 +1071,8 @@ class FileTransferManager:
 
             if inc.cur_fh is None:
                 target_final = safe_resolve_within(inc.inc_dir, entry.rel_path)
-                target_final.parent.mkdir(parents=True, exist_ok=True)
+                if not target_final.parent.exists():
+                    target_final.parent.mkdir(parents=True, exist_ok=True)
                 part_path = target_final.with_name(f".{target_final.name}.{uuid.uuid4().hex[:8]}.part")
                 inc.cur_final_path = target_final
                 inc.cur_part_path = part_path
@@ -797,7 +1111,7 @@ class FileTransferManager:
                 inc.cur_file_bytes = 0
                 inc.progress.files_completed += 1
 
-            if inc.chunks_since_ack >= 8 or eof:
+            if inc.chunks_since_ack >= 12 or eof:
                 inc.chunks_since_ack = 0
                 self._send_control(
                     peer_device_id,
@@ -807,46 +1121,9 @@ class FileTransferManager:
                 )
 
             if inc.cur_file_index >= len(inc.file_entries):
-                inc.progress.state = TransferState.FINALIZING
-                self._notify()
-                staged_roots = self.staging.finalize_transfer(inc.manifest, inc.inc_dir)
-                inc.inc_dir = None
-                inc.progress.state = TransferState.COMPLETED
-                inc.progress.staged_paths = staged_roots
-                inc.progress.stage_dir = str(Path(staged_roots[0]).parent) if staged_roots else ""
-                inc.progress.eta_seconds = 0.0
-                inc.progress.updated_monotonic = time.monotonic()
-                self.files_received_count += max(1, inc.manifest.file_count)
-                self.bytes_received_total += inc.manifest.total_bytes
-                self.last_speed_bps = inc.progress.speed_bps
-                self._send_control(
-                    peer_device_id,
-                    "ft_complete",
-                    tid,
-                    {"transfer_id": tid, "success": True, "reason": "ok"},
-                )
-                self.logger.info(
-                    "FileRx Complete: tid=%s peer=%s files=%d bytes=%d speed=%.2f MB/s",
-                    tid[:10],
-                    peer_device_id[:12],
-                    inc.manifest.file_count,
-                    inc.manifest.total_bytes,
-                    inc.progress.speed_bps / (1024 * 1024),
-                    extra={"stage": "apply"},
-                )
-                if staged_roots:
-                    if self._on_history_files is not None:
-                        try:
-                            self._on_history_files(
-                                staged_roots,
-                                peer_device_id,
-                                inc.progress.peer_device_name,
-                                inc.manifest.total_bytes,
-                            )
-                        except Exception:
-                            pass
-                    self._on_files_staged(staged_roots)
-            self._notify()
+                await self._finalize_incoming_if_complete(inc, peer_device_id)
+            else:
+                self._notify_throttled()
         except Exception as exc:
             err_msg = str(exc) or exc.__class__.__name__
             self._fail_incoming(inc, err_msg)

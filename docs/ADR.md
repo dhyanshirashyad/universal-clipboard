@@ -281,3 +281,21 @@ Every major architectural decision for **Universal Clipboard v0.1** is documente
    - *Pros*: Zero extra native dependencies, sub-35 ms search at 50k rows, refcounted binary deduplication, automatic DB corruption quarantine, and zero impact on live clipboard sync latency (`15.16 ms` avg under 10k active records).
    - *Cons*: Deleting SQLite/CAS records unlinks files normally rather than guaranteeing flash-block erasure across SSD wear-leveling; deterministic token HMACs allow exact same-term frequency correlation if an attacker steals `history.db` offline without DPAPI keys (mitigated by DB access scoping and pruning).
 6. **How it affects future development**: `HistoryStore` schema migrations (`schema_meta`) and `HistoryCryptoVault` provide a clean local foundation for V0.8+ Windows Hello gating, selective workspace retention rules, and cross-platform adapters.
+
+---
+
+## ADR-19 (v0.8.0): Negotiated Binary AEAD Framing, Small-File Batching & Event-Driven Caching
+
+1. **What was selected**:
+   - **Feature-Negotiated Zero-Base64 Binary AEAD Frames (`bin_aead_v1`)** in `uclip.network.framing` (`0x02` magic byte) + `SessionCipher.encrypt_binary` / `decrypt_binary` sharing exact monotonic replay counters and binary header AAD with `encrypt_json` / `decrypt_json`.
+   - **Small-File Batching (`ft_batch_v1`)** + **256 KiB File Chunks / 4 MiB Ack Window** + single-hop `_read_single_chunk_file` / throttled ~16 Hz UI progress notifications in `FileTransferManager`.
+   - **Write-Invalidated Caches & Schema v2 Covering Indexes**: `StagingManager.ready_usage_bytes()`, `HistoryStore` `SCHEMA_VERSION = 2` (`idx_items_stats_cover`, 16 MiB SQLite cache, 64 MiB mmap, write-invalidated `stats()`), shallow `dataclasses.replace` in `TrustedPeerStore`, lazy CLI imports, `8 ms` Win32 settle coalesce, `SettingsView` diffing, and pausing `_refresh_timer` when hidden to tray.
+2. **How it works**: Inside the post-TLS encrypted `sync_ready` handshake, peers advertise `["bin_aead_v1", "ft_batch_v1"]`. Binary-capable sessions send large PNG/RTF events and streamed `ft_chunk`/`ft_batch` payloads as length-prefixed binary frames with a 47-byte structured AAD header (`_BIN_HDR`) instead of inner+outer base64 inside UTF-8 JSON (`13.52 MB/s` -> `667.92 MB/s`). Consecutive small files (`<= 32 KiB`, up to 64 files / 256 KiB per batch) bundle into one `ft_batch` frame with per-file SHA-256 verification and single executor I/O hops. Legacy V0.7 peers receive automatic JSON-base64 fallback (`chunk_b64`).
+3. **Why selected**: Baseline profiling (`scripts/benchmark_v080.py`) proved double-base64 JSON encoding dominated CPU during large file transfers (`10.50 MB/s`) and chunked PNG sync (`1710.31 ms`), while `HistoryStore.stats()` (`420.4 ms` at 100k rows) and uncached `os.walk` staging scans (`4.53 ms`) polluted UI `snapshot()` polling. Targeting the measured wire and caching root causes yielded an `80.1×` PNG speedup (`21.36 ms`), `8.48×` 64 MiB throughput increase (`89.03 MB/s`, `+0.91 MB` WS delta), `20.2×` faster 100k cold stats, and `0.0%` idle tray CPU without weakening TLS 1.3, ChaCha20-Poly1305 AEAD, or SHA-256 verification.
+4. **Alternatives considered**:
+   - *Protobuf / MessagePack replacing all JSON frames*: Adds third-party serialization dependencies and alters control/handshake schemas unnecessarily; keeping JSON for low-frequency control frames and binary AEAD exclusively for high-volume bulk frames preserves readability and zero extra dependencies.
+   - *Disabling per-file SHA-256 or increasing memory buffers unboundedly*: Violates end-to-end cryptographic integrity and bounded-memory guarantees (`<1 MB` RAM delta).
+5. **Advantages and disadvantages**:
+   - *Pros*: Dramatic CPU, latency, and throughput improvements with backward compatibility to V0.7.0 peers, shared replay-counter security, and no new third-party libraries.
+   - *Cons*: Two frame paths (`0x02` binary and JSON fallback) must both be covered by negative security tests (`tests/test_performance_v080.py`).
+6. **How it affects future development**: Establishes clean wire negotiation (`features` in `sync_ready`) and reusable benchmark baselines (`scripts/benchmark_v080.py`) for future V0.9–V1.x releases (macOS/Linux/mobile clients and V1.3 resumable bitmap transfers).

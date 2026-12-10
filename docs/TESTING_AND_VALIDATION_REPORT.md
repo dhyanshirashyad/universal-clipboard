@@ -329,3 +329,15 @@ This report records actual test executions observed on **Windows 11 (`win32`, Py
 
 - **Live Sync Impact Under 10,000 Active History Items**: Average **`15.16 ms`** (max `15.62 ms`) across 5 simulated clipboard copies (`0.09–0.22 ms` Stage 10 apply; `2.1–2.5 ms` receipt RTT).
 - **Status**: **PASS (Scalability & Latency Targets Exceeded on Single Host) / PENDING (Physical Two-PC Confirmation)**
+
+---
+
+### TC-41: v0.8.0 Binary AEAD Security, Fallback & Small-File Batch Verification (`tests/test_performance_v080.py`)
+- **Objective**: Verify shared monotonic replay-counter protection across mixed JSON/`0x02` binary frames, tampered header/ciphertext/type-code `CipherError` rejection, automatic legacy JSON fallback with V0.7 peers, `120`-item `ft_batch` integrity (with zero-byte & Unicode files), staging byte-cache coherence, and path-traversal rejection inside forged `ft_batch` payloads.
+- **Actual Result**: All assertions passed cleanly (`tests/test_performance_v080.py`).
+- **Status**: **PASS (Automated Security, Interoperability & Loopback Integration)**
+
+### TC-42: v0.8.0 History `100k` Scale, `16`-Node Mesh, `100`-Copy Soak & Tray Efficiency (`tests/test_performance_v080.py`, `scripts/benchmark_v080.py`)
+- **Objective**: Benchmark V0.7.0 vs V0.8.0 across microbenchmarks, clipboard formats, `64 MiB` + `200`-file transfers, `1k`–`100k` history tables, `2`–`20` P2P TLS nodes (`190` links), hidden-to-tray `_refresh_timer` pause, packaged `--onefile` EXE startup/RAM, and `100`-copy burst soak leak checks.
+- **Actual Result**: Recorded **`667.92 MB/s`** bulk binary AEAD, **`21.36 ms`** PNG sync (`80.1×`), **`89.03 MB/s`** (`0.718 s`, `+0.91 MB` WS delta) `64 MiB` file transfer (`8.48×`), **`19.27 ms`** mid-stream preemption (`6.53×`), **`20.80 ms`** cold `100k` history `stats()` (`<0.01 ms` cached), **`0` leaked asyncio tasks** / `<8 MiB` `tracemalloc` delta in 100-copy soak, **`0.0%` idle CPU** in controller & packaged tray (`114.48 MB` WS / `55.25 MB` Private, `3,952.5 ms` warm boot). See [PERFORMANCE_ENGINEERING.md](PERFORMANCE_ENGINEERING.md).
+- **Status**: **PASS (Loopback / Automated Single-Host Benchmarks) / PENDING (Physical Two-Laptop Wi-Fi + 72h Extended Soak Validation)**

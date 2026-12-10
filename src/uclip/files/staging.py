@@ -49,6 +49,7 @@ class StagingManager:
 
         self.incomplete_root.mkdir(parents=True, exist_ok=True)
         self.ready_root.mkdir(parents=True, exist_ok=True)
+        self._cached_ready_bytes: int | None = None
         self.cleanup_incomplete_on_startup()
 
     def cleanup_incomplete_on_startup(self) -> int:
@@ -118,18 +119,38 @@ class StagingManager:
             staged_roots.append(str(dst_root.resolve()))
 
         shutil.rmtree(inc_dir, ignore_errors=True)
+        if self._cached_ready_bytes is not None:
+            self._cached_ready_bytes += max(0, manifest.total_bytes)
         return tuple(staged_roots)
 
-    def ready_usage_bytes(self) -> int:
-        if not self.ready_root.exists():
-            return 0
+    @staticmethod
+    def _dir_size_scandir(root: Path) -> int:
         total = 0
-        for root, _dirs, files in os.walk(self.ready_root):
-            for fname in files:
-                try:
-                    total += os.lstat(Path(root) / fname).st_size
-                except OSError:
-                    pass
+        stack = [str(root)]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                            elif entry.is_file(follow_symlinks=False):
+                                total += entry.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+        return total
+
+    def ready_usage_bytes(self) -> int:
+        if self._cached_ready_bytes is not None:
+            return self._cached_ready_bytes
+        if not self.ready_root.exists():
+            self._cached_ready_bytes = 0
+            return 0
+        total = self._dir_size_scandir(self.ready_root)
+        self._cached_ready_bytes = total
         return total
 
     def prune_ready_to_fit(
@@ -141,6 +162,7 @@ class StagingManager:
         """Evict oldest completed staging buckets if total exceeds `max_storage_bytes`."""
         protected = protected_dirs or set()
         if not self.ready_root.exists():
+            self._cached_ready_bytes = 0
             return 0
         buckets = []
         for child in self.ready_root.iterdir():
@@ -158,24 +180,21 @@ class StagingManager:
         for _mtime, bucket in buckets:
             if cur_bytes + incoming_bytes <= self.max_storage_bytes:
                 break
-            bsize = 0
-            for r, _d, fs in os.walk(bucket):
-                for fn in fs:
-                    try:
-                        bsize += os.lstat(Path(r) / fn).st_size
-                    except OSError:
-                        pass
+            bsize = self._dir_size_scandir(bucket)
             shutil.rmtree(bucket, ignore_errors=True)
             cur_bytes = max(0, cur_bytes - bsize)
             removed += 1
+        self._cached_ready_bytes = cur_bytes
         return removed
 
     def clear_all_ready(self) -> int:
         """Explicitly clear all finished staging buckets."""
         removed = 0
         if not self.ready_root.exists():
+            self._cached_ready_bytes = 0
             return 0
         for child in list(self.ready_root.iterdir()):
             shutil.rmtree(child, ignore_errors=True)
             removed += 1
+        self._cached_ready_bytes = 0
         return removed

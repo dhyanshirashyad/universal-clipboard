@@ -323,14 +323,15 @@ class SyncEngine:
                 return None
 
         # Record safe local copy in encrypted history even while offline (never queued for replay).
-        source_app = self.clipboard.get_source_app_name() or ""
-        self._emit_history_bundle(
-            bundle.representations,
-            self.device_id,
-            self.device_name,
-            source_app,
-            False,
-        )
+        if self._on_history_bundle is not None and self.config.history_enabled and not self.config.history_paused:
+            source_app = self.clipboard.get_source_app_name() or ""
+            self._emit_history_bundle(
+                bundle.representations,
+                self.device_id,
+                self.device_name,
+                source_app,
+                False,
+            )
 
         # When disconnected (zero eligible online peers), record as local baseline & do NOT emit/queue
         # automatic background copies. Explicit manual triggers (`bypass_offline_gate=True`) still
