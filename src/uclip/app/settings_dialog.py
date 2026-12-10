@@ -54,6 +54,7 @@ class SettingsDialog:
             master=self.win,
             value=snap.respect_os_privacy_formats and snap.sensitive_pattern_filter,
         )
+        self.var_lock_pause = tk.BooleanVar(master=self.win, value=snap.pause_on_screen_lock)
         self.var_theme = tk.StringVar(master=self.win, value=palette.name)
 
         self._build()
@@ -127,6 +128,12 @@ class SettingsDialog:
             "Sensitive clipboard protection (recommended)",
             "Honors OS clipboard exclusion markers and blocks recognizable private keys and API tokens.",
             self.var_priv,
+        )
+        self._add_toggle(
+            priv_card,
+            "Pause sync while Windows screen is locked (recommended)",
+            "Suppresses automatic clipboard capture and holds incoming updates in your Inbox while locked.",
+            self.var_lock_pause,
         )
         tk.Label(
             priv_card,
@@ -213,6 +220,7 @@ class SettingsDialog:
             auto_apply_remote=self.var_auto.get(),
             respect_os_privacy_formats=priv,
             sensitive_pattern_filter=priv,
+            pause_on_screen_lock=self.var_lock_pause.get(),
         )
         if self.on_changed is not None:
             self.on_changed()

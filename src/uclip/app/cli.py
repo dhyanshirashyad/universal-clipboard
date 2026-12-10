@@ -11,6 +11,7 @@ import tempfile
 
 from uclip import __version__
 from uclip.app.controller import ApplicationController
+from uclip.app.single_instance import SingleInstanceGuard
 from uclip.clipboard import VirtualClipboardAdapter
 from uclip.config import DEFAULT_LISTEN_PORT, AppConfig, default_data_dir
 
@@ -34,14 +35,30 @@ def _run_gui(args: argparse.Namespace) -> int:
     from uclip.app.gui import UniversalClipboardGUI
 
     cfg = _build_config_from_args(args)
-    controller = ApplicationController(cfg, log_level=logging.INFO)
-    if getattr(args, "inbox_only", False):
-        controller.set_sync_flags(auto_apply_remote=False)
-    explicit_theme = getattr(args, "theme", None)
-    initial_theme = explicit_theme if explicit_theme in ("light", "dark") else controller.saved_theme
-    gui = UniversalClipboardGUI(controller, initial_theme=initial_theme)
-    gui.run()
-    return 0
+    guard = SingleInstanceGuard(
+        cfg.data_dir,
+        enabled=not getattr(args, "allow_multiple_instances", False),
+    )
+    if not guard.try_acquire():
+        guard.activate_existing_window()
+        print("Universal Clipboard is already running; activating existing window.")
+        return 0
+
+    try:
+        controller = ApplicationController(cfg, log_level=logging.INFO)
+        if getattr(args, "inbox_only", False):
+            controller.set_sync_flags(auto_apply_remote=False)
+        explicit_theme = getattr(args, "theme", None)
+        initial_theme = explicit_theme if explicit_theme in ("light", "dark") else controller.saved_theme
+        gui = UniversalClipboardGUI(
+            controller,
+            initial_theme=initial_theme,
+            single_instance_guard=guard,
+        )
+        gui.run()
+        return 0
+    finally:
+        guard.release()
 
 
 async def _run_daemon_async(args: argparse.Namespace) -> int:
@@ -52,6 +69,14 @@ async def _run_daemon_async(args: argparse.Namespace) -> int:
             except Exception:
                 pass
     cfg = _build_config_from_args(args)
+    guard = SingleInstanceGuard(
+        cfg.data_dir,
+        enabled=not getattr(args, "allow_multiple_instances", False),
+    )
+    if not guard.try_acquire():
+        print("Universal Clipboard daemon is already running for this profile.")
+        return 0
+
     controller = ApplicationController(cfg, log_level=logging.INFO)
     port = await controller.start_async()
 
@@ -63,7 +88,7 @@ async def _run_daemon_async(args: argparse.Namespace) -> int:
     if args.pair_pin:
         ch = controller.start_pairing(custom_pin=args.pair_pin)
         print(f"  Pairing PIN active: {ch.pin} (TTL {ch.seconds_remaining()}s)")
-    print("Type 'help' for interactive commands, or Ctrl+C to stop.")
+    print("Type 'help' for interactive commands, or Ctrl+C to stop.", flush=True)
 
     loop = asyncio.get_running_loop()
     try:
@@ -159,6 +184,7 @@ async def _run_daemon_async(args: argparse.Namespace) -> int:
         pass
     finally:
         await controller.stop_async()
+        guard.release()
     return 0
 
 
@@ -244,6 +270,11 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--no-mdns", action="store_true", help="Disable mDNS multicast discovery")
         p.add_argument("--inbox-only", action="store_true", help="Hold incoming items in Inbox instead of auto-applying")
         p.add_argument("--unsafe-debug-logs", action="store_true", help="Disable clipboard log redaction (debug only)")
+        p.add_argument(
+            "--allow-multiple-instances",
+            action="store_true",
+            help="Bypass single-instance lock (development and testing only)",
+        )
         if name == "gui":
             p.add_argument("--theme", default=None, choices=["light", "dark"], help="Initial UI theme")
         if name == "daemon":

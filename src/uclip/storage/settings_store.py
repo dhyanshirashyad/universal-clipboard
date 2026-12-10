@@ -20,6 +20,7 @@ SETTINGS_KEYS: tuple[str, ...] = (
     "respect_os_privacy_formats",
     "sensitive_pattern_filter",
     "redact_clipboard_in_logs",
+    "pause_on_screen_lock",
     "theme",
 )
 
@@ -31,6 +32,13 @@ class SettingsStore:
         self.path = Path(data_dir) / "settings.json"
 
     def load(self) -> dict[str, Any]:
+        # Clean up any interrupted crash-leftover staging file without harming saved settings.
+        tmp = self.path.with_suffix(".json.tmp")
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
         if not self.path.exists():
             return {}
         try:

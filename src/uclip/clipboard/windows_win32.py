@@ -265,6 +265,26 @@ class WindowsClipboardAdapter(ClipboardAdapter):
         self._thread = None
         self._hwnd = None
 
+    def is_listener_alive(self) -> bool:
+        """Check whether the message-pump thread and Win32 listener HWND remain alive."""
+        return bool(
+            self._running
+            and self._thread is not None
+            and self._thread.is_alive()
+            and self._hwnd is not None
+        )
+
+    def ensure_listener_alive(self) -> bool:
+        """Restart the Win32 clipboard listener if the thread/HWND died across sleep or desktop switch."""
+        if self._on_change is None:
+            return False
+        if self.is_listener_alive():
+            return True
+        cb = self._on_change
+        self.stop()
+        self.start(cb)
+        return self.is_listener_alive()
+
     def _wnd_proc(self, hwnd: wintypes.HWND, msg: int, wparam: int, lparam: int) -> int:
         if msg == _WM_CLIPBOARDUPDATE:
             seq = int(self._user32.GetClipboardSequenceNumber())

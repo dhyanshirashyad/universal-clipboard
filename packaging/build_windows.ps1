@@ -53,8 +53,8 @@ if ($LeakHits.Count -gt 0) {
 Write-Host "Audit passed: 0 private keys, certificates, peer stores, or runtime configs in build/dist."
 
 Write-Host "[5/5] Creating clean portable transfer zip..."
-$StageDir = Join-Path $RepoRoot "dist\UniversalClipboard-v0.2.1-win64"
-$ZipPath  = Join-Path $RepoRoot "dist\UniversalClipboard-v0.2.1-win64-portable.zip"
+$StageDir = Join-Path $RepoRoot "dist\UniversalClipboard-v0.2.2-win64"
+$ZipPath  = Join-Path $RepoRoot "dist\UniversalClipboard-v0.2.2-win64-portable.zip"
 Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $StageDir
 Remove-Item -Force -ErrorAction SilentlyContinue $ZipPath
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
@@ -64,7 +64,8 @@ foreach ($doc in @(
     "README.md",
     "docs\WINDOWS_INSTALLATION_GUIDE.md",
     "docs\PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md",
-    "docs\SECURITY_ARCHITECTURE.md"
+    "docs\SECURITY_ARCHITECTURE.md",
+    "docs\RELIABILITY_ENGINEERING.md"
 )) {
     $srcDoc = Join-Path $RepoRoot $doc
     if (Test-Path $srcDoc) {

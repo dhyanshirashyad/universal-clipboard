@@ -1,4 +1,4 @@
-# Testing and Validation Report (Versions 0.1.0 – 0.2.1)
+# Testing and Validation Report (Versions 0.1.0 – 0.2.2)
 
 This report records actual test executions observed on **Windows 11 (`win32`, Python `3.13.17`, OpenSSL `3.5.9`)** after the final code edit. Every test used **synthetic clipboard strings only** (no personal clipboard contents or credentials were accessed or transmitted).
 
@@ -14,17 +14,19 @@ This report records actual test executions observed on **Windows 11 (`win32`, Py
 
 ---
 
-## 2. Suite Summary (Observed After Final v0.2.1 Edit)
+## 2. Suite Summary (Observed After Final v0.2.2 Edit)
 
-- **Host Windows Session (`.\.venv\Scripts\pytest.exe tests -v -s -rs`)**: Executed across all **27** automated test items (`tests/test_crypto_and_storage.py`, `test_sync_engine.py`, `test_network_and_e2e.py`, `test_multiprocess_ipc.py`, `test_gui_v011.py`, `test_v02_networking_and_packaging.py`, and `test_security_audit_v021.py`): **`27 passed in 17.85s`** (`0 failed`, `0 skipped`).
-  - Observed benchmark metric during run: **`[METRIC] Loopback TLS1.3+E2EE 20-item latency: p50=31.15ms p95=32.12ms`**.
-- **V0.2.1 Resource & Dependency Audit (`audit_and_baseline.py`)**:
-  - Live OSV.dev vulnerability query across all **19** installed Python packages: **`0` known advisories**.
-  - Static AST + literal secret scan (`src/uclip`, `packaging`): **`0` findings**.
-  - Two-node probe: startup **`100.22 ms`**, pairing **`29.51 ms`**, idle RAM **`51.92 MiB RSS` (`30.57 MiB Private`, `+0.43 MiB` net above runtime base)**, idle CPU **`0.00 ms`**.
-- **Two Physical Windows PC Cross-Machine Execution**: **NOT EXECUTED HERE** (user confirmed prior V0.2 two-laptop sync worked; V0.2.1 physical re-validation awaits user execution via [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md)).
-- **Previous Checkpoints**: v0.2.0 (`22 passed`), v0.1.1 (`18 passed in 12.92s`), v0.1.0 (`17 passed in 5.22s`).
-- **Visual Screenshot Verification**: All 6 UI windows (`01_main_light.png`–`06_network_help.png` in `docs/screenshots/`) visually verified cleanly.
+- **Host Windows Session (`.\.venv\Scripts\pytest.exe tests -v -s -rs`)**: Executed across all **36** automated test items (`test_crypto_and_storage.py`, `test_gui_v011.py`, `test_multiprocess_ipc.py`, `test_network_and_e2e.py`, `test_reliability_v022.py`, `test_security_audit_v021.py`, `test_sync_engine.py`, `test_v02_networking_and_packaging.py`): **`36 passed in 23.51s`** (`0 failed`, `0 skipped`).
+- **Packaged V0.2.2 Standalone GUI Benchmark (`dist/UniversalClipboard.exe`, `--onefile --windowed`)**:
+  - Size: **`17,593,604` bytes (`16.78 MiB`)**, zero secrets bundled (`build_windows.ps1` audit passed).
+  - Cold-start to ready `.instance_window.json` (3 trials): `[3809.65 ms, 4115.01 ms, 3940.47 ms]` -> **median `3940.47 ms`** (includes PyInstaller `--onefile` self-extraction).
+  - Duplicate launch single-instance guard: exited **`0`** in **`2735.19 ms`**, process tree stayed at `count = 2` (bootloader + existing GUI child; zero duplicate engine spawned).
+  - 10 s idle GUI process-tree memory (5 samples): **`68.73 MiB RSS` median**, **`35.58 MiB` Private Bytes median**; **idle CPU `0.0%`**.
+- **Two-Controller Loopback Stress & Soak (`bench_v022.py`, virtual backend)**:
+  - **50-item rapid burst**: **`p50 = 1.61 ms`**, **`p95 = 13.84 ms`**, **worst = `15.02 ms`** (`65` total echo-suppressed round-trips across burst + soak).
+  - **15.91 s sustained bidirectional soak** (`30` alternating synced items): thread count unchanged (`1 -> 1`), delta `+0.04 MiB` Private / `+0.17 MiB` RSS (method note: parent+query helper `powershell.exe` child included in `count=2` reading `92.16 -> 92.20 MiB` Private).
+- **Previous Checkpoints**: v0.2.1 (`27 passed in 17.70s` / `17.85s`, OSV.dev 19 packages `0` advisories), v0.2.0 (`22 passed`), v0.1.1 (`18 passed in 12.92s`), v0.1.0 (`17 passed in 5.22s`).
+- **Two Physical Windows PC Cross-Machine Execution**: **NOT EXECUTED HERE** (user confirmed prior V0.2 two-laptop sync worked; V0.2.2 physical 19-point re-validation awaits execution on both laptops using [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md)).
 
 ---
 
@@ -147,7 +149,35 @@ This report records actual test executions observed on **Windows 11 (`win32`, Py
 
 ### TC-16: v0.2.1 Adversarial Security Audit Suite (`tests/test_security_audit_v021.py`)
 - **Objective**: Verify TLS 1.2 downgrade rejection, 16 KiB pre-auth frame cap, inactive/impersonated/concurrent pairing rejection, Responder+Initiator matching SAS, sliding-window IP rate-limiting after repeated auth failures, fail-closed identity & DPAPI trust store checks against silent replacement/corruption, temporary `Disconnect` vs. permanent `Remove` (with Inbox purge), and zero plaintext log leakage.
-- **Procedure**: Execute `pytest tests/test_security_audit_v021.py` (`5` tests) inside full 27-test suite.
+- **Procedure**: Execute `pytest tests/test_security_audit_v021.py` (`5` tests) inside full suite.
 - **Expected Result**: Every adversarial attack/fuzz fails closed safely while legitimate pairing, reconnection, and revocation workflows pass cleanly.
-- **Actual Result**: All 5 adversarial tests passed (`27 passed in 17.85s` full suite); also uncovered and resolved an event-loop reentrancy edge case on synchronous controller revocation (`on_peer_revoked` wired to `SyncEngine.purge_peer_state`).
+- **Actual Result**: All 5 adversarial tests passed (`36 passed in 23.51s` full V0.2.2 suite); also uncovered and resolved an event-loop reentrancy edge case on synchronous controller revocation (`on_peer_revoked` wired to `SyncEngine.purge_peer_state`).
 - **Status**: **PASS**
+
+### TC-17: v0.2.2 Single-Instance Mutex, Race, Profile Isolation & Duplicate Executable (`test_reliability_v022.py` + `bench_v022.py`)
+- **Objective**: Enforce one running synchronization engine per Windows user profile while allowing explicit dev isolation (`--data-dir` / `--allow-multiple-instances`), reclaim cleanly after crash, and exit cleanly on duplicate packaged `.exe` launches.
+- **Procedure**: Run 6-thread mutex race (`test_single_instance_mutex_race_crash_and_profile_isolation`), two live daemon subprocesses (`test_single_instance_subprocess_duplicate_exits_cleanly`), and live packaged `UniversalClipboard.exe` duplicate GUI launch (`bench_v022.py`).
+- **Expected Result**: Strictly 1 thread/process acquires the mutex per `data_dir`; duplicate CLI/EXE exits `0` without spawning extra workers; distinct `--data-dir` acquires independently.
+- **Actual Result**: Passed (`rc=0`, duplicate packaged GUI finished in `2735.19 ms`, process tree stayed at `2`). Note: physical interactive taskbar/foreground focus restoration depends on Windows foreground lock timeout and remains user-verifiable on desktop.
+- **Status**: **PASS**
+
+### TC-18: v0.2.2 Simulated Windows Power-State, Screen-Lock, Listener Recovery & Connection State Machine
+- **Objective**: Verify `WM_POWERBROADCAST` suspend/wake/Battery Saver, `WM_WTSSESSION_CHANGE` screen-lock privacy pause, Win32 `AddClipboardFormatListener` liveness check, and all 12 `PeerConnectionState` transitions + backoff jitter.
+- **Procedure**: Run `test_connection_state_machine_and_jittered_backoff`, `test_power_sleep_wake_lock_unlock_and_sync_recovery`, and `test_win32_clipboard_adapter_listener_liveness_recovery` + UI verification (`test_gui_v022_lock_status_settings_and_peer_state_badges`).
+- **Expected Result**: Screen lock stops outgoing sync & holds incoming items in Inbox (`screen_locked_held`); sleep closes TCP sockets cleanly without re-accepting wake races; wake auto-restores sync without re-pairing; Win32 listener reports alive and recovers cleanly.
+- **Actual Result**: Passed. During initial test execution, discovered and fixed a real sleep-race bug where sleeping Laptop B accepted a new inbound connection from still-awake Laptop A (`_handle_incoming_connection` now checks `self._suspended`). Actual physical ACPI/Modern Standby sleep on two laptops remains **PENDING USER VALIDATION**.
+- **Status**: **PASS (Simulated Power + Live Win32 Listener) / PENDING (Physical Two-Laptop Sleep/Wake)**
+
+### TC-19: v0.2.2 Multi-Node Loop Freedom (`A <-> B <-> C`), Offline Discard, Restart & Crash Recovery
+- **Objective**: Prove remote inserts never re-broadcast across a 3-node chain, offline copies do not replay silently upon reconnect, peer restarts on changed ports auto-reconnect without overriding temporary disconnect, and truncated `settings.json` / `.tmp` files recover safely.
+- **Procedure**: Run `test_three_node_chain_non_forwarding_and_offline_discard`, `test_reconnection_respects_temp_disconnect_and_recovers_after_peer_restart`, and `test_settings_store_crash_tmp_cleanup_and_corruption_fallback`.
+- **Expected Result**: Node B `local_events_emitted == 0` when bridging A and C; offline copy on A stays blocked after C reconnects; restarted peer recovers cleanly while `TEMPORARILY_DISCONNECTED` stays disconnected; stray `.tmp` cleaned up cleanly.
+- **Actual Result**: Passed (`36 passed in 23.51s`).
+- **Status**: **PASS**
+
+### TC-20: v0.2.2 Packaged EXE Idle Resource Footprint, 50-Item Stress Burst & 15s Soak Benchmark
+- **Objective**: Measure packaged `UniversalClipboard.exe` cold startup, idle GUI RSS/Private RAM & CPU%, 50-item rapid transfer latency (`p50`/`p95`/worst), and sustained soak memory/thread stability.
+- **Procedure**: Execute `bench_v022.py` across 3 packaged GUI cold starts, 10s idle sampling, 50 rapid encrypted sends, and a 15.91s bidirectional soak (`30` alternating clips).
+- **Expected Result**: Low idle CPU (`<0.5%`), sub-50ms loopback sync latency, zero leaked threads, zero unbounded memory growth.
+- **Actual Result**: Packaged GUI startup median `3940.47 ms`, idle RSS `68.73 MiB` (`35.58 MiB` Private across bootloader + app), idle CPU `0.0%`; 50-item burst `p50=1.61 ms`, `p95=13.84 ms`, worst `15.02 ms`; 15.91 s soak delta `+0.04 MiB` Private, `1 -> 1` active threads. Physical two-laptop LAN latency & 24h soak remain **UNTESTED here**.
+- **Status**: **PASS (Single-Host Packaged EXE + Loopback Soak)**

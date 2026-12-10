@@ -66,6 +66,8 @@ class SyncEngine:
         self._last_local_copy_monotonic: float = 0.0
         self._last_local_copy_lamport: int = 0
         self._last_remote_order_by_origin: dict[str, tuple[int, int, str]] = {}
+        self._screen_locked_paused: bool = False
+        self._system_suspended: bool = False
 
         self._inbox: deque[InboxItem] = deque(maxlen=config.inbox_max_items)
         self.stats = SyncStats()
@@ -99,10 +101,32 @@ class SyncEngine:
         with self._lock:
             return list(self._inbox)
 
+    def set_power_or_lock_pause(
+        self,
+        *,
+        screen_locked: bool | None = None,
+        system_suspended: bool | None = None,
+    ) -> None:
+        with self._lock:
+            if screen_locked is not None:
+                self._screen_locked_paused = screen_locked and self.config.pause_on_screen_lock
+            if system_suspended is not None:
+                self._system_suspended = system_suspended
+        self._notify_state_change()
+
     def handle_local_change(self, observed_seq: int | None = None) -> ClipboardEvent | None:
         """Called when the OS clipboard notifies of a change (Stage 1 -> Stage 4)."""
         with self._lock:
             self.stats.local_changes_observed += 1
+            if self._system_suspended or self._screen_locked_paused:
+                self.stats.suppressed_policy += 1
+                reason = "system_suspended" if self._system_suspended else "screen_locked"
+                self.logger.debug(
+                    "Stage 4 Power/Lock: suppressed local capture (%s)",
+                    reason,
+                    extra={"stage": "policy"},
+                )
+                return None
 
         read_res = self.clipboard.read_text()
         if read_res.status == ClipboardReadStatus.SENSITIVE_EXCLUDED:
@@ -263,6 +287,29 @@ class SyncEngine:
                 reason="peer_receive_disabled",
             )
             self.loop_guard.record_processed_receipt(event.origin_device_id, receipt)
+            return receipt
+
+        if self._system_suspended or self._screen_locked_paused:
+            hold_reason = "screen_locked_held" if self._screen_locked_paused else "system_suspended_held"
+            with self._lock:
+                self._inbox.appendleft(
+                    InboxItem(
+                        event=event,
+                        outcome=EventOutcome.HELD_IN_INBOX,
+                        reason=hold_reason,
+                    )
+                )
+                self.stats.remote_held_in_inbox += 1
+            receipt = SyncReceipt(
+                event_id=event.event_id,
+                responder_device_id=self.device_id,
+                outcome=EventOutcome.HELD_IN_INBOX,
+                applied_to_os=False,
+                responder_lamport_clock=self.lamport_clock,
+                reason=hold_reason,
+            )
+            self.loop_guard.record_processed_receipt(event.origin_device_id, receipt)
+            self._notify_state_change()
             return receipt
 
         decision = self.policy.evaluate_incoming(event)

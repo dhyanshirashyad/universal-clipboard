@@ -1,10 +1,12 @@
-"""Minimalist desktop utility UI for Universal Clipboard v0.1.1."""
+"""Minimalist desktop utility UI for Universal Clipboard v0.2.2."""
 
 from __future__ import annotations
 
+import sys
 import time
 import tkinter as tk
 from tkinter import messagebox
+from typing import TYPE_CHECKING
 
 from uclip import __version__
 from uclip.app.controller import AppStatusSnapshot, ApplicationController
@@ -12,6 +14,10 @@ from uclip.app.developer_window import DeveloperModeWindow
 from uclip.app.network_help_dialog import NetworkHelpDialog
 from uclip.app.pairing_dialog import GuidedPairingDialog
 from uclip.app.settings_dialog import SettingsDialog
+from uclip.network import PeerConnectionState
+
+if TYPE_CHECKING:
+    from uclip.app.single_instance import SingleInstanceGuard
 from uclip.app.theme import (
     DARK_THEME,
     FONT_BODY,
@@ -43,6 +49,8 @@ def _friendly_inbox_reason(reason: str) -> str:
         "fresh_local_copy_protected": "Held to protect your recent local copy",
         "manual_inbox_mode": "Waiting for your approval",
         "stale_relative_to_newer_clipboard": "Newer clipboard item already active",
+        "screen_locked_held": "Held while Windows screen was locked",
+        "system_suspended_held": "Held while computer was entering sleep",
     }
     return mapping.get(reason, "Waiting for approval")
 
@@ -50,8 +58,15 @@ def _friendly_inbox_reason(reason: str) -> str:
 class UniversalClipboardGUI:
     """Clean, minimalist desktop utility UI with progressive disclosure."""
 
-    def __init__(self, controller: ApplicationController, *, initial_theme: str = "light") -> None:
+    def __init__(
+        self,
+        controller: ApplicationController,
+        *,
+        initial_theme: str = "light",
+        single_instance_guard: SingleInstanceGuard | None = None,
+    ) -> None:
         self.controller = controller
+        self._single_instance_guard = single_instance_guard
         self.palette: ThemePalette = DARK_THEME if initial_theme == "dark" else LIGHT_THEME
 
         self.root = tk.Tk()
@@ -62,11 +77,35 @@ class UniversalClipboardGUI:
 
         self._dev_window: DeveloperModeWindow | None = None
         self._inbox_render_sig: tuple[tuple[str, str, bool], ...] | None = None
-        self._devices_render_sig: tuple[tuple[str, bool, bool, bool, bool, bool], ...] | None = None
+        self._devices_render_sig: tuple[tuple[str, bool, bool, bool, bool, bool, str, int], ...] | None = None
 
         self._build_ui()
         self.controller.add_ui_listener(self._schedule_refresh)
+        self.controller.set_system_shutdown_callback(self._schedule_close_from_os)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _schedule_close_from_os(self) -> None:
+        try:
+            self.root.after(0, self._on_close)
+        except tk.TclError:
+            pass
+
+    def _register_native_hwnd(self) -> None:
+        if self._single_instance_guard is None or sys.platform != "win32":
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+            user32.GetAncestor.restype = wintypes.HWND
+            self.root.update_idletasks()
+            top_hwnd = user32.GetAncestor(wintypes.HWND(self.root.winfo_id()), 2)  # GA_ROOT = 2
+            if top_hwnd:
+                self._single_instance_guard.record_window_hwnd(int(top_hwnd))
+        except Exception:
+            pass
 
     def _build_ui(self) -> None:
         for child in self.root.winfo_children():
@@ -371,6 +410,28 @@ class UniversalClipboardGUI:
             )
             return
 
+        if snap.system_suspended:
+            self.lbl_sync_status.config(text="⏸  System Entering Sleep", fg=p.warning)
+            self.lbl_sync_subtitle.config(text="Connections will recover automatically after wake")
+            self.btn_toggle_sync.config(text="Pause Sync")
+            self.lbl_security.config(
+                text="🔒  Connections cleanly suspended for sleep",
+                fg=p.warning,
+                bg=p.warning_bg,
+            )
+            return
+
+        if snap.screen_locked:
+            self.lbl_sync_status.config(text="🔒  Paused (Screen Locked)", fg=p.warning)
+            self.lbl_sync_subtitle.config(text="Clipboard sync automatically resumes when Windows is unlocked")
+            self.btn_toggle_sync.config(text="Pause Sync")
+            self.lbl_security.config(
+                text="🔒  Screen-lock privacy protection active",
+                fg=p.warning,
+                bg=p.warning_bg,
+            )
+            return
+
         self.btn_toggle_sync.config(text="Pause Sync")
         if not snap.send_enabled and not snap.receive_enabled:
             self.lbl_sync_status.config(text="⏸  Send & Receive Disabled", fg=p.warning)
@@ -381,15 +442,16 @@ class UniversalClipboardGUI:
         else:
             self.lbl_sync_status.config(text="●  Sync Active", fg=p.success)
 
+        saver_suffix = " · Battery Saver active" if snap.battery_saver else ""
         if paired_count == 0:
-            self.lbl_sync_subtitle.config(text="Add another device to start syncing")
+            self.lbl_sync_subtitle.config(text=f"Add another device to start syncing{saver_suffix}")
         elif connected_count > 0:
             self.lbl_sync_subtitle.config(
-                text=f"{connected_count} of {paired_count} paired device(s) connected"
+                text=f"{connected_count} of {paired_count} paired device(s) connected{saver_suffix}"
             )
         else:
             self.lbl_sync_subtitle.config(
-                text=f"0 of {paired_count} paired device(s) currently reachable"
+                text=f"0 of {paired_count} paired device(s) currently reachable{saver_suffix}"
             )
 
         at_rest = "DPAPI protected" if "dpapi" in snap.secret_protection_level else "file-scoped keys"
@@ -418,6 +480,8 @@ class UniversalClipboardGUI:
                 peer.allow_send,
                 peer.allow_receive,
                 peer.is_simulated,
+                snap.peer_states[peer.device_id].state.value if peer.device_id in snap.peer_states else "",
+                snap.peer_states[peer.device_id].attempt_count if peer.device_id in snap.peer_states else 0,
             )
             for peer in snap.paired_peers
         )
@@ -442,6 +506,7 @@ class UniversalClipboardGUI:
         for peer in snap.paired_peers:
             online = peer.device_id in session_ids
             temp_disconnected = peer.device_id in paused_ids
+            peer_status = snap.peer_states.get(peer.device_id)
             row = tk.Frame(
                 self.devices_container,
                 bg=p.card_alt_bg,
@@ -480,12 +545,39 @@ class UniversalClipboardGUI:
                     pady=0,
                 ).pack(side=tk.LEFT, padx=(6, 0))
 
-            if online:
+            if online or (peer_status is not None and peer_status.state == PeerConnectionState.CONNECTED):
                 status_dot = "● Connected"
                 status_color = p.success
-            elif temp_disconnected:
+            elif temp_disconnected or (
+                peer_status is not None and peer_status.state == PeerConnectionState.TEMPORARILY_DISCONNECTED
+            ):
                 status_dot = "⏸ Disconnected (Temporary)"
                 status_color = p.warning
+            elif peer_status is not None and peer_status.state == PeerConnectionState.SYNC_PAUSED:
+                status_dot = "⏸ Sync Paused"
+                status_color = p.warning
+            elif peer_status is not None and peer_status.state == PeerConnectionState.AUTH_FAILED:
+                status_dot = "⚠ Authentication Failed — Remove & Re-pair"
+                status_color = p.danger
+            elif peer_status is not None and peer_status.state == PeerConnectionState.AUTHENTICATING:
+                status_dot = "⟳ Authenticating..."
+                status_color = p.accent
+            elif peer_status is not None and peer_status.state == PeerConnectionState.CONNECTING:
+                status_dot = "⟳ Connecting..."
+                status_color = p.accent
+            elif peer_status is not None and peer_status.state == PeerConnectionState.RECONNECTING:
+                attempt_label = peer_status.attempt_count + 1
+                status_dot = f"⟳ Reconnecting (attempt {attempt_label})..."
+                status_color = p.accent
+            elif peer_status is not None and peer_status.state == PeerConnectionState.DISCOVERING:
+                status_dot = "◎ Discovering on Wi-Fi..."
+                status_color = p.muted
+            elif peer_status is not None and peer_status.state == PeerConnectionState.PEER_UNAVAILABLE:
+                status_dot = "○ Peer Unavailable (retrying in background)"
+                status_color = p.muted
+            elif peer_status is not None and peer_status.state == PeerConnectionState.TRUST_REVOKED:
+                status_dot = "✕ Trust Revoked"
+                status_color = p.danger
             else:
                 status_dot = "○ Offline"
                 status_color = p.muted
@@ -608,6 +700,7 @@ class UniversalClipboardGUI:
 
     def run(self) -> None:
         self.controller.start_in_background_thread()
+        self._register_native_hwnd()
         self.refresh()
         self.root.after(600, self._periodic_tick)
         self.root.mainloop()

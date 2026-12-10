@@ -1,4 +1,4 @@
-# Physical Device Pairing, Sync, and Troubleshooting Guide (v0.2.1)
+# Physical Device Pairing, Sync, and Troubleshooting Guide (v0.2.2)
 
 This beginner-friendly guide walks through connecting **two separate Windows computers** on the same Wi-Fi or home Ethernet network using **Universal Clipboard**.
 
@@ -67,29 +67,38 @@ Check these four items (also built into the in-app **`Network Help`** button):
    - Many campus, enterprise, or router "Guest" Wi-Fi networks enable **AP / Client Isolation**, which forbids laptops on the same Wi-Fi from talking directly to one another.
    - Use a trusted private home Wi-Fi, Ethernet switch, or a phone mobile hotspot test if your primary router isolates clients.
 
-### Problem 2: Connection Drops After Laptop Sleep / Wake
-- When a laptop wakes from Sleep, Wi-Fi takes a few seconds to re-associate and may receive a new IP address.
-- Universal Clipboard automatically checks for wake/IP changes and runs exponential-backoff reconnection. To reconnect immediately without waiting, click **`Network Help` -> `Refresh & Retry Connections`**.
+### Problem 2: Connection Drops After Laptop Sleep / Wake or Screen Lock
+- **Sleep / Wake**: V0.2.2 listens directly to native Windows `WM_POWERBROADCAST` events, cleanly closes sockets on sleep (`System Entering Sleep`), restores the Win32 clipboard hook after wake, refreshes mDNS immediately and again after `+2.5s` for DHCP/Wi-Fi settling, and reconnects automatically without re-pairing.
+- **Screen Lock**: While locked, Universal Clipboard pauses local capture (`Paused (Screen Locked)`) and holds incoming updates safely in **Clipboard Inbox** until you unlock Windows (configurable in **`⚙ Settings`**).
+- If Wi-Fi takes longer than ~10 seconds to stabilize on a slow network, you can always click **`Network Help` -> `Refresh & Retry Connections`** for immediate retry.
 
 ### Problem 3: Windows Defender SmartScreen Prompt
 - Unsigned prototype binaries trigger SmartScreen on first launch. Click **More info -> Run anyway** after verifying the file came directly from your build/download.
 
 ---
 
-## 4. Physical Device Testing Checklist (For Two Windows Computers)
+## 4. Physical Device Validation Checklist (19 Checks — Two Windows Laptops)
 
-Use this checklist when validating `UniversalClipboard.exe` across your own two physical Windows PCs:
+Use only **synthetic, non-sensitive text** (e.g., `clip-test-01`, `café ✓ 🎯`).
 
 | Check | Procedure | Expected Result | Pass / Fail |
 | :-: | :--- | :--- | :-: |
-| **1. Clean Launch** | Launch `UniversalClipboard.exe` on PC #1 and PC #2 (no Python/Git installed on PC #2). | Both windows open without error and display distinct device names. | [ ] |
-| **2. Discovery** | On PC #1 click `+ Add Device -> Generate 6-Digit PIN`. On PC #2 click `+ Add Device -> Find Nearby Devices ->`. | PC #1 appears in PC #2's *Nearby Devices* list with `[Physical]` label (or connects via Manual IP:Port). | [ ] |
-| **3. Secure Pairing & SAS** | Enter wrong PIN once -> verify rejection; enter correct 6-digit PIN; check **both** confirmation screens. | Wrong PIN decrements attempts; valid PIN completes with **identical 6-digit SAS + matching Cert SHA-256 prefix on both PCs** and green `End-to-End Encrypted` banner. | [ ] |
-| **4. Sync PC #1 -> PC #2** | Press `Ctrl+C` on synthetic text (`Test PC1 -> PC2 café ✓`) on PC #1; press `Ctrl+V` on PC #2. | Pastes exact Unicode text within ~10–100 ms; no infinite ping-pong loop. | [ ] |
-| **5. Sync PC #2 -> PC #1** | Press `Ctrl+C` on synthetic multiline text on PC #2; press `Ctrl+V` on PC #1. | Pastes exact multiline text on PC #1 automatically. | [ ] |
-| **6. Conflict / Inbox** | Enable *Inbox manual mode* (or copy within 1s on both PCs). | Remote item waits safely in **Clipboard Inbox**; clicking **Apply to Clipboard** applies without echoing back. | [ ] |
-| **7. Restart Persistence** | Close and reopen `UniversalClipboard.exe` on PC #2. | PC #2 retains paired status & theme, reconnects automatically on port `47831`, and first copy syncs (not marked stale). | [ ] |
-| **8. Sleep / Wake** | Put PC #2 to Sleep for 20s, wake it, wait ~10s (or click *Refresh & Retry*), then copy text. | Connection recovers automatically and clipboard sync resumes. | [ ] |
-| **9. Pause & Privacy** | Click `Pause Sync` on PC #1 and copy `"PAUSE_TEST"`; resume and copy `"-----BEGIN PRIVATE KEY-----..."`. | Neither item is transmitted to PC #2 while paused or caught by sensitive filter. | [ ] |
-| **10. Temp Disconnect vs. Revoke** | In `⚙ Settings`, click **Disconnect** for PC #2 -> verify sync stops while PC #2 stays paired -> click **Reconnect** -> hold an item in Inbox -> click **Remove**. | **Disconnect/Reconnect** resumes without re-pairing; **Remove** closes session immediately, wipes held Inbox items from PC #2, and requires a brand-new PIN to re-pair. | [ ] |
-| **11. V0.2 -> V0.2.1 Upgrade** | Close V0.2.0 `.exe`, replace with V0.2.1 `.exe` on both PCs, and relaunch. | Both PCs retain existing identities/pairings cleanly without needing to re-pair. | [ ] |
+| **1. Install Executable** | Copy V0.2.2 `UniversalClipboard.exe` to both laptops (allow Private Wi-Fi Firewall prompt on first run). | Application opens cleanly without Python/Git/Antigravity installed. | [ ] |
+| **2. Existing Trust Upgrade** | Launch V0.2.2 on laptops previously paired on V0.2.0 / V0.2.1. | Paired devices remain listed without re-pairing; connects automatically (`● Connected`). | [ ] |
+| **3. Bidirectional Sync** | Copy `"sync-A-to-B ✓"` on Laptop 1 (`Ctrl+C`) -> paste on Laptop 2 (`Ctrl+V`), then copy `"sync-B-to-A 🎯"` on Laptop 2 -> paste on Laptop 1. | Both directions arrive accurately with `● End-to-End Encrypted` banner. | [ ] |
+| **4. Rapid Successive Copies** | Copy 5 distinct lines 0.3s apart (`item-1` through `item-5`) on Laptop 1. | Final paste on Laptop 2 equals `item-5` with zero infinite loop or crash. | [ ] |
+| **5. Repeated Identical Copy** | Copy `"repeat-item"`, overwrite Laptop 2 clipboard with `"other"`, wait 2s, copy `"repeat-item"` again on Laptop 1. | Second copy re-syncs cleanly after debounce window expires. | [ ] |
+| **6. Duplicate Launches** | While running on Laptop 1, double-click `UniversalClipboard.exe` 2–3 more times. | Existing window comes forward/restores; Task Manager shows only **one** running instance/profile engine. | [ ] |
+| **7. Lock & Unlock Windows** | Press `Win+L` on Laptop 1; copy `"test-while-locked"` on Laptop 2; unlock Laptop 1. | While locked, Laptop 1 holds incoming item in Inbox (`Held while Windows screen was locked`) instead of applying blindly; after unlock, local copies resume normally. | [ ] |
+| **8. Sleep & Wake Recovery** | Close lid / Sleep Laptop 2 for 20s, open lid & unlock, wait ~5–10s, then copy on both laptops. | Status recovers to `● Connected` automatically and bidirectional sync resumes **without restarting or re-pairing**. | [ ] |
+| **9. Wi-Fi Disconnect / Reconnect** | Disable Wi-Fi on Laptop 2 for 15s (watch badge show `Reconnecting...` -> `Peer Unavailable`), then re-enable Wi-Fi. | Reconnects automatically within bounded backoff without restarting app. | [ ] |
+| **10. App Restart Independence** | Quit `UniversalClipboard.exe` on Laptop 1, wait 5s, relaunch Laptop 1; repeat on Laptop 2. | Running peer moves to `Reconnecting...` / `Unavailable` cleanly, then returns to `● Connected` automatically on relaunch. | [ ] |
+| **11. Computer Reboot Persistence** | Reboot Laptop 1 independently and launch `UniversalClipboard.exe` after signing in. | Identity & trusted peers persist via DPAPI; reconnects automatically to Laptop 2. | [ ] |
+| **12. Temporary Disconnect** | Open `⚙ Settings` on Laptop 1 -> click **Disconnect** for Laptop 2 -> sleep/wake Wi-Fi -> click **Reconnect**. | Status stays `⏸ Disconnected (Temporary)` and does **not** auto-reconnect until clicking **Reconnect**. | [ ] |
+| **13. Global Pause Sync** | Click **Pause Sync** on Laptop 1; copy `"PRIVATE_SKIP_123"` on Laptop 1; toggle Wi-Fi; click **Resume Sync**. | Nothing sends while paused and pending offline clipboard text is **not** retroactively leaked on Resume. | [ ] |
+| **14. Permanent Revocation** | In `⚙ Settings`, click **Remove** for Laptop 2. | Active session closes immediately, held Inbox items from Laptop 2 vanish, and re-pairing PIN is required to reconnect. | [ ] |
+| **15. Simultaneous Competing Edits** | Within ~1 second, copy `"from-L1"` on Laptop 1 and `"from-L2"` on Laptop 2. | Conflict guard holds competing item safely in Inbox instead of blindly clobbering active copy (`fresh_local_copy_protected`). | [ ] |
+| **16. Stale Clipboard Check After Offline** | With Wi-Fi off on Laptop 2, copy `"offline-secret"` on Laptop 1; 10s later reconnect Wi-Fi on Laptop 2 without copying again. | `"offline-secret"` is **not** silently pushed after reconnection (privacy-first offline discard). | [ ] |
+| **17. RAM & CPU Monitoring** | Open Windows Task Manager -> **Details / Processes** -> inspect `UniversalClipboard.exe` over 2 minutes idle & light copying. | Steady-state CPU ~0% idle (`<0.5%`); zero unbounded RAM creep. | [ ] |
+| **18. Physical Sync Latency (Skew-Free)** | Open `>_ Dev` mode (`Testing & Simulator` -> check `Last Receipt RTT`) OR perform round-trip manual ping-pong (copy on L1, trigger immediate copy on L2, halve RTT/2) over 10 trials. | Eliminates wall-clock skew between laptops; verify real LAN round-trip / 2 latency (aspirational LAN target <50 ms median). | [ ] |
+| **19. Zero-Intervention Normal Recovery** | Confirm across Checks #8–#10 that normal sync recovers automatically without re-pairing or restarting the `.exe`. | Zero manual restarts or new PIN pairings needed across Wi-Fi toggle, sleep/wake, or single-app restart. | [ ] |

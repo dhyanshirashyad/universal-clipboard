@@ -26,6 +26,12 @@ from uclip.crypto.e2ee import CipherError, EncryptedEnvelope, SessionCipher
 from uclip.crypto.identity import DeviceIdentity, extract_ed25519_pub_from_cert_der
 from uclip.crypto.pairing import PairingError, PairingManager
 from uclip.network.framing import FrameError, read_frame, write_frame
+from uclip.network.state_machine import (
+    PeerConnectionState,
+    PeerConnectionStateTracker,
+    PeerConnectionStatus,
+    compute_backoff_delay,
+)
 from uclip.storage.trust_store import PairedPeer, TrustStoreError, TrustedPeerStore
 from uclip.sync.models import ClipboardEvent, EventOutcome, SyncReceipt
 
@@ -389,11 +395,34 @@ class PeerTransportManager:
         self._sessions: dict[str, ActivePeerSession] = {}
         self._reconnect_tasks: dict[str, asyncio.Task[None]] = {}
         self._paused_peers: set[str] = set()
+        self._state_tracker = PeerConnectionStateTracker()
         self._pairing_lock = asyncio.Lock()
         self._active_inbound_count = 0
         self._auth_failures_by_ip: dict[str, deque[float]] = {}
         self._blocked_ips_until: dict[str, float] = {}
+        self._suspended = False
+        self._battery_saver = False
+        self._sync_paused = not config.sync_enabled
         self._running = False
+
+    def peer_states(self) -> dict[str, PeerConnectionStatus]:
+        return self._state_tracker.snapshot_all()
+
+    def set_battery_saver(self, active: bool) -> None:
+        self._battery_saver = bool(active)
+
+    def set_sync_paused(self, paused: bool) -> None:
+        self._sync_paused = bool(paused)
+        for peer in self._trust_store.list_peers():
+            if peer.device_id in self._paused_peers:
+                continue
+            if self._sync_paused:
+                self._state_tracker.transition(peer.device_id, PeerConnectionState.SYNC_PAUSED)
+            elif peer.device_id in self._sessions:
+                self._state_tracker.transition(peer.device_id, PeerConnectionState.CONNECTED)
+            else:
+                self._state_tracker.transition(peer.device_id, PeerConnectionState.DISCONNECTED)
+        self._notify_peers_changed()
 
     def temporarily_disconnected_peers(self) -> frozenset[str]:
         return frozenset(self._paused_peers)
@@ -483,14 +512,17 @@ class PeerTransportManager:
             self._identity.short_id,
             extra={"stage": "transport"},
         )
-        # Kick off reconnect supervisors for already-paired peers with known endpoints.
+        # Initialize state tracker & kick off reconnect supervisors for paired peers.
         for peer in self._trust_store.list_peers():
-            if peer.last_host and peer.last_port:
+            init_state = PeerConnectionState.SYNC_PAUSED if self._sync_paused else PeerConnectionState.DISCOVERING
+            self._state_tracker.ensure_peer(peer.device_id, init_state)
+            if peer.last_host and peer.last_port and not self._suspended:
                 self.ensure_peer_connection(peer.device_id, peer.last_host, peer.last_port)
         return self.bound_port
 
     async def stop(self) -> None:
         self._running = False
+        self._state_tracker.mark_shutting_down()
         for task in list(self._reconnect_tasks.values()):
             task.cancel()
         self._reconnect_tasks.clear()
@@ -530,6 +562,7 @@ class PeerTransportManager:
         if session is not None:
             await session.close("peer_revoked")
         removed = self._trust_store.revoke(device_id)
+        self._state_tracker.transition(device_id, PeerConnectionState.TRUST_REVOKED, force=True)
         if self._on_peer_revoked is not None:
             try:
                 self._on_peer_revoked(device_id)
@@ -543,6 +576,7 @@ class PeerTransportManager:
         if self._trust_store.get(device_id) is None:
             return False
         self._paused_peers.add(device_id)
+        self._state_tracker.transition(device_id, PeerConnectionState.TEMPORARILY_DISCONNECTED, force=True)
         task = self._reconnect_tasks.pop(device_id, None)
         if task is not None:
             task.cancel()
@@ -563,10 +597,30 @@ class PeerTransportManager:
         if peer is None:
             return False
         self._paused_peers.discard(device_id)
-        if peer.last_host and peer.last_port:
+        target = PeerConnectionState.SYNC_PAUSED if self._sync_paused else PeerConnectionState.RECONNECTING
+        self._state_tracker.transition(device_id, target, attempt_count=0, force=True)
+        if peer.last_host and peer.last_port and not self._suspended:
             self.ensure_peer_connection(device_id, peer.last_host, peer.last_port, force_retry=True)
         self._notify_peers_changed()
         return True
+
+    async def suspend_connections_for_sleep(self) -> None:
+        """Pause outbound reconnection and close live TCP sockets prior to OS sleep."""
+        self._suspended = True
+        for task in list(self._reconnect_tasks.values()):
+            task.cancel()
+        self._reconnect_tasks.clear()
+        for device_id, session in list(self._sessions.items()):
+            self._sessions.pop(device_id, None)
+            await session.close("system_suspending")
+            if device_id not in self._paused_peers:
+                self._state_tracker.transition(device_id, PeerConnectionState.DISCONNECTED, error="system_suspended")
+        self._notify_peers_changed()
+
+    def resume_after_wake(self) -> None:
+        """Resume reconnection loops cleanly once the OS wakes from sleep."""
+        self._suspended = False
+        self.trigger_reconnect_all()
 
     def ensure_peer_connection(
         self,
@@ -577,7 +631,7 @@ class PeerTransportManager:
         force_retry: bool = False,
     ) -> None:
         """Ensure an active connection or background reconnect loop exists for a paired peer."""
-        if not self._running or device_id == self._identity.device_id:
+        if not self._running or self._suspended or device_id == self._identity.device_id:
             return
         existing_peer = self._trust_store.get(device_id)
         if existing_peer is None:
@@ -593,6 +647,7 @@ class PeerTransportManager:
             if not force_retry and not endpoint_changed:
                 return
             existing_task.cancel()
+        self._state_tracker.transition(device_id, PeerConnectionState.RECONNECTING)
         self._reconnect_tasks[device_id] = asyncio.create_task(
             self._reconnect_supervisor(device_id, host, port),
             name=f"uclip-reconn-{device_id[:12]}",
@@ -600,31 +655,76 @@ class PeerTransportManager:
 
     def trigger_reconnect_all(self) -> None:
         """Immediately wake/retry connections to all paired offline peers."""
-        if not self._running:
+        if not self._running or self._suspended:
             return
         for peer in self._trust_store.list_peers():
+            if peer.device_id in self._paused_peers:
+                continue
             if peer.device_id not in self._sessions and peer.last_host and peer.last_port:
                 self.ensure_peer_connection(peer.device_id, peer.last_host, peer.last_port, force_retry=True)
 
     async def _reconnect_supervisor(self, device_id: str, host: str, port: int) -> None:
-        delay = self._config.reconnect_initial_delay_seconds
+        attempt = 0
         try:
-            while self._running:
+            while self._running and not self._suspended:
                 peer = self._trust_store.get(device_id)
-                if peer is None:
+                if peer is None or device_id in self._paused_peers:
                     return
                 if device_id in self._sessions:
                     return
                 target_host = peer.last_host or host
                 target_port = peer.last_port or port
+                self._state_tracker.transition(
+                    device_id,
+                    PeerConnectionState.RECONNECTING if attempt > 0 else PeerConnectionState.CONNECTING,
+                    attempt_count=attempt,
+                )
+                self._notify_peers_changed()
                 try:
                     await self.connect_sync_peer(target_host, target_port, expected_device_id=device_id)
                     return
                 except asyncio.CancelledError:
                     raise
+                except TransportAuthError as auth_exc:
+                    self._state_tracker.transition(
+                        device_id,
+                        PeerConnectionState.AUTH_FAILED,
+                        error=str(auth_exc),
+                        attempt_count=attempt + 1,
+                    )
+                    self._logger.warning(
+                        "Stopping automatic reconnect to %s after authentication failure: %s",
+                        device_id[:12],
+                        auth_exc,
+                        extra={"stage": "security"},
+                    )
+                    self._notify_peers_changed()
+                    return
                 except Exception as exc:
+                    attempt += 1
+                    delay = compute_backoff_delay(
+                        attempt - 1,
+                        initial_delay=self._config.reconnect_initial_delay_seconds,
+                        max_delay=self._config.reconnect_max_delay_seconds,
+                        battery_saver=self._battery_saver,
+                    )
+                    next_at = time.monotonic() + delay
+                    state = (
+                        PeerConnectionState.PEER_UNAVAILABLE
+                        if attempt >= 3
+                        else PeerConnectionState.RECONNECTING
+                    )
+                    self._state_tracker.transition(
+                        device_id,
+                        state,
+                        error=str(exc) or exc.__class__.__name__,
+                        attempt_count=attempt,
+                        next_retry_monotonic=next_at,
+                    )
+                    self._notify_peers_changed()
                     self._logger.debug(
-                        "Reconnect to %s (%s:%d) failed: %s; retrying in %.1fs",
+                        "Reconnect #%d to %s (%s:%d) failed: %s; retrying in %.2fs",
+                        attempt,
                         device_id[:12],
                         target_host,
                         target_port,
@@ -633,7 +733,6 @@ class PeerTransportManager:
                         extra={"stage": "transport"},
                     )
                     await asyncio.sleep(delay)
-                    delay = min(self._config.reconnect_max_delay_seconds, delay * 2.0)
         except asyncio.CancelledError:
             return
 
@@ -656,6 +755,12 @@ class PeerTransportManager:
     ) -> None:
         peer_addr = writer.get_extra_info("peername")
         remote_host = str(peer_addr[0]) if isinstance(peer_addr, tuple) and peer_addr else "unknown"
+        if self._suspended:
+            try:
+                writer.close()
+            except Exception:
+                pass
+            return
         if self._is_ip_blocked(remote_host):
             try:
                 writer.close()
@@ -1101,6 +1206,8 @@ class PeerTransportManager:
             self._sessions[session.peer.device_id] = session
 
         session.start()
+        connected_state = PeerConnectionState.SYNC_PAUSED if self._sync_paused else PeerConnectionState.CONNECTED
+        self._state_tracker.transition(session.peer.device_id, connected_state, attempt_count=0, force=True)
         self._logger.info(
             "Authenticated E2EE sync session active with %s (%s) [%s]",
             session.peer.device_name,
@@ -1115,15 +1222,26 @@ class PeerTransportManager:
         current = self._sessions.get(session.peer.device_id)
         if current is session:
             self._sessions.pop(session.peer.device_id, None)
+            did = session.peer.device_id
+            if not self._running:
+                self._state_tracker.transition(did, PeerConnectionState.SHUTTING_DOWN)
+            elif did in self._paused_peers:
+                self._state_tracker.transition(did, PeerConnectionState.TEMPORARILY_DISCONNECTED)
+            elif self._trust_store.get(did) is None:
+                self._state_tracker.transition(did, PeerConnectionState.TRUST_REVOKED, force=True)
+            else:
+                self._state_tracker.transition(did, PeerConnectionState.DISCONNECTED)
             self._notify_peers_changed()
             if (
                 self._running
-                and self._trust_store.get(session.peer.device_id) is not None
+                and not self._suspended
+                and did not in self._paused_peers
+                and self._trust_store.get(did) is not None
                 and session.remote_host != "unknown"
                 and session.remote_port
             ):
                 self.ensure_peer_connection(
-                    session.peer.device_id,
+                    did,
                     session.remote_host,
                     session.remote_port,
                 )
@@ -1157,6 +1275,7 @@ class PeerTransportManager:
         if peer_port:
             self._trust_store.update_endpoint(peer_id, remote_host, peer_port)
 
+        self._state_tracker.transition(peer.device_id, PeerConnectionState.AUTHENTICATING)
         cipher = await self._establish_sync_cipher(
             role="responder",
             reader=reader,
@@ -1190,6 +1309,8 @@ class PeerTransportManager:
         expected_device_id: str | None = None,
     ) -> PeerSessionInfo:
         """Open an authenticated TLS 1.3 + E2EE sync session to a paired peer."""
+        if expected_device_id is not None:
+            self._state_tracker.transition(expected_device_id, PeerConnectionState.CONNECTING)
         reader, writer = await asyncio.wait_for(
             asyncio.open_connection(host, port, ssl=self._client_ssl, server_hostname="localhost"),
             timeout=self._config.connect_timeout_seconds,
@@ -1206,6 +1327,7 @@ class PeerTransportManager:
                 raise TransportAuthError("Peer certificate is not in trusted peer store")
 
             self._trust_store.update_endpoint(peer_id, host, port)
+            self._state_tracker.transition(peer.device_id, PeerConnectionState.AUTHENTICATING)
             cipher = await self._establish_sync_cipher(
                 role="initiator",
                 reader=reader,

@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import logging
+import sys
 import threading
 import time
 from typing import Callable
 
+from uclip.app.power_monitor import WindowsPowerMonitor
 from uclip.clipboard import (
     AdapterCapabilities,
     ClipboardAdapter,
@@ -25,7 +27,7 @@ from uclip.discovery import (
     list_local_ipv4_interfaces,
 )
 from uclip.logging_setup import TraceEntry, TraceRingBuffer, configure_logging
-from uclip.network import PeerSessionInfo, PeerTransportManager
+from uclip.network import PeerConnectionStatus, PeerSessionInfo, PeerTransportManager
 from uclip.storage import (
     PairedPeer,
     SecretStore,
@@ -55,6 +57,7 @@ class AppStatusSnapshot:
     paired_peers: list[PairedPeer]
     active_sessions: list[PeerSessionInfo]
     temporarily_disconnected_peer_ids: frozenset[str]
+    peer_states: dict[str, PeerConnectionStatus]
     inbox: list[InboxItem]
     stats: SyncStats
     sync_enabled: bool
@@ -64,6 +67,10 @@ class AppStatusSnapshot:
     respect_os_privacy_formats: bool
     sensitive_pattern_filter: bool
     redact_clipboard_in_logs: bool
+    pause_on_screen_lock: bool
+    screen_locked: bool
+    system_suspended: bool
+    battery_saver: bool
 
 
 class ApplicationController:
@@ -140,9 +147,21 @@ class ApplicationController:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._bg_thread: threading.Thread | None = None
         self._network_watch_task: asyncio.Task[None] | None = None
+        self._wake_recovery_task: asyncio.Task[None] | None = None
         self._cached_lan_ips: list[str] = self._compute_lan_ipv4_list()
         self._ui_callbacks: list[Callable[[], None]] = []
+        self._system_shutdown_cb: Callable[[], None] | None = None
         self._started = False
+
+        self.power_monitor = WindowsPowerMonitor(
+            on_suspend=self._on_power_suspend,
+            on_resume=self._on_power_resume,
+            on_session_lock_changed=self._on_session_lock_changed,
+            on_power_status_changed=self._on_power_status_changed,
+            on_system_shutdown=self._on_system_shutdown,
+        )
+        self.transport.set_battery_saver(self.power_monitor.snapshot().battery_saver)
+        self.transport.set_sync_paused(not self.config.sync_enabled)
 
     def _apply_persisted_settings(self) -> None:
         saved = self.settings_store.load()
@@ -158,6 +177,7 @@ class ApplicationController:
             "respect_os_privacy_formats",
             "sensitive_pattern_filter",
             "redact_clipboard_in_logs",
+            "pause_on_screen_lock",
         ):
             if attr in saved:
                 setattr(self.config, attr, bool(saved[attr]))
@@ -172,6 +192,7 @@ class ApplicationController:
                 "respect_os_privacy_formats": self.config.respect_os_privacy_formats,
                 "sensitive_pattern_filter": self.config.sensitive_pattern_filter,
                 "redact_clipboard_in_logs": self.config.redact_clipboard_in_logs,
+                "pause_on_screen_lock": self.config.pause_on_screen_lock,
                 "theme": self._saved_theme,
             }
         )
@@ -198,6 +219,110 @@ class ApplicationController:
 
     def add_ui_listener(self, callback: Callable[[], None]) -> None:
         self._ui_callbacks.append(callback)
+
+    def set_system_shutdown_callback(self, callback: Callable[[], None] | None) -> None:
+        self._system_shutdown_cb = callback
+
+    def _on_power_suspend(self) -> None:
+        self.sync_engine.set_power_or_lock_pause(system_suspended=True)
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(self._schedule_suspend_transport)
+        self._notify_ui()
+
+    def _schedule_suspend_transport(self) -> None:
+        self.logger.info("OS entering sleep/suspend; pausing sync and closing sockets", extra={"stage": "power"})
+        if self._wake_recovery_task is not None and not self._wake_recovery_task.done():
+            self._wake_recovery_task.cancel()
+        asyncio.create_task(self.transport.suspend_connections_for_sleep(), name="uclip-sleep-suspend")
+
+    def _on_power_resume(self) -> None:
+        self.sync_engine.set_power_or_lock_pause(system_suspended=False)
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(self._schedule_wake_recovery)
+        self._notify_ui()
+
+    def _schedule_wake_recovery(self) -> None:
+        if not self._started:
+            return
+        if self._wake_recovery_task is not None and not self._wake_recovery_task.done():
+            self._wake_recovery_task.cancel()
+        self._wake_recovery_task = asyncio.create_task(
+            self._perform_wake_recovery(),
+            name="uclip-wake-recovery",
+        )
+
+    async def _perform_wake_recovery(self) -> None:
+        self.logger.info("OS resumed from sleep; restoring clipboard listener, discovery, and connections", extra={"stage": "power"})
+        if hasattr(self.clipboard, "ensure_listener_alive"):
+            try:
+                self.clipboard.ensure_listener_alive()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+        self._cached_lan_ips = self._compute_lan_ipv4_list()
+        if self.config.enable_mdns and self.transport.bound_port:
+            try:
+                await self.discovery.refresh(self.transport.bound_port)
+            except Exception:
+                pass
+        self.transport.resume_after_wake()
+        self._notify_ui()
+        # Staged retry after DHCP / Wi-Fi association settles.
+        await asyncio.sleep(2.5)
+        if not self._started:
+            return
+        cur_ips = self._compute_lan_ipv4_list()
+        if cur_ips != self._cached_lan_ips:
+            self._cached_lan_ips = cur_ips
+        if self.config.enable_mdns and self.transport.bound_port:
+            try:
+                await self.discovery.refresh(self.transport.bound_port)
+            except Exception:
+                pass
+        self.transport.trigger_reconnect_all()
+        self._notify_ui()
+
+    def _on_session_lock_changed(self, locked: bool) -> None:
+        self.sync_engine.set_power_or_lock_pause(screen_locked=locked)
+        if not locked:
+            if hasattr(self.clipboard, "ensure_listener_alive"):
+                try:
+                    self.clipboard.ensure_listener_alive()  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+            loop = self._loop
+            if loop is not None and loop.is_running():
+                loop.call_soon_threadsafe(self.transport.trigger_reconnect_all)
+        self.logger.info(
+            "Windows session %s (pause_on_screen_lock=%s)",
+            "locked" if locked else "unlocked",
+            self.config.pause_on_screen_lock,
+            extra={"stage": "power"},
+        )
+        self._notify_ui()
+
+    def _on_power_status_changed(self, battery_saver: bool) -> None:
+        self.transport.set_battery_saver(battery_saver)
+        self.logger.info(
+            "Windows power status updated (battery_saver=%s)",
+            battery_saver,
+            extra={"stage": "power"},
+        )
+        self._notify_ui()
+
+    def _on_system_shutdown(self) -> None:
+        self.logger.info("Windows session ending; triggering clean controller shutdown", extra={"stage": "power"})
+        cb = self._system_shutdown_cb
+        if cb is not None:
+            try:
+                cb()
+                return
+            except Exception:
+                pass
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(lambda: asyncio.create_task(self.stop_async()))
 
     def _notify_ui(self) -> None:
         for cb in list(self._ui_callbacks):
@@ -262,6 +387,8 @@ class ApplicationController:
         )
         port = await self.transport.start()
         self.clipboard.start(self._on_clipboard_changed)
+        if sys.platform == "win32" and self.clipboard.capabilities().platform_family == "windows":
+            self.power_monitor.start()
         if self.config.enable_mdns:
             await self.discovery.start(port)
         self._cached_lan_ips = self._compute_lan_ipv4_list()
@@ -277,6 +404,13 @@ class ApplicationController:
         if not self._started:
             return
         self._started = False
+        if self._wake_recovery_task is not None:
+            self._wake_recovery_task.cancel()
+            try:
+                await self._wake_recovery_task
+            except asyncio.CancelledError:
+                pass
+            self._wake_recovery_task = None
         if self._network_watch_task is not None:
             self._network_watch_task.cancel()
             try:
@@ -284,6 +418,7 @@ class ApplicationController:
             except asyncio.CancelledError:
                 pass
             self._network_watch_task = None
+        self.power_monitor.stop()
         self.clipboard.stop()
         await self.discovery.stop()
         await self.transport.stop()
@@ -467,9 +602,11 @@ class ApplicationController:
         respect_os_privacy_formats: bool | None = None,
         sensitive_pattern_filter: bool | None = None,
         redact_clipboard_in_logs: bool | None = None,
+        pause_on_screen_lock: bool | None = None,
     ) -> None:
         if sync_enabled is not None:
             self.config.sync_enabled = sync_enabled
+            self.transport.set_sync_paused(not sync_enabled)
         if send_enabled is not None:
             self.config.send_enabled = send_enabled
         if receive_enabled is not None:
@@ -484,6 +621,10 @@ class ApplicationController:
             self.config.sensitive_pattern_filter = sensitive_pattern_filter
         if redact_clipboard_in_logs is not None:
             self.config.redact_clipboard_in_logs = redact_clipboard_in_logs
+        if pause_on_screen_lock is not None:
+            self.config.pause_on_screen_lock = pause_on_screen_lock
+            psnap = self.power_monitor.snapshot()
+            self.sync_engine.set_power_or_lock_pause(screen_locked=psnap.screen_locked)
         self._persist_settings()
         self._notify_ui()
 
@@ -505,6 +646,7 @@ class ApplicationController:
 
     def snapshot(self) -> AppStatusSnapshot:
         caps = self.clipboard.capabilities()
+        psnap = self.power_monitor.snapshot()
         return AppStatusSnapshot(
             device_id=self.identity.device_id,
             short_id=self.identity.short_id,
@@ -523,6 +665,7 @@ class ApplicationController:
             paired_peers=self.trust_store.list_peers(),
             active_sessions=self.transport.active_sessions(),
             temporarily_disconnected_peer_ids=self.transport.temporarily_disconnected_peers(),
+            peer_states=self.transport.peer_states(),
             inbox=self.sync_engine.list_inbox(),
             stats=self.sync_engine.stats,
             sync_enabled=self.config.sync_enabled,
@@ -532,4 +675,8 @@ class ApplicationController:
             respect_os_privacy_formats=self.config.respect_os_privacy_formats,
             sensitive_pattern_filter=self.config.sensitive_pattern_filter,
             redact_clipboard_in_logs=self.config.redact_clipboard_in_logs,
+            pause_on_screen_lock=self.config.pause_on_screen_lock,
+            screen_locked=psnap.screen_locked and self.config.pause_on_screen_lock,
+            system_suspended=psnap.suspended,
+            battery_saver=psnap.battery_saver,
         )
