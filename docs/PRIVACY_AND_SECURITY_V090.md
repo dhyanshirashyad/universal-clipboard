@@ -34,6 +34,25 @@ The V0.9 tests exercise TLS loopback peers, QR certificate matching, device perm
 
 The Windows suite collected 89 tests on December 10, 2026. It recorded 82 passes, three skips, and four failures. All eight V0.9 tests passed. All four failures reproduced on the unchanged V0.8.0 source and packaged executable in the same environment. The startup test failed with access denied on the Windows Run registry key. Two native clipboard tests failed with access denied on `SetClipboardData`. The packaged file-transfer test completed encrypted delivery and could not verify the final `CF_HDROP` clipboard publication on either build. The packaged `demo-sync` command exited successfully. The QR encoder matched the independent `qrcode` 8.2 implementation module-for-module for byte-mode test payloads at versions 1 through 8.
 
+### Same-host performance comparison
+
+The V0.8 benchmark ran against V0.8.0 commit `054f544` and the V0.9 source on the same Windows host. Both completed the 100,000-entry history run and the 20-device, 190-link encrypted mesh. Times describe loopback and local storage under this host's test conditions.
+
+| Measurement | V0.8.0 | V0.9.0 |
+| --- | ---: | ---: |
+| Text latency p50 | 2.45 ms | 2.27 ms |
+| Text latency p95 | 3.67 ms | 11.43 ms |
+| PNG latency, mean | 32.60 ms | 30.10 ms |
+| 64 MiB encrypted file transfer | 66.66 MiB/s | 62.38 MiB/s |
+| Text preemption during transfer | 38.13 ms | 27.55 ms |
+| 100,000-entry history search | 69.43 ms | 71.24 ms |
+| 20-device fanout p50 | 11.61 ms | 14.53 ms |
+| 20-device fanout maximum | 27.46 ms | 19.85 ms |
+| Rounded idle CPU | 0.0% | 0.0% |
+| Standalone startup to tray-ready | 6.39 s | 8.50 s |
+
+Three alternating reruns of the clipboard benchmark produced median run p50s of 2.30 ms and 2.21 ms and median run p95s of 4.33 ms and 4.67 ms for V0.8 and V0.9, respectively. One V0.9 rerun reached 11.17 ms at p95. File throughput, mesh p50, and startup were slower in the full run. V0.9 adds authorization tests on send and receive paths and a separate protected activity log. The measurements do not isolate how much each check contributes. Both benchmark reports were emitted, and cleanup reported a still-open packaged-test history DB after the startup measurement.
+
 ### Physical two-PC checklist
 
 - Pair with PIN and QR on a private LAN. Compare SAS values, confirm each configured direction, and test re-pairing after rotation and restart.
