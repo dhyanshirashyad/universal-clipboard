@@ -90,6 +90,13 @@ class AppConfig:
     start_on_boot: bool = False
     notifications_enabled: bool = True
 
+    # V0.6 Multi-device scalability & health bounds
+    max_paired_peers: int = 32
+    max_discovered_peers: int = 128
+    max_file_transfer_history: int = 200
+    degraded_rtt_ms: float = 250.0
+    degraded_queue_threshold: int = 16
+
     # Transport & reliability
     connect_timeout_seconds: float = 5.0
     heartbeat_interval_seconds: float = 5.0
@@ -116,3 +123,5 @@ class AppConfig:
             raise ValueError("file_chunk_bytes must be between 4096 and 524288")
         if self.max_file_transfer_bytes <= 0 or self.max_files_per_transfer <= 0:
             raise ValueError("file transfer limits must be positive")
+        if self.max_paired_peers < 1 or self.max_discovered_peers < 1 or self.max_file_transfer_history < 10:
+            raise ValueError("multi-device fleet limits must be positive")

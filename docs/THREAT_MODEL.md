@@ -53,3 +53,16 @@ A comprehensive audit ([SECURITY_AUDIT_V021.md](SECURITY_AUDIT_V021.md)) verifie
 3. **Pre-Auth DoS & Flood Limits (`config.py`, `transport.py`)**: Restricts pre-authentication reads to `16 KiB` (`max_handshake_frame_bytes`), caps concurrent inbound sockets (`32`), and enforces sliding-window per-IP throttling after `12` failed/malformed attempts in `30s`.
 4. **Packaging & Credential Hygiene (`build_windows.ps1`, `SettingsStore`)**: Non-secret preferences live cleanly in `settings.json`; PyInstaller builds are audited for 0 leaked `.dpapi`/`.pem`/secret files. See [SECURITY_AUDIT_V021.md](SECURITY_AUDIT_V021.md) for the `Get-AuthenticodeSignature Status: NotSigned` Windows SmartScreen root-cause analysis.
 5. **Firewall & Network Exposure (`0.0.0.0:47831`)**: Listening on all interfaces exposes TCP port `47831` on local subnets; unpaired `sync_hello` frames fail closed (`unpaired_or_untrusted_device`). Users should allow access **only on Private networks** in Windows Defender Firewall.
+
+---
+
+## 5. Multi-Device Mesh Threat Model Additions (V0.6.0)
+
+Expanding from two devices to an $N$-device mesh introduces cluster-specific risks mitigated in V0.6.0:
+
+| Multi-Device Threat | V0.6.0 Mitigation | Residual Risk / Scope Boundary |
+| :--- | :--- | :--- |
+| **Unauthorized Transitive Trust / Event Forwarding** | Non-forwarding mesh invariant: `SyncEngine` never re-broadcasts remote events and transport checks `env.origin_device_id == authenticated_session_peer.device_id`. Pairing A-B and B-C never trusts A-C. | Malicious local software on an explicitly trusted Node B could independently copy local clipboard content unless Node B is suspended, revoked, or blocked. |
+| **Blocked Peer Re-Entry & Persistent Ban Evasion** | `TrustedPeerStore` (`schema v2`) stores persistent DPAPI-protected `BlockedPeer` records checked on TLS accept, mDNS discovery connect, manual `pair_with_peer`, and `sync_hello` (`blocked_rejections` counter). Unblocking still requires fresh interactive PIN pairing. | Blocking relies on cryptographic Ed25519 `device_id`; re-installing with freshly generated keys on a wiped machine produces a new `device_id` (and still requires explicit PIN knowledge). |
+| **Stale Permission / Suspend Race on Live Sessions** | `set_peer_permissions` and `suspend_peer_sync` immediately invoke `transport.refresh_live_peer(device_id)` on the asyncio loop, updating `session.peer` permissions/suspended flags live without requiring disconnect/reconnect. | Items already dispatched into an OS clipboard or completed file stage before suspend/revoke remain on the recipient host. |
+| **Peer-Table / Discovery Memory Exhaustion** | Enforces bounded `max_paired_peers` (default `32`), `max_discovered_peers` (`128` with oldest-entry eviction), `max_file_transfer_history` (`200`), and per-session `64`-item / `8`-chunk queues transitioning overloaded peers to `DEGRADED`. | Full mesh TLS sockets scale $O(N^2)$ within the 32-peer ceiling; tested empirically through 10 nodes (45 active TLS 1.3 links). |

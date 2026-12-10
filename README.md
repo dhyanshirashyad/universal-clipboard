@@ -1,14 +1,20 @@
-# Universal Clipboard — Windows Prototype (v0.5.0)
+# Universal Clipboard — Windows Prototype (v0.6.0)
 
-An educational, security-first, modular prototype for Windows-to-Windows local-network encrypted clipboard synchronization (plain text, HTML/RTF rich text, lossless PNG/DIB images, and streamed files/folders), grounded directly in the project's foundational research (*Clipboard Project — Foundational Research and Technical Education*, Dec 8, 2026).
+An educational, security-first, modular prototype for Windows-to-Windows local-network encrypted multi-device clipboard synchronization (plain text, HTML/RTF rich text, lossless PNG/DIB images, and streamed files/folders), grounded directly in the project's foundational research (*Clipboard Project — Foundational Research and Technical Education*, Dec 8, 2026).
 
-> **Verified Platform Scope (v0.5.0)**: Redesigned **PySide6 (`Qt 6.12 Widgets + QtSvg`)** flagship desktop interface with original geometric branding, centralized **Design System (`Light` / `Dark` / `System` auto theme, Windows DWM titlebars, WCAG AA verified tokens, `OutCubic` reduced-motion-aware transitions, UIA/keyboard focus)**, 5 modular views (**Overview**, **Devices**, **Activity & Inbox**, **File Transfers**, **Settings**), Guided 4-step Pairing Wizard, non-modal Developer Console, Network & Firewall Diagnostics, pure ViewModel separation (`src/uclip/ui/viewmodels.py`), Win32 `CF_UNICODETEXT` / `HTML Format` / `RTF` / `PNG` / `CF_DIBV5` / `CF_HDROP` sync, `128 KiB` SHA-256 file streaming, Windows DPAPI + TLS 1.3 + ChaCha20-Poly1305 AEAD, background Win32 system tray, power/sleep/lock lifecycle recovery, and standalone PyInstaller executable (`dist/UniversalClipboard.exe`) are **tested and verified on Windows 11 (`x86_64`)**. Live two-laptop physical Wi-Fi validation and third-party desktop app paste matrix remain pending user testing with the checklist in [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](docs/PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md). Secondary OS adapters (Linux/macOS/mobile) remain **untested**.
+> **Verified Platform Scope (v0.6.0)**: **Advanced Multi-Device Direct Peer-to-Peer Mesh Architecture** (explicit pairwise Mutual TLS 1.3 + ChaCha20-Poly1305 AEAD tested up to **10 connected loopback nodes / 45 TLS links** at `100%` delivery, `O(1)` shared wire encoding `wire_cache_saves` and single-walk multi-peer file fanout `shared_walk_saves`, live per-device permission & **Suspend sync** toggles, DPAPI persistent **Block / Unblock** `schema v2`, `DEGRADED` slow-peer health isolation, SYN-retry session protection, deterministic `(lamport_clock, origin_device_id)` conflict convergence, plus the flagship PySide6 fleet management UI) combined with V0.1–V0.5 rich text, lossless images, `128 KiB` SHA-256 `CF_HDROP` streaming, Win32 system tray, sleep/lock recovery, and standalone PyInstaller executable (`dist/UniversalClipboard.exe`) are **tested and verified on Windows 11 (`x86_64`)**. Live 3+ physical PC Wi-Fi validation and third-party desktop app paste matrix remain pending user testing with the updated checklist in [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](docs/PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md). Secondary OS adapters (Linux/macOS/mobile) remain **untested**.
 
 ---
 
-## Key Capabilities (v0.5.0)
+## Key Capabilities (v0.6.0)
 
-- **Flagship PySide6 Interface & Design System ([docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md), New in v0.5.0)**:
+- **Multi-Device Peer-to-Peer Mesh & Fleet Controls (New in v0.6.0)**:
+  - **Authenticated Non-Forwarding Mesh (Tested to 10 Nodes / 45 Links)**: Connect multiple Windows PCs directly without central coordinators or relays while preserving strict zero transitive trust (`A <-> B <-> C` never relays `A` to `C`).
+  - **`O(1)` Shared Multi-Peer Fanout (`wire_cache_saves`, `shared_walk_saves`)**: Clipboard events serialize/compress/chunk once across all eligible recipients before per-session AEAD encryption, and multi-device `CF_HDROP` selections stat & SHA-256 hash once per batch while preserving per-peer approval, rejection, and cancellation isolation.
+  - **Fault Isolation & Live Device Controls**: Slow/backlogged peers transition to **Degraded** (`queue_depth` / `degraded_rtt_ms`) without delaying healthy peers; toggle **Send/Receive** or **Suspend sync** live on open TLS sessions without reconnecting; persistently **Block** compromised peers across restarts (`schema v2` DPAPI store) or **Unblock** (requiring fresh PIN pairing); and converge deterministically across concurrent cluster bursts via `(lamport_clock, origin_device_id)`.
+  - **V0.6 Fleet Management UI**: Live health summary pills, device search box (`>= 4` peers or blocked entries), per-device queue & active transfer indicators, **Blocked Devices** management panel, and multi-peer telemetry inside Developer Console.
+
+- **Flagship PySide6 Interface & Design System ([docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md), v0.5.0)**:
   - **Original "Clipboard Continuity" Visual Identity & Cohesive Design Tokens (`src/uclip/ui/`)**: Custom cobalt-to-teal twin-sheet geometric emblem across vector SVG sidebar chrome, regenerated `uclip.ico`, and live state tray icons (`connected`, `ready`, `paused`, `error`). Supports **Light**, **Dark**, and **System** (`AppsUseLightTheme` registry detection) with native Windows 10/11 DWM titlebar synchronization (`dwmapi.dll`) and reduced-motion detection (`SPI_GETCLIENTAREAANIMATION`).
   - **Five Modular Views + Keyboard Shortcuts (`Ctrl+1..5`, `Ctrl+,`, `Ctrl+P`, `Ctrl+D`)**:
     - **Overview (`DashboardView`)**: Hero sync status & explicit security posture (`TLS 1.3 + DPAPI Protected`), prominent Pause/Resume CTA, quick Pair/Send Files actions, 3-metric strip, responsive preview cards (`780x540` min width without clipping).
@@ -73,7 +79,7 @@ powershell -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1
 ```
 Output artifacts (ignored by Git, audited for zero bundled secrets):
 - `dist\UniversalClipboard.exe` (`--onefile --windowed`, launches GUI cleanly on double-click; supports `gui --background` for silent tray start)
-- `dist\UniversalClipboard-v0.5.0-win64-portable.zip` (`.exe` + design system, installation, pairing, file transfer, formats, security & reliability guides)
+- `dist\UniversalClipboard-v0.6.0-win64-portable.zip` (`.exe` + design system, architecture, installation, pairing, file transfer, formats, security & reliability guides)
 
 ---
 
@@ -93,7 +99,7 @@ $env:PYTHONPATH = "$PWD\src"
 ```powershell
 .\.venv\Scripts\pytest.exe tests -v -s -rs
 ```
-Expected result in a standard Windows desktop session: **`63 passed`** (all v0.1–v0.4 regression suites + `test_ui_v050.py` Design System WCAG AA contrast, SVG icons, ViewModels, HiDPI `QT_SCALE_FACTOR=1.5`, accessibility & packaged `.exe` verification tests). *(Inside restricted sandboxes, Win32 clipboard write tests skip cleanly with `winerror=5`.)*
+Expected result in a standard Windows desktop session: **`69 passed`** (all v0.1–v0.5 regression suites + 6 new V0.6 multi-device mesh, convergence, isolation, blocking, and fleet UI tests). *(Inside restricted sandboxes, Win32 clipboard write tests skip cleanly with `winerror=5`.)*
 
 ### 3. Run the Self-Contained Dual-Instance Loopback Demo
 ```powershell
@@ -117,7 +123,11 @@ Terminal 2 (isolated **Virtual Peer** simulator window in Dark theme so both app
 
 *(Across two separate Windows PCs on the same Wi-Fi, run `--backend windows` on both!)*
 
-### 5. UI Screenshots (v0.5.0)
+### 5. UI Screenshots (v0.5.0 & v0.6.0)
+
+| Multi-Device Fleet (Light, v0.6.0) | Fleet Overview (Dark, v0.6.0) | Mesh Developer Console (Dark, v0.6.0) |
+| :---: | :---: | :---: |
+| [![Devices Fleet v0.6](docs/screenshots/11_v060_devices_fleet_light.png)](docs/screenshots/11_v060_devices_fleet_light.png) | [![Overview Fleet v0.6](docs/screenshots/12_v060_overview_fleet_dark.png)](docs/screenshots/12_v060_overview_fleet_dark.png) | [![Developer Mesh v0.6](docs/screenshots/13_v060_developer_mesh_dark.png)](docs/screenshots/13_v060_developer_mesh_dark.png) |
 
 | Overview (Light) | Overview (Dark) | Devices (Light) | Activity & Inbox (Light) | Transfers Queue (Dark) | Settings (Light) |
 | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -151,7 +161,7 @@ Type `help` in the daemon console for commands (`pair`, `peers`, `inbox`, `apply
 - **Windows Packaging (`packaging/`)**:
   - `make_icon.py`, `win_entry.py`, `universal_clipboard.spec`, `file_version_info.txt`, `build_windows.ps1`, `assets/uclip.ico`
 - **Automated Tests (`tests/`)**:
-  - `test_crypto_and_storage.py`, `test_sync_engine.py`, `test_network_and_e2e.py`, `test_multiprocess_ipc.py`, `test_gui_v011.py`, `test_v02_networking_and_packaging.py`, `test_security_audit_v021.py`, `test_reliability_v022.py`, `test_background_tray_v023.py`, `test_multiformat_v030.py`, `test_physical_regressions_v031.py`, `test_file_transfers_v040.py`, `test_ui_v050.py`
+  - `test_crypto_and_storage.py`, `test_sync_engine.py`, `test_network_and_e2e.py`, `test_multiprocess_ipc.py`, `test_gui_v011.py`, `test_v02_networking_and_packaging.py`, `test_security_audit_v021.py`, `test_reliability_v022.py`, `test_background_tray_v023.py`, `test_multiformat_v030.py`, `test_physical_regressions_v031.py`, `test_file_transfers_v040.py`, `test_ui_v050.py`, `test_multidevice_v060.py`
 - **Deliverable Documentation (`docs/`)**:
   - [DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md) — Frontend framework evaluation, Design System tokens, component library, ViewModels & keyboard shortcuts
   - [FILE_TRANSFER_ARCHITECTURE.md](docs/FILE_TRANSFER_ARCHITECTURE.md) — `CF_HDROP` + `Preferred DropEffect` design, bounded streaming, AEAD priority scheduler, staging & threat mitigations

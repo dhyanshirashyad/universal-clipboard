@@ -266,3 +266,35 @@ This report records actual test executions observed on **Windows 11 (`win32`, Py
   - **28-level nested folder + empty folder**: `0.43 s`, init `267.37 ms`, `+0.29 MiB` WS.
   - **Primitive Baselines**: `SHA-256` = **`1688.97 MB/s`** (`0.038 s` for 64 MiB); `ChaCha20-Poly1305 + base64 JSON` = **`87.55 MB/s`** (`0.183 s` for 16 MiB).
 - **Status**: **PASS (Single-Host Loopback Benchmarks) / PENDING (Two-Laptop LAN Wi-Fi Measurements)**
+
+---
+
+### TC-33: v0.6.0 Multi-Device Peer Mesh, Non-Forwarding & 10-Node Fanout (`test_multidevice_v060.py`)
+- **Objective**: Validate direct P2P TLS 1.3 mesh pairing across 5 live-paired nodes (`5×4/2 = 10` links), strict zero-transitive-trust (`A <-> B <-> C` non-forwarding to 6th node paired only with Node 0), `wire_cache_saves`, 10-node cluster fanout (`90` directional endpoints / `45` duplex TLS links), and deterministic `(lamport_clock, origin_device_id)` conflict convergence across out-of-order deliveries.
+- **Expected Result**: All paired nodes converge cleanly, 6th un-paired node receives 0 forwarded copies, `wire_cache_saves >= N-2`, and passive observers converge identically regardless of delivery arrival order.
+- **Actual Result**: Passed cleanly (`69 passed in 110.78s` total suite).
+- **Status**: **PASS (Single-Host Virtual Loopback Mesh) / PENDING (3+ Physical Laptops on LAN)**
+
+### TC-34: v0.6.0 Live Permissions, Suspend/Resume, Slow-Peer Isolation & Persistent Blocklist (`test_multidevice_v060.py`)
+- **Objective**: Verify live `allow_send`/`allow_receive` toggles without session drop, per-device `Suspend sync` (blocking transmission and preventing offline replay upon resume), `DEGRADED` state isolation when one peer socket stalls (`queue_depth >= 2`), `O(1)` shared filesystem walk (`shared_walk_saves >= 2`) during multi-peer file transfers where 2 recipients reject/cancel cleanly while a 3rd completes, persistent DPAPI `BlockedPeer` (`schema v2`) across restarts, and `max_paired_peers` cap enforcement.
+- **Expected Result**: Healthy nodes stay sub-second responsive while the stalled link transitions to `DEGRADED`; rejected/cancelled file transfers leave healthy peer intact; blocked peers cannot reconnect or pair even with a valid PIN until explicitly unblocked and freshly paired.
+- **Actual Result**: Passed cleanly. Also caught and fixed a delayed Windows TCP SYN-retransmit tiebreak swap bug in `PeerTransportManager._register_session` & `connect_sync_peer` that previously tore down an active transfer socket on slow simultaneous reconnects.
+- **Status**: **PASS (Loopback + DPAPI Persistence)**
+
+### TC-35: v0.6.0 Multi-Device Fleet UI, ViewModels & Packaged V0.6.0 EXE Verification (`test_multidevice_v060.py`, `test_ui_v050.py`, `test_file_transfers_v040.py`, `test_physical_regressions_v031.py`)
+- **Objective**: Validate `DevicesView` fleet health pills, search filter, `Suspend sync` toggles, `Block -> Confirm Block`, `Unblock`, active transfer summaries, narrow `780x540` geometry without horizontal overflow, `DeveloperDialog` multi-peer counters, and standalone packaged `UniversalClipboard.exe` (`v0.6.0.0`, `50.12 MB`, `SHA-256: 69fb6eb79e8f50ba9c8a309d14d239e1b8fcdda10d1738ce1af5e2b6933cbdf4`) running native Win32 background `WM_CLOSE` sync and `CF_HDROP` file transfer tests.
+- **Actual Result**: **`69 passed, 0 failed, 0 skipped in 110.78s`** (`pytest tests -v -rs`).
+- **Status**: **PASS (Packaged V0.6.0 EXE + Win32 + PySide6 UI) / PENDING (Physical Multi-PC Validation)**
+
+### TC-36: v0.6.0 Multi-Device Loopback Scaling Benchmarks (`scripts/benchmark_multidevice.py`)
+- **Objective**: Measure mesh establishment time, sync p50/p95 propagation latency, delivery rate, `wire_cache_saves`, `shared_walk_saves`, single-link reconnect latency, concurrent `2 MiB` file fanout throughput, WorkingSet RSS delta (`GetProcessMemoryInfo`), and CPU utilization across 2, 3, 5, and 10 virtual instances on Windows 11.
+- **Actual Result** *(Single-Host Virtual Loopback Benchmarks)*:
+
+| Nodes | Active TLS Links | Connect (ms) | Sync Success | Sync p50 (ms) | Sync p95 (ms) | Wire Cache Saves | Reconnect (ms) | 2 MiB Fanout (s / Agg MB/s) | Shared Walk Saves | Process RSS Total / Delta (MiB) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **2** | 1 | 123.7 | 100.0% | 15.02 | 16.01 | 0 | 31.5 | 0.219 s / 9.11 | 0 | 50.65 / +7.45 |
+| **3** | 3 | 158.1 | 100.0% | 5.26 | 15.02 | 10 | 30.3 | 0.381 s / 10.49 | 1 | 54.16 / +6.39 |
+| **5** | 10 | 352.2 | 100.0% | 3.08 | 5.83 | 30 | 75.8 | 0.789 s / 10.14 | 3 | 63.36 / +15.04 |
+| **10** | 45 | 812.0 | 100.0% | 5.09 | 18.37 | 80 | 33.8 | 1.725 s / 10.44 | 8 | 105.78 / +55.67 |
+
+- **Status**: **PASS (Loopback Benchmark) / PENDING (Physical Multi-PC Wi-Fi Benchmarks)**

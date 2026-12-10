@@ -8,9 +8,10 @@ from uclip.storage.secret_store import (
     create_secret_store,
 )
 from uclip.storage.settings_store import SettingsStore
-from uclip.storage.trust_store import PairedPeer, TrustStoreError, TrustedPeerStore
+from uclip.storage.trust_store import BlockedPeer, PairedPeer, TrustStoreError, TrustedPeerStore
 
 __all__ = [
+    "BlockedPeer",
     "PairedPeer",
     "PosixFileSecretStore",
     "SecretStore",

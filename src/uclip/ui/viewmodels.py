@@ -73,6 +73,7 @@ def state_badge_spec(state: PeerConnectionState | str) -> tuple[str, str]:
     val = state.value if isinstance(state, PeerConnectionState) else str(state)
     mapping: dict[str, tuple[str, str]] = {
         PeerConnectionState.CONNECTED.value: ("Connected", "success"),
+        PeerConnectionState.DEGRADED.value: ("Degraded", "warning"),
         PeerConnectionState.DISCOVERING.value: ("Discovering", "accent"),
         PeerConnectionState.CONNECTING.value: ("Connecting", "accent"),
         PeerConnectionState.AUTHENTICATING.value: ("Authenticating", "accent"),
@@ -122,6 +123,10 @@ class DashboardVM:
     local_short_id: str
     local_is_simulated: bool
     file_sync_enabled: bool
+    degraded_count: int = 0
+    suspended_count: int = 0
+    blocked_count: int = 0
+    wire_cache_saves: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,6 +153,19 @@ class DeviceItemVM:
     attempt_count: int
     paired_at_iso: str
     icon_name: str
+    suspended: bool = False
+    is_degraded: bool = False
+    queue_depth: int = 0
+    active_transfer_summary: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class BlockedPeerVM:
+    device_id: str
+    device_name: str
+    short_id: str
+    reason: str
+    blocked_at_iso: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +250,10 @@ class SettingsVM:
 def build_dashboard_vm(snap: AppStatusSnapshot) -> DashboardVM:
     connected_count = len(snap.active_sessions)
     paired_count = len(snap.paired_peers)
+    degraded_count = sum(1 for s in snap.active_sessions if getattr(s, "is_degraded", False))
+    suspended_count = sum(1 for p in snap.paired_peers if getattr(p, "suspended", False))
+    blocked_count = len(getattr(snap, "blocked_peers", ()))
+    wire_cache_saves = int(getattr(snap, "wire_cache_saves", 0))
     pending_inbox_count = sum(
         1 for item in snap.inbox if not item.applied_manually and item.outcome in ("held_in_inbox", "manual_required")
     )
@@ -340,11 +362,25 @@ def build_dashboard_vm(snap: AppStatusSnapshot) -> DashboardVM:
         local_short_id=snap.short_id,
         local_is_simulated=snap.local_is_simulated,
         file_sync_enabled=snap.file_sync_enabled,
+        degraded_count=degraded_count,
+        suspended_count=suspended_count,
+        blocked_count=blocked_count,
+        wire_cache_saves=wire_cache_saves,
     )
 
 
 def build_device_vms(snap: AppStatusSnapshot) -> list[DeviceItemVM]:
     sessions_by_id = {s.device_id: s for s in snap.active_sessions}
+    active_xfers_by_peer: dict[str, str] = {}
+    for tr in snap.file_transfers:
+        if (
+            tr.state in ("queued", "offering", "awaiting_approval", "transferring", "finalizing")
+            and tr.peer_device_id not in active_xfers_by_peer
+        ):
+            pct = int(round((tr.bytes_transferred / tr.total_bytes) * 100.0)) if tr.total_bytes > 0 else 0
+            verb = "Sending" if tr.direction == "outgoing" else "Receiving"
+            active_xfers_by_peer[tr.peer_device_id] = f"{verb} {tr.label} ({pct}%)"
+
     items: list[DeviceItemVM] = []
     for peer in snap.paired_peers:
         session = sessions_by_id.get(peer.device_id)
@@ -352,7 +388,12 @@ def build_device_vms(snap: AppStatusSnapshot) -> list[DeviceItemVM]:
         state = status.state if status is not None else (
             PeerConnectionState.CONNECTED if session is not None else PeerConnectionState.DISCONNECTED
         )
+        is_suspended = bool(getattr(peer, "suspended", False))
+        is_degraded = bool(getattr(session, "is_degraded", False)) or state == PeerConnectionState.DEGRADED
+        queue_depth = int(getattr(session, "queue_depth", 0)) if session is not None else 0
         state_label, state_tone = state_badge_spec(state)
+        if is_suspended:
+            state_label, state_tone = ("Suspended", "warning")
         is_connected = session is not None
         if peer.is_simulated or peer.platform_family == "virtual":
             platform_label = "Simulated Device"
@@ -412,10 +453,29 @@ def build_device_vms(snap: AppStatusSnapshot) -> list[DeviceItemVM]:
                 attempt_count=status.attempt_count if status is not None else 0,
                 paired_at_iso=peer.paired_at_iso,
                 icon_name=_platform_icon_name(peer.platform_family, peer.is_simulated),
+                suspended=is_suspended,
+                is_degraded=is_degraded,
+                queue_depth=queue_depth,
+                active_transfer_summary=active_xfers_by_peer.get(peer.device_id, ""),
             )
         )
     items.sort(key=lambda d: (0 if d.is_connected else 1, d.device_name.lower()))
     return items
+
+
+def build_blocked_peer_vms(snap: AppStatusSnapshot) -> list[BlockedPeerVM]:
+    blocked = [
+        BlockedPeerVM(
+            device_id=b.device_id,
+            device_name=b.device_name,
+            short_id=b.device_id[:8],
+            reason=b.reason or "Blocked by user",
+            blocked_at_iso=b.blocked_at_iso,
+        )
+        for b in getattr(snap, "blocked_peers", ())
+    ]
+    blocked.sort(key=lambda b: b.device_name.lower())
+    return blocked
 
 
 def build_activity_vms(

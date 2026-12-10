@@ -61,6 +61,7 @@ class MdnsDiscoveryService:
         logger: logging.Logger,
         is_simulated: bool = False,
         platform_family: str = "unknown",
+        max_peers: int = 128,
         on_peers_updated: Callable[[list[DiscoveredPeer]], None] | None = None,
     ) -> None:
         self._device_id = device_id
@@ -68,6 +69,7 @@ class MdnsDiscoveryService:
         self._logger = logger
         self._is_simulated = is_simulated
         self._platform_family = platform_family
+        self._max_peers = max(8, int(max_peers))
         self._on_peers_updated = on_peers_updated
 
         self._aiozc: AsyncZeroconf | None = None
@@ -208,6 +210,9 @@ class MdnsDiscoveryService:
             return
 
         self._service_name_to_id[name] = device_id
+        if device_id not in self._peers and len(self._peers) >= self._max_peers:
+            oldest_id = min(self._peers, key=lambda k: self._peers[k].last_seen_monotonic)
+            self._peers.pop(oldest_id, None)
         self._peers[device_id] = DiscoveredPeer(
             device_id=device_id,
             device_name=device_name,

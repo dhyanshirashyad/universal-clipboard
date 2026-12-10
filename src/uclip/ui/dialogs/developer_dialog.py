@@ -262,6 +262,7 @@ class DeveloperDialog(QDialog):
             f"Echo Suppr.   : {st.suppressed_echoes:<5} |  Dup Suppr.       : {st.suppressed_duplicates}\n"
             f"Policy Block  : {st.suppressed_policy:<5} |  OS Privacy Skip  : {st.suppressed_sensitive_os}  | Dedup Hits: {st.remote_dedup_hits}\n"
             f"Files TX/RX   : {snap.files_sent_count} / {snap.files_received_count}  |  File Speed: {f_speed:<11} | Staging: {stg_mib:.1f} MiB\n"
+            f"Multi-Peer    : wire_cache_saves={snap.wire_cache_saves} | blocked_rej={snap.blocked_rejections} | blocked={len(snap.blocked_peers)}\n"
             f"Apply Latency : {apply_lat:<10} |  Receipt RTT      : {rtt_lat}"
         )
 
@@ -271,15 +272,23 @@ class DeveloperDialog(QDialog):
             sess = sess_map.get(peer.device_id)
             kind = "SIMULATED" if peer.is_simulated else "PHYSICAL"
             short = peer.device_id[:8]
+            flags = []
+            if peer.suspended:
+                flags.append("SUSPENDED")
             if sess:
+                if sess.is_degraded:
+                    flags.append("DEGRADED")
+                flag_txt = f" [{','.join(flags)}]" if flags else ""
                 rtt_str = f" rtt={sess.last_rtt_ms:.1f}ms" if sess.last_rtt_ms is not None else ""
+                q_str = f" queue={sess.queue_depth}" if sess.queue_depth else ""
                 self.list_conns.addItem(
-                    f"{peer.device_name} [{kind}] id={short} ONLINE {sess.direction} addr={sess.host}:{sess.port} sid={sess.session_id[:10]}{rtt_str}"
+                    f"{peer.device_name} [{kind}] id={short} ONLINE{flag_txt} {sess.direction} addr={sess.host}:{sess.port} sid={sess.session_id[:10]}{rtt_str}{q_str}"
                 )
             else:
+                flag_txt = f" [{','.join(flags)}]" if flags else ""
                 ep = f"{peer.last_host}:{peer.last_port}" if peer.last_host else "unknown"
                 self.list_conns.addItem(
-                    f"{peer.device_name} [{kind}] id={short} OFFLINE last_addr={ep} send={peer.allow_send} recv={peer.allow_receive}"
+                    f"{peer.device_name} [{kind}] id={short} OFFLINE{flag_txt} last_addr={ep} send={peer.allow_send} recv={peer.allow_receive}"
                 )
 
         if isinstance(self.controller.clipboard, VirtualClipboardAdapter):

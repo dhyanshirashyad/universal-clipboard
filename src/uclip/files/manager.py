@@ -27,6 +27,7 @@ from uclip.files.models import (
 )
 from uclip.files.security import (
     check_available_disk_space,
+    compute_manifest_sha256,
     safe_resolve_within,
     validate_manifest_dict,
     walk_source_selection,
@@ -118,7 +119,8 @@ class FileTransferManager:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._outgoing: dict[str, _OutgoingTransferState] = {}
         self._incoming: dict[str, _IncomingTransferState] = {}
-        self._history_order: deque[str] = deque(maxlen=_MAX_RETAINED_TRANSFERS)
+        self._history_order: deque[str] = deque(maxlen=max(25, config.max_file_transfer_history))
+        self.shared_walk_saves: int = 0
 
         # Stats
         self.files_sent_count = 0
@@ -209,6 +211,27 @@ class FileTransferManager:
 
         batch_id = uuid.uuid4().hex[:12]
         created_ids: list[str] = []
+        # Walk & SHA-256 hash source files ONCE for the entire multi-device fanout batch.
+        async def _walk_once():
+            return await loop.run_in_executor(
+                None,
+                lambda: walk_source_selection(
+                    paths,
+                    origin_device_id=self.local_device_id,
+                    origin_device_name=self.local_device_name,
+                    max_bytes=self.config.max_file_transfer_bytes,
+                    max_files=self.config.max_files_per_transfer,
+                    io_chunk_bytes=self.config.file_chunk_bytes,
+                    transfer_id=batch_id,
+                ),
+            )
+
+        shared_walk_task = asyncio.create_task(
+            _walk_once(),
+            name=f"uclip-ft-walk-{batch_id[:8]}",
+        )
+        if len(peers) > 1:
+            self.shared_walk_saves += len(peers) - 1
         for idx, (peer_id, peer_name) in enumerate(peers):
             tid = f"{batch_id}{idx:04x}{uuid.uuid4().hex[:8]}"
             lead_name = Path(paths[0]).name or "Files"
@@ -247,7 +270,7 @@ class FileTransferManager:
             self._remember_transfer(tid)
             created_ids.append(tid)
             state.task = asyncio.create_task(
-                self._run_outgoing_transfer(state, paths),
+                self._run_outgoing_transfer(state, paths, shared_walk_task=shared_walk_task),
                 name=f"uclip-ft-out-{tid[:10]}",
             )
         self._notify()
@@ -257,24 +280,47 @@ class FileTransferManager:
         self,
         state: _OutgoingTransferState,
         source_paths: tuple[str, ...],
+        *,
+        shared_walk_task: asyncio.Task[tuple[TransferManifest, dict[str, Path]]] | None = None,
     ) -> None:
         tid = state.transfer_id
         prog = state.progress
         loop = asyncio.get_running_loop()
         try:
-            # Step 1: Safely walk filesystem & stream-hash sources in worker thread (O(chunk) RAM).
-            manifest, source_map = await loop.run_in_executor(
-                None,
-                lambda: walk_source_selection(
-                    source_paths,
-                    origin_device_id=self.local_device_id,
-                    origin_device_name=self.local_device_name,
-                    max_bytes=self.config.max_file_transfer_bytes,
-                    max_files=self.config.max_files_per_transfer,
-                    io_chunk_bytes=self.config.file_chunk_bytes,
+            # Step 1: Reuse shared filesystem walk/hash across peers when available.
+            if shared_walk_task is not None:
+                base_manifest, shared_source_map = await asyncio.shield(shared_walk_task)
+                manifest = TransferManifest(
                     transfer_id=tid,
-                ),
-            )
+                    origin_device_id=base_manifest.origin_device_id,
+                    origin_device_name=base_manifest.origin_device_name,
+                    root_items=base_manifest.root_items,
+                    entries=base_manifest.entries,
+                    total_bytes=base_manifest.total_bytes,
+                    file_count=base_manifest.file_count,
+                    dir_count=base_manifest.dir_count,
+                    created_at_ms=base_manifest.created_at_ms,
+                    manifest_sha256=base_manifest.manifest_sha256
+                    or compute_manifest_sha256(
+                        root_items=base_manifest.root_items,
+                        entries=base_manifest.entries,
+                        total_bytes=base_manifest.total_bytes,
+                    ),
+                )
+                source_map = dict(shared_source_map)
+            else:
+                manifest, source_map = await loop.run_in_executor(
+                    None,
+                    lambda: walk_source_selection(
+                        source_paths,
+                        origin_device_id=self.local_device_id,
+                        origin_device_name=self.local_device_name,
+                        max_bytes=self.config.max_file_transfer_bytes,
+                        max_files=self.config.max_files_per_transfer,
+                        io_chunk_bytes=self.config.file_chunk_bytes,
+                        transfer_id=tid,
+                    ),
+                )
             if state.cancelled:
                 raise asyncio.CancelledError()
 

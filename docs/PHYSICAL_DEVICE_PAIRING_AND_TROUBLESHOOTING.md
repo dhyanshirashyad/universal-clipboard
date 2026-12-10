@@ -1,6 +1,6 @@
-# Physical Device Pairing, Sync, and Troubleshooting Guide (v0.4.0)
+# Physical Device Pairing, Sync, and Troubleshooting Guide (v0.6.0)
 
-This beginner-friendly guide walks through connecting **two separate Windows computers** on the same Wi-Fi or home Ethernet network using **Universal Clipboard**.
+This beginner-friendly guide walks through connecting **two or more separate Windows computers** on the same Wi-Fi or home Ethernet network using **Universal Clipboard**.
 
 ---
 
@@ -77,6 +77,11 @@ Check these four items (also built into the in-app **`Network Help`** button):
 ### Problem 3: Windows Defender SmartScreen Prompt
 - Unsigned prototype binaries trigger SmartScreen on first launch. Click **More info -> Run anyway** after verifying the file came directly from your build/download.
 
+### Problem 4: Adding a 3rd+ PC, Managing Slow ("Degraded") Links, or Suspending/Blocking a Peer (`V0.6.0`)
+- **Multi-PC Mesh**: Pair PC C cleanly with both PC A and PC B (`+ Pair New Device`). Because Universal Clipboard enforces strict zero-transitive-trust, pairing A<->B and B<->C never relays A's copies through B to C unless A and C are explicitly paired.
+- **Degraded Status Badge**: If one laptop on congested Wi-Fi queues outbound updates or exceeds latency thresholds, it switches to **Degraded** (`Queue N`) while healthy PCs continue syncing unaffected. Check its signal strength or click **Disconnect** -> **Reconnect** once Wi-Fi settles.
+- **Pause/Suspend One Device vs. Blocking Permanently**: Use **Suspend sync** on a single device card in **Devices** to temporarily stop sharing with just that PC without deleting trust keys (offline copies made while suspended do not replay on resume). Use **Block -> Confirm Block** to immediately drop its TLS session and refuse future reconnection or PIN pairing until explicitly unblocked under **Blocked Devices**.
+
 ---
 
 ## 4. Physical Device Validation Checklist (19 Checks — Two Windows Laptops)
@@ -119,3 +124,7 @@ Use only **synthetic, non-sensitive text** (e.g., `clip-test-01`, `café ✓ �
 | **32. Explorer `Ctrl+X` Safety & Symlink Rejection (`V0.4.0`)** | Press `Ctrl+X` on a synthetic test file on Laptop 1 -> paste on Laptop 2; separately attempt copying a folder with a directory junction/symlink if desired. | Source file on Laptop 1 is **never** deleted (`DROPEFFECT_COPY` published on Laptop 2); symlinks/junctions are rejected safely. | [ ] |
 | **33. Manual File Approval & Mid-Stream Cancel (`V0.4.0`)** | In **`⚙ Settings`** on Laptop 2, uncheck *Automatically accept incoming files*; copy a file on Laptop 1 -> click **Accept** (and repeat with **Decline** or **Cancel** mid-transfer). | Transfer waits in `Waiting your approval`, stages on **Accept**, and aborts cleanly with zero partial files left when declined/cancelled. | [ ] |
 | **34. Offline File Copy No-Replay (`V0.4.0`)** | Temporarily **Disconnect** Laptop 2, select & copy a synthetic file on Laptop 1 (`Ctrl+C`), wait 5s, click **Reconnect** on Laptop 1/2. | Offline file selection does **NOT** transmit retroactively upon reconnect; a fresh `Ctrl+C` afterwards syncs normally. | [ ] |
+| **35. Multi-Device 3+ PC Mesh Sync & Non-Forwarding (`V0.6.0`)** | Launch packaged V0.6.0 `UniversalClipboard.exe` on **Laptops A, B, and C** (`A<->B`, `A<->C`, `B<->C` all paired); copy `"mesh-v06-test"` on A -> paste on B & C; then keep a 4th laptop D paired **only** with A (`A<->D`) and copy on B. | Copies on A reach both B and C cleanly; copies on B reach A only and never forward/leak to D. | [ ] |
+| **36. Per-Device Suspend / Resume Isolation (`V0.6.0`)** | On Laptop A (**Devices**), toggle **Suspend sync** ON for Laptop C -> copy `"while-c-suspended"` on A -> paste on B -> toggle **Suspend sync** OFF for C -> copy `"after-c-resumed"` on A. | Laptop B receives both items immediately; Laptop C never receives `"while-c-suspended"` (even after resume) and receives `"after-c-resumed"` normally. | [ ] |
+| **37. Persistent Device Block & Unblock Re-Pair (`V0.6.0`)** | On Laptop A (**Devices**), click **Block -> Confirm Block** on Laptop C -> try reconnecting or initiating PIN pairing from C -> restart A -> click **Unblock** on A -> pair again with PIN. | Active session terminates immediately, reconnects/pairings fail while blocked across restarts, and unblocking requires explicit fresh PIN pairing before sync resumes. | [ ] |
+| **38. Multi-Peer Shared File Transfer + Partial Cancel (`V0.6.0`)** | With A paired to B and C (C set to manual approval or cancelling mid-transfer), copy a large file (`50–100 MiB`) in Explorer on A and click **Decline**/**Cancel** on C while letting B finish. | Laptop B completes with matching file content (`Ctrl+V` into Explorer) unaffected by C declining/cancelling mid-transfer. | [ ] |

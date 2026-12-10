@@ -247,3 +247,18 @@ Every major architectural decision for **Universal Clipboard v0.1** is documente
    - *Pros*: First copy after pairing and post-restart copies always sync reliably while keeping 3-second concurrent local protection intact; automatic recovery across DHCP IP changes and Windows sleep/wake.
    - *Cons*: If two PCs exchange a copy simultaneously *before* pairing while sharing no causal history and outside 3s, last-arriving wins; public Wi-Fi profiles still require user approval in Windows Settings/Firewall.
 6. **How it affects future development**: Provides clean telemetry (`NetworkDiagnostics`) for a future v0.3 tray indicator and NAT-traversal diagnostics.
+
+---
+
+## ADR-17 (v0.6.0): Multi-Device Direct Mesh, Shared Fanout & Deterministic Convergence
+
+1. **What was selected**: **Direct Authenticated Peer-to-Peer Mesh** with `O(1)` shared wire/filesystem fanout (`_PreparedWireEvent`, shared batch `walk_source_selection`), **Schema v2 Persistent Blocklist** (`BlockedPeer`, live `suspended` & permission sync), **`DEGRADED` Per-Peer Health State**, **SYN-Retry Session Protection**, and **Deterministic Cross-Origin `(lamport_clock, origin_device_id)` Total Ordering**.
+2. **How it works**: Each authorized link remains an independent pairwise mutual TLS 1.3 + ChaCha20-Poly1305 session with zero transitive forwarding. Outbound fanout serializes/compresses/chunks each clipboard event once before per-session AEAD encryption (`wire_cache_saves`), and multi-peer file transfers walk & SHA-256 hash source selections once per batch (`shared_walk_saves`). Simultaneous-dial stagger (`35 ms`) plus an active-session age/activity guard in `_register_session` prevent late Windows TCP SYN retransmits from tearing down active transfers. Passive mesh observers converge identically on `(lamport_clock, origin_device_id)` during cluster bursts while preserving local `3.0 s` fresh-local-copy protection.
+3. **Why selected**: Coordinator/leader topologies create single points of failure and key-escrow complexity on dynamic LANs where any laptop may sleep or leave at any time, whereas direct P2P mesh scales linearly up to 10+ local PCs with sub-10 ms p50 propagation and strong cryptographic isolation.
+4. **Alternatives considered**:
+   - *Dynamic Elected Coordinator / Star Hub*: Introduces election churn, double-hop latency, and decrypted/forwarded group-relay exposure whenever the coordinator sleeps.
+   - *Naive Per-Peer Duplicated Fanout*: Repeats zlib compression and full source SHA-256 disk reads `N-1` times unnecessarily.
+5. **Advantages and disadvantages**:
+   - *Pros*: Zero central infrastructure, strict zero-transitive-trust isolation, `O(1)` shared fanout CPU/disk cost, and zero impact on healthy nodes when one link degrades.
+   - *Cons*: Full mesh connection count grows as $O(N^2)$ (`45` links at 10 devices), bounded intentionally via `max_paired_peers=32`; future multi-network/NAT relay support (V1.x) will optionally complement direct LAN links.
+6. **How it affects future development**: Decouples per-peer routing, blocking, health telemetry, and batch fanout cleanly so V0.7 Clipboard History can attribute every item to its verified origin device ID without protocol rewrites.

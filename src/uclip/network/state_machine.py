@@ -17,6 +17,7 @@ class PeerConnectionState(str, Enum):
     CONNECTING = "connecting"
     AUTHENTICATING = "authenticating"
     CONNECTED = "connected"
+    DEGRADED = "degraded"
     SYNC_PAUSED = "sync_paused"
     TEMPORARILY_DISCONNECTED = "temporarily_disconnected"
     RECONNECTING = "reconnecting"

@@ -23,6 +23,20 @@ class TrustStoreError(RuntimeError):
 
 
 @dataclass(slots=True)
+class BlockedPeer:
+    """Persistently blocked device identity prohibited from connecting or pairing."""
+
+    device_id: str
+    device_name: str
+    reason: str = "Blocked by user"
+    blocked_at_iso: str = ""
+
+    @property
+    def short_id(self) -> str:
+        return self.device_id[:12]
+
+
+@dataclass(slots=True)
 class PairedPeer:
     """Authorized remote device record."""
 
@@ -34,6 +48,7 @@ class PairedPeer:
     paired_at_iso: str
     allow_send: bool = True
     allow_receive: bool = True
+    suspended: bool = False
     last_host: str | None = None
     last_port: int | None = None
     is_simulated: bool = False
@@ -88,6 +103,7 @@ class TrustedPeerStore:
         self._store = secret_store
         self._lock = threading.RLock()
         self._peers: dict[str, PairedPeer] = {}
+        self._blocked: dict[str, BlockedPeer] = {}
         self._load()
 
     def _load(self) -> None:
@@ -114,9 +130,25 @@ class TrustedPeerStore:
                 raise TrustStoreError("Trusted peer device_id does not match Ed25519 public key")
             self._peers[peer.device_id] = peer
 
+        raw_blocked = payload.get("blocked", [])
+        if isinstance(raw_blocked, list):
+            for bitem in raw_blocked:
+                if not isinstance(bitem, dict):
+                    raise TrustStoreError("Malformed blocked peer entry in trusted store")
+                try:
+                    bp = BlockedPeer(**bitem)
+                except Exception as exc:
+                    raise TrustStoreError(f"Invalid blocked peer entry: {exc}") from exc
+                if bp.device_id:
+                    self._blocked[bp.device_id] = bp
+
     def _save(self) -> None:
         serialized = json.dumps(
-            {"version": 1, "peers": [asdict(p) for p in self._peers.values()]},
+            {
+                "version": 2,
+                "peers": [asdict(p) for p in self._peers.values()],
+                "blocked": [asdict(b) for b in self._blocked.values()],
+            },
             sort_keys=True,
         ).encode("utf-8")
         self._store.save_secret(self._SECRET_NAME, serialized)
@@ -138,12 +170,16 @@ class TrustedPeerStore:
             return peer.cert_fingerprint_sha256 == cert_fingerprint_sha256.lower()
 
     def upsert(self, peer: PairedPeer, *, allow_identity_change: bool = False) -> bool:
-        """Persist a newly verified peer, refusing silent cryptographic identity replacement.
+        """Persist a newly verified peer, refusing blocked identities and silent key replacement.
 
         Returns True if an existing trusted record was refreshed with matching
         cryptographic identity, or False if this was a brand-new peer.
         """
         with self._lock:
+            if peer.device_id in self._blocked:
+                raise TrustStoreError(
+                    f"Peer {peer.short_id} is blocked; unblock it before pairing or connecting"
+                )
             raw_pub = peer.ed25519_public_bytes()
             raw_secret = peer.pair_root_secret_bytes()
             if len(raw_pub) != 32 or len(raw_secret) != 32 or hashlib.sha256(raw_pub).hexdigest() != peer.device_id:
@@ -163,6 +199,7 @@ class TrustedPeerStore:
                 # Preserve explicit user restrictions when re-pairing the same physical device.
                 record.allow_send = existing.allow_send
                 record.allow_receive = existing.allow_receive
+                record.suspended = existing.suspended
             self._peers[peer.device_id] = record
             self._save()
             return refreshed
@@ -184,6 +221,7 @@ class TrustedPeerStore:
         *,
         allow_send: bool | None = None,
         allow_receive: bool | None = None,
+        suspended: bool | None = None,
     ) -> bool:
         with self._lock:
             peer = self._peers.get(device_id)
@@ -193,6 +231,40 @@ class TrustedPeerStore:
                 peer.allow_send = allow_send
             if allow_receive is not None:
                 peer.allow_receive = allow_receive
+            if suspended is not None:
+                peer.suspended = suspended
+            self._save()
+            return True
+
+    def is_blocked(self, device_id: str) -> bool:
+        with self._lock:
+            return device_id in self._blocked
+
+    def list_blocked(self) -> list[BlockedPeer]:
+        with self._lock:
+            return [BlockedPeer(**asdict(b)) for b in self._blocked.values()]
+
+    def block(self, device_id: str, *, device_name: str = "", reason: str = "Blocked by user") -> BlockedPeer:
+        """Revoke any trusted credentials for `device_id` and record it on the persistent blocklist."""
+        with self._lock:
+            existing = self._peers.pop(device_id, None)
+            name = device_name or (existing.device_name if existing is not None else device_id[:12])
+            record = BlockedPeer(
+                device_id=device_id,
+                device_name=name,
+                reason=reason[:160],
+                blocked_at_iso=datetime.now(timezone.utc).isoformat(),
+            )
+            self._blocked[device_id] = record
+            self._save()
+            return BlockedPeer(**asdict(record))
+
+    def unblock(self, device_id: str) -> bool:
+        """Remove `device_id` from the blocklist (explicit re-pairing is still required to trust)."""
+        with self._lock:
+            removed = self._blocked.pop(device_id, None)
+            if removed is None:
+                return False
             self._save()
             return True
 

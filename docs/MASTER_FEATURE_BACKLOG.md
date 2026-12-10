@@ -1,6 +1,6 @@
 # Universal Clipboard — Persistent Master Feature Backlog
 
-**Last Updated:** 2026-12-10 (V0.5.0 Release Baseline)  
+**Last Updated:** 2026-12-10 (V0.6.0 Multi-Device Architecture Release)  
 **Product Vision:** A lightweight, zero-trust, encrypted, local-first flagship clipboard management and device continuity platform—starting with rock-solid Windows reliability before expanding cleanly across desktop and mobile operating systems.
 
 > **Governance Rule:** No planned feature is silently abandoned. Technically challenging features (including rich formatting, mobile OS background constraints, and resumable transfers) remain tracked here with explicit research notes, OS boundaries, and acceptance criteria.
@@ -8,7 +8,7 @@
 ---
 
 ## Status Legend
-- **Implemented (V0.1 – V0.5.0)**: Built and verified in automated/local tests (or physically validated as noted).
+- **Implemented (V0.1 – V0.6.0)**: Built and verified in automated/local tests (or physically validated as noted).
 - **Planned**: Scheduled for a dedicated upcoming development phase.
 - **Requires Research / OS Constraint**: Feasible only within explicit operating-system security boundaries or needing deeper protocol/API investigation.
 
@@ -43,7 +43,7 @@
 | **Rich Content & Files** | Application-specific clipboard formats (custom MIME / registered format opt-in) | V0.6 | Format allowlist negotiation | **Requires Research** | Binary proprietary formats may embed OLE/file handles invalid across machines | Explicit opt-in safe format passthrough |
 | **Rich Content & Files** | File & folder transfer (`CF_HDROP` + encrypted staged streaming) | V0.4.0 | `uclip.files` + `win_files` + `ActivePeerSession` priority queues | **Implemented (V0.4.0)** | Eagerly stages verified files locally in `ready/<id>/` with symlink/traversal guards & `DROPEFFECT_COPY=1`; physical Explorer two-laptop Ctrl+C/V pending user validation | Explorer `Ctrl+C` -> `Ctrl+V` across files, multi-files, nested/empty folders, Unicode & >16 MiB files |
 | **Rich Content & Files** | Resumable large-file & multi-GB chunked transfers | V1.3 | Chunk bitmaps / offset checkpoints | **Planned** | Must survive Wi-Fi drops & wake cycles without duplicating temp disk usage | Interrupted 1 GB transfer resumes from last verified chunk |
-| **Multi-Device & Workflows** | N-device mesh / star-safe multi-device sync | V0.4–V0.5 | V0.2.2 non-forwarding invariant | **Planned (Foundation Ready)** | Needs configurable target routing without broadcast storms | Seamless sync across 3+ paired devices with zero loops |
+| **Multi-Device & Workflows** | N-device mesh, per-device suspend/block, degraded isolation & `O(1)` shared fanout | V0.6.0 | V0.2.2 non-forwarding invariant | **Implemented (V0.6.0)** | Full mesh $O(N^2)$ sockets bounded by `max_paired_peers=32`; verified at 3, 5, and 10 loopback TLS nodes; physical 3+ PC validation pending | Seamless multi-device sync, zero transitive trust, persistent blocklist & isolated slow peers |
 | **Multi-Device & Workflows** | Device groups & selective sharing profiles (Work vs Personal) | V0.5 | Group ACLs in TrustStore | **Planned** | Must enforce group boundaries cryptographically per session | Restrict "Work Laptop" group away from "Personal Tablet" |
 | **History & Productivity** | Searchable encrypted local clipboard history (opt-in) | V0.4 | SQLite / encrypted DPAPI store | **Planned** | Disabled by default for zero-retention privacy unless opted in | Sub-50ms search over encrypted local snippets |
 | **History & Productivity** | Pinned items, named snippets, collections & workspaces | V0.5 | Encrypted clipboard history | **Planned** | Must distinguish pinned permanent items from TTL-expiring clips | Drag/hotkey paste from pinned workspaces |

@@ -32,6 +32,7 @@ from uclip.files import FileTransferManager, TransferProgress
 from uclip.logging_setup import TraceEntry, TraceRingBuffer, configure_logging
 from uclip.network import PeerConnectionState, PeerConnectionStatus, PeerSessionInfo, PeerTransportManager
 from uclip.storage import (
+    BlockedPeer,
     PairedPeer,
     SecretStore,
     SettingsStore,
@@ -87,6 +88,9 @@ class AppStatusSnapshot:
     file_bytes_sent: int
     file_bytes_received: int
     file_last_speed_bps: float
+    blocked_peers: list[BlockedPeer] = None  # type: ignore[assignment]
+    wire_cache_saves: int = 0
+    blocked_rejections: int = 0
 
 
 class ApplicationController:
@@ -174,6 +178,7 @@ class ApplicationController:
             logger=self.logger,
             is_simulated=local_is_sim,
             platform_family=caps.platform_family,
+            max_peers=config.max_discovered_peers,
             on_peers_updated=self._on_discovered_peers_updated,
         )
 
@@ -292,6 +297,10 @@ class ApplicationController:
         last = self._last_notification_ts.get((key, kind), 0.0)
         if kind != "paired" and (now - last) < 15.0:
             return
+        if len(self._last_notification_ts) >= 256:
+            cutoff = now - 300.0
+            for stale_k in [k for k, ts in self._last_notification_ts.items() if ts < cutoff]:
+                self._last_notification_ts.pop(stale_k, None)
         self._last_notification_ts[(key, kind)] = now
         try:
             self._notification_cb(title, message, level)
@@ -809,13 +818,45 @@ class ApplicationController:
         *,
         allow_send: bool | None = None,
         allow_receive: bool | None = None,
+        suspended: bool | None = None,
     ) -> bool:
         ok = self.trust_store.set_permissions(
             device_id,
             allow_send=allow_send,
             allow_receive=allow_receive,
+            suspended=suspended,
         )
+        if ok:
+            if self._loop is not None and self._loop.is_running():
+                self._loop.call_soon_threadsafe(self.transport.refresh_live_peer, device_id)
+            else:
+                self.transport.refresh_live_peer(device_id)
         self._notify_ui()
+        return ok
+
+    def suspend_peer_sync(self, device_id: str, suspended: bool) -> bool:
+        """Temporarily suspend or resume synchronization for one device without disconnecting trust."""
+        return self.set_peer_permissions(device_id, suspended=suspended)
+
+    def block_peer_sync(self, device_id: str, *, reason: str = "Blocked by user", timeout: float = 5.0) -> bool:
+        """Revoke trust, terminate active sessions, and persistently block `device_id`."""
+        self.sync_engine.purge_peer_state(device_id)
+        if self._loop is not None and self._loop.is_running():
+            fut = self.submit_coro(self.transport.block_peer(device_id, reason=reason))
+            return bool(fut.result(timeout=timeout))
+        peer = self.trust_store.get(device_id)
+        self.trust_store.block(device_id, device_name=peer.device_name if peer else device_id[:12], reason=reason)
+        self._notify_ui()
+        return True
+
+    def unblock_peer_sync(self, device_id: str) -> bool:
+        """Remove `device_id` from blocklist (still requires explicit PIN pairing to re-trust)."""
+        if self._loop is not None and self._loop.is_running():
+            self._loop.call_soon_threadsafe(self.transport.unblock_peer, device_id)
+            return True
+        ok = self.transport.unblock_peer(device_id)
+        if ok:
+            self._notify_ui()
         return ok
 
     def set_sync_flags(
@@ -979,4 +1020,7 @@ class ApplicationController:
             file_bytes_sent=self.file_manager.bytes_sent_total,
             file_bytes_received=self.file_manager.bytes_received_total,
             file_last_speed_bps=self.file_manager.last_speed_bps,
+            blocked_peers=self.trust_store.list_blocked(),
+            wire_cache_saves=self.transport.wire_cache_saves,
+            blocked_rejections=self.transport.blocked_rejections,
         )

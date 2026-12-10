@@ -1,6 +1,6 @@
 # System Architecture
 
-Universal Clipboard v0.1 separates **OS clipboard integration**, **synchronization logic**, **cryptographic trust**, **network transport**, **LAN discovery**, and **user interfaces** behind explicit module boundaries. This structure directly implements the architectural vocabulary from **Part II.6** and the **Three Gates** model from **Part V** of the foundational research.
+Universal Clipboard v0.6 separates **OS clipboard integration**, **synchronization logic**, **cryptographic trust**, **multi-device TLS 1.3 mesh transport**, **LAN discovery**, **chunked file transfers**, and the **PySide6 user interface** behind explicit module boundaries. This structure directly implements the architectural vocabulary from **Part II.6**, the **Three Gates** model from **Part V**, and the V0.6 multi-device peer-mesh design.
 
 ---
 
@@ -72,7 +72,7 @@ flowchart LR
 | `uclip.config` | Runtime limits (`max_text_bytes`, `default_ttl_seconds`, `local_copy_guard_seconds`), privacy switches. | No |
 | `uclip.logging_setup` | Redacted summaries (`<redacted chars=... bytes=... sha256=...>`) and `TraceRingBuffer` for UI/CLI visibility. | No |
 | `uclip.storage.secret_store` | Encrypts sensitive blobs at rest (`WindowsDpapiSecretStore` on Windows; `0o600` file fallback on POSIX). | **Yes** |
-| `uclip.storage.trust_store` | Persists `PairedPeer` records (ID, cert fingerprint, Ed25519 pubkey, `pair_root_secret`, send/recv flags). | No (uses `SecretStore`) |
+| `uclip.storage.trust_store` | Persists `PairedPeer` & `BlockedPeer` records (`schema v2`: ID, cert FP, Ed25519 pubkey, `pair_root_secret`, send/recv/suspended flags, persistent blocklist). | No (uses `SecretStore`) |
 | `uclip.crypto.identity` | Generates Ed25519 keypair, derives `device_id`, builds self-signed X.509 cert & TLS 1.3 contexts. | No |
 | `uclip.crypto.pairing` | One-time 6-digit PIN challenge (TTL + 3-attempt lockout), X25519 + Ed25519 + TLS cert fingerprint binding. | No |
 | `uclip.crypto.e2ee` | Per-session directional `ChaCha20-Poly1305` AEAD keys (`HKDF-SHA256`), monotonic counters, AAD validation. | No |
@@ -86,12 +86,30 @@ flowchart LR
 | `uclip.network.framing` | 4-byte big-endian length-prefixed JSON wire protocol with strict `2 MiB` ceiling. | No |
 | `uclip.network.transport` | TLS 1.3 TCP server/client, channel-bound Ed25519 auth, simultaneous-dial tie-breaking, heartbeats, exponential-backoff reconnect. | No |
 | `uclip.discovery.mdns` | `_uclip._tcp.local.` mDNS advertisement & browsing with graceful fallback when multicast is blocked. | Minor network variance |
-| `uclip.app.*` | `ApplicationController`, `UniversalClipboardGUI` (Tkinter), and `cli` (`gui`, `daemon`, `demo-sync`). | UI optional |
+| `uclip.app.*` | `ApplicationController`, PySide6 `UniversalClipboardWindow` (`uclip.ui`), `WindowsSystemTray`, `SingleInstanceGuard`, and `cli`. | UI/Tray Win32 |
+| `uclip.files.*` | `FileTransferManager`, `StagingManager`, shared single-walk multi-peer `CF_HDROP` streaming & SHA-256 verification (`128 KiB` chunks). | Staging FS |
 
 ---
 
-## 4. Threading and Concurrency Model
+## 4. Multi-Device Peer-to-Peer Mesh Architecture (V0.6.0)
+
+```mermaid
+flowchart LR
+    A["PC A (Origin)"] <-->|"TLS 1.3 + ChaCha20 (Direct)"| B["PC B (Healthy)"]
+    A <-->|"TLS 1.3 + ChaCha20 (Direct)"| C["PC C (Healthy)"]
+    A <-.->|"DEGRADED (Queue / Slow Link Isolated)"| D["PC D (Slow / Backlogged)"]
+    B <-->|"TLS 1.3 + ChaCha20 (Explicit Pair)"| C
+    A -.->|"Non-Forwarding Invariant (Never Relays)"| E["Edge PC E (Only paired w/ A)"]
+```
+
+- **Direct Authenticated Mesh vs. Coordinator/Relay**: Every device pairs explicitly via PIN + X25519 + Ed25519 + TLS cert pinning, eliminating single points of failure, relay bottlenecks, and unauthorized transitive trust (`A <-> B <-> C` never forwards `A`'s events to `C` unless `A` and `C` explicitly paired).
+- **`O(1)` Shared Fanout Work**: `PeerTransportManager.broadcast_event()` serializes/compresses/chunks `_PreparedWireEvent` once per clipboard event across all `N-1` eligible peers (`wire_cache_saves`), and `FileTransferManager.submit_file_selection()` executes `walk_source_selection` (stat + SHA-256) once per batch (`shared_walk_saves`) while keeping per-peer streams, approvals, and cancellations isolated.
+- **Per-Peer Isolation & Health**: Slow sockets queue into bounded 64-item clipboard / 8-chunk queues cleanly, transitioning stalled sessions to `DEGRADED` (`degraded_queue_threshold`, `degraded_rtt_ms`) without stalling healthy peers. Canonical simultaneous-dial stagger (`35 ms`) and age/activity checks prevent delayed SYN retries from tearing down active transfer links.
+
+---
+
+## 5. Threading and Concurrency Model
 
 1. **Win32 Clipboard Thread (`uclip-win32-clipboard`)**: Runs a blocking `GetMessageW` pump for the invisible `HWND_MESSAGE` window so `WM_CLIPBOARDUPDATE` arrives instantaneously without polling.
-2. **Asyncio Networking Thread (`uclip-asyncio`)**: Runs `PeerTransportManager`, `MdnsDiscoveryService`, heartbeats, encryption/decryption, and `SyncEngine` state transitions cleanly on one single-threaded event loop (preventing socket race conditions).
-3. **UI Main Thread (Tkinter)**: Owns Tk widgets exclusively; receives thread-safe refresh signals via `root.after(0, ...)` and dispatches pairing/revoke actions via `asyncio.run_coroutine_threadsafe`.
+2. **Asyncio Networking Thread (`uclip-asyncio`)**: Runs `PeerTransportManager`, `FileTransferManager`, `MdnsDiscoveryService`, heartbeats, encryption/decryption, and `SyncEngine` state transitions cleanly on one single-threaded event loop (preventing socket race conditions).
+3. **UI Main Thread (PySide6 Qt 6)**: Owns Qt widgets exclusively via immutable `AppStatusSnapshot` -> `uclip.ui.viewmodels` projections and dispatches controller actions via `submit_coro`.

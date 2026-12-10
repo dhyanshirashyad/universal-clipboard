@@ -252,7 +252,14 @@ class DashboardView(QWidget):
             self.alert_banner.hide()
 
         self.lbl_stat_dev_val.setText(f"{vm.connected_count} / {vm.paired_count}")
-        self.lbl_stat_dev_sub.setText("Connected now" if vm.connected_count else "Paired on this PC")
+        dev_sub_parts = ["Connected now" if vm.connected_count else "Paired on this PC"]
+        if vm.degraded_count:
+            dev_sub_parts.append(f"{vm.degraded_count} degraded")
+        if vm.suspended_count:
+            dev_sub_parts.append(f"{vm.suspended_count} suspended")
+        if vm.blocked_count:
+            dev_sub_parts.append(f"{vm.blocked_count} blocked")
+        self.lbl_stat_dev_sub.setText(" • ".join(dev_sub_parts))
 
         total_synced = vm.items_sent_count + vm.items_received_count
         self.lbl_stat_sync_val.setText(f"{total_synced} items")

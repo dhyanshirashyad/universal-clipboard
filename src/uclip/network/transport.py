@@ -117,6 +117,50 @@ class PeerSessionInfo:
     session_id: str
     connected_monotonic: float = field(default_factory=time.monotonic)
     last_rtt_ms: float | None = None
+    queue_depth: int = 0
+    is_degraded: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedWireEvent:
+    """Shared serialized & optionally zlib-compressed wire representation for 1-to-N fanout."""
+
+    event: ClipboardEvent
+    payload_dict: dict[str, Any] | None
+    single_frame: bool
+    total_wire_bytes: int
+    wire_sha256: str
+    chunks_b64: tuple[str, ...]
+
+
+def _prepare_wire_event(item: ClipboardEvent, config: AppConfig) -> _PreparedWireEvent:
+    payload_dict = item.to_payload_dict(enable_compression=config.enable_compression)
+    raw_json = json.dumps(payload_dict, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    chunk_size = max(1024, config.chunk_size_bytes)
+    single_frame_threshold = min(chunk_size, max(65_536, config.max_frame_bytes // 2))
+    if len(raw_json) <= single_frame_threshold:
+        return _PreparedWireEvent(
+            event=item,
+            payload_dict=payload_dict,
+            single_frame=True,
+            total_wire_bytes=len(raw_json),
+            wire_sha256="",
+            chunks_b64=(),
+        )
+    wire_sha = hashlib.sha256(raw_json).hexdigest()
+    total_chunks = (len(raw_json) + chunk_size - 1) // chunk_size
+    chunks = tuple(
+        base64.b64encode(raw_json[idx * chunk_size : (idx + 1) * chunk_size]).decode("ascii")
+        for idx in range(total_chunks)
+    )
+    return _PreparedWireEvent(
+        event=item,
+        payload_dict=None,
+        single_frame=False,
+        total_wire_bytes=len(raw_json),
+        wire_sha256=wire_sha,
+        chunks_b64=chunks,
+    )
 
 
 class _OutboundDeque(deque):
@@ -150,6 +194,7 @@ class ActivePeerSession:
         on_receipt: Callable[[SyncReceipt, str, float | None], None],
         on_closed: Callable[["ActivePeerSession"], None],
         on_file_message: Callable[[PairedPeer, str, dict[str, Any]], Awaitable[None]] | None = None,
+        on_health_changed: Callable[["ActivePeerSession"], None] | None = None,
     ) -> None:
         self.peer = peer
         self.cipher = cipher
@@ -164,6 +209,7 @@ class ActivePeerSession:
         self._on_receipt = on_receipt
         self._on_closed = on_closed
         self._on_file_message = on_file_message
+        self._on_health_changed = on_health_changed
 
         self._tx_wakeup = asyncio.Event()
         self._outbound_queue: _OutboundDeque = _OutboundDeque(self._tx_wakeup, maxlen=64)
@@ -172,11 +218,32 @@ class ActivePeerSession:
         self._closed_event = asyncio.Event()
         self._pending_sent_times: dict[str, float] = {}
         self._pending_chunks: dict[str, _PendingChunkAssembly] = {}
-        self._last_rx_monotonic = time.monotonic()
+        self.connected_monotonic = time.monotonic()
+        self._last_rx_monotonic = self.connected_monotonic
         self._last_ping_sent_monotonic: float | None = None
         self.last_rtt_ms: float | None = None
+        self._degraded: bool = False
         self._closed = False
         self._tasks: list[asyncio.Task[None]] = []
+
+    def queue_depth(self) -> int:
+        queued = sum(1 for x in self._outbound_queue if x is not None)
+        return queued + len(self._file_ctrl_queue) + self._file_chunk_queue.qsize()
+
+    def is_degraded(self) -> bool:
+        return self._degraded
+
+    def _evaluate_health(self) -> None:
+        high_rtt = self.last_rtt_ms is not None and self.last_rtt_ms > self.config.degraded_rtt_ms
+        backlogged = self.queue_depth() >= self.config.degraded_queue_threshold
+        now_degraded = high_rtt or backlogged
+        if now_degraded != self._degraded:
+            self._degraded = now_degraded
+            if self._on_health_changed is not None:
+                try:
+                    self._on_health_changed(self)
+                except Exception:
+                    pass
 
     def info(self) -> PeerSessionInfo:
         return PeerSessionInfo(
@@ -187,6 +254,8 @@ class ActivePeerSession:
             direction=self.direction,
             session_id=self.cipher.session_id,
             last_rtt_ms=self.last_rtt_ms,
+            queue_depth=self.queue_depth(),
+            is_degraded=self._degraded,
         )
 
     def start(self) -> None:
@@ -195,10 +264,11 @@ class ActivePeerSession:
             asyncio.create_task(self._write_loop(), name=f"uclip-tx-{self.peer.short_id}"),
         ]
 
-    def enqueue_event(self, event: ClipboardEvent) -> bool:
-        if self._closed or not self.peer.allow_send:
+    def enqueue_event(self, event: ClipboardEvent, *, prepared: _PreparedWireEvent | None = None) -> bool:
+        if self._closed or self.peer.suspended or not self.peer.allow_send:
             return False
-        self._outbound_queue.append((time.monotonic(), event))
+        self._outbound_queue.append((time.monotonic(), event, prepared))
+        self._evaluate_health()
         self._tx_wakeup.set()
         return True
 
@@ -288,7 +358,7 @@ class ActivePeerSession:
             timeout=10.0,
         )
 
-    async def _send_clipboard_event(self, item: ClipboardEvent) -> None:
+    async def _send_clipboard_event(self, item: ClipboardEvent, prepared: _PreparedWireEvent | None = None) -> None:
         if len(self._pending_sent_times) >= 256:
             cutoff = time.perf_counter() - 120.0
             stale_ids = [eid for eid, ts in self._pending_sent_times.items() if ts < cutoff]
@@ -298,12 +368,9 @@ class ActivePeerSession:
                 oldest = next(iter(self._pending_sent_times))
                 self._pending_sent_times.pop(oldest, None)
         self._pending_sent_times[item.event_id] = time.perf_counter()
-        payload_dict = item.to_payload_dict(enable_compression=self.config.enable_compression)
-        raw_json = json.dumps(payload_dict, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        chunk_size = max(1024, self.config.chunk_size_bytes)
-        single_frame_threshold = min(chunk_size, max(65_536, self.config.max_frame_bytes // 2))
+        wire = prepared if prepared is not None else _prepare_wire_event(item, self.config)
 
-        if len(raw_json) <= single_frame_threshold:
+        if wire.single_frame and wire.payload_dict is not None:
             envelope = self.cipher.encrypt_json(
                 msg_type="clipboard_event",
                 event_id=item.event_id,
@@ -312,7 +379,7 @@ class ActivePeerSession:
                 origin_seq=item.origin_seq,
                 created_at_ms=item.created_at_ms,
                 ttl_seconds=item.ttl_seconds,
-                payload=payload_dict,
+                payload=wire.payload_dict,
             )
             await self._send_raw({"type": "clipboard_event", "envelope": envelope.to_dict()})
             self.logger.info(
@@ -322,10 +389,8 @@ class ActivePeerSession:
                 extra={"stage": "transmit"},
             )
         else:
-            total_chunks = (len(raw_json) + chunk_size - 1) // chunk_size
-            wire_sha = hashlib.sha256(raw_json).hexdigest()
-            for chunk_idx in range(total_chunks):
-                chunk_slice = raw_json[chunk_idx * chunk_size : (chunk_idx + 1) * chunk_size]
+            total_chunks = len(wire.chunks_b64)
+            for chunk_idx, chunk_b64 in enumerate(wire.chunks_b64):
                 chunk_env = self.cipher.encrypt_json(
                     msg_type="clipboard_event_chunk",
                     event_id=item.event_id,
@@ -338,9 +403,9 @@ class ActivePeerSession:
                         "event_id": item.event_id,
                         "chunk_index": chunk_idx,
                         "total_chunks": total_chunks,
-                        "total_wire_bytes": len(raw_json),
-                        "wire_sha256": wire_sha,
-                        "chunk_b64": base64.b64encode(chunk_slice).decode("ascii"),
+                        "total_wire_bytes": wire.total_wire_bytes,
+                        "wire_sha256": wire.wire_sha256,
+                        "chunk_b64": chunk_b64,
                     },
                 )
                 await self._send_raw({"type": "clipboard_event_chunk", "envelope": chunk_env.to_dict()})
@@ -349,10 +414,11 @@ class ActivePeerSession:
                 "Stage 5-6 Transmit: sent encrypted chunked event=%s (%d chunks, %dB) -> %s",
                 item.event_id[:8],
                 total_chunks,
-                len(raw_json),
+                wire.total_wire_bytes,
                 self.peer.short_id,
                 extra={"stage": "transmit"},
             )
+        self._evaluate_health()
 
     async def _send_file_frame(self, msg_type: str, transfer_id: str, payload: dict[str, Any]) -> None:
         env = self.cipher.encrypt_json(
@@ -376,10 +442,10 @@ class ActivePeerSession:
                     queued = self._outbound_queue.popleft()
                     if queued is None:
                         break
-                    enqueued_mono, item = queued
+                    enqueued_mono, item, prepared = queued
                     queue_age = time.monotonic() - enqueued_mono
                     max_age = self.config.max_outbound_queue_age_seconds
-                    if queue_age > max_age or self._closed or not self.peer.allow_send:
+                    if queue_age > max_age or self._closed or self.peer.suspended or not self.peer.allow_send:
                         self.logger.debug(
                             "Dropped stale/ineligible outbound event=%s (age=%.2fs) for %s",
                             item.event_id[:8],
@@ -388,7 +454,7 @@ class ActivePeerSession:
                             extra={"stage": "transport"},
                         )
                         continue
-                    await self._send_clipboard_event(item)
+                    await self._send_clipboard_event(item, prepared=prepared)
                     last_ping_check = time.monotonic()
                     continue
 
@@ -457,6 +523,7 @@ class ActivePeerSession:
                 if mtype == "pong":
                     if self._last_ping_sent_monotonic is not None:
                         self.last_rtt_ms = (time.monotonic() - self._last_ping_sent_monotonic) * 1000.0
+                        self._evaluate_health()
                     continue
 
                 if mtype == "clipboard_event":
@@ -526,7 +593,17 @@ class ActivePeerSession:
         ):
             raise CipherError("Inner ClipboardEvent metadata disagrees with authenticated AAD")
 
-        receipt = await self._on_remote_event(event, self.peer)
+        if self.peer.suspended:
+            receipt = SyncReceipt(
+                event_id=event.event_id,
+                responder_device_id=self.cipher.local_device_id,
+                outcome=EventOutcome.REJECTED_POLICY,
+                applied_to_os=False,
+                responder_lamport_clock=event.lamport_clock,
+                reason="peer_suspended",
+            )
+        else:
+            receipt = await self._on_remote_event(event, self.peer)
         receipt_env = self.cipher.encrypt_json(
             msg_type="clipboard_receipt",
             event_id=receipt.event_id,
@@ -682,6 +759,8 @@ class ActivePeerSession:
                 extra={"stage": "security"},
             )
             return
+        if self.peer.suspended and msg_type in ("ft_offer", "ft_chunk"):
+            return
         await self._on_file_message(self.peer, msg_type, payload)
 
 
@@ -740,6 +819,8 @@ class PeerTransportManager:
         self._battery_saver = False
         self._sync_paused = not config.sync_enabled
         self._running = False
+        self.wire_cache_saves: int = 0
+        self.blocked_rejections: int = 0
 
     def peer_states(self) -> dict[str, PeerConnectionStatus]:
         return self._state_tracker.snapshot_all()
@@ -778,7 +859,7 @@ class PeerTransportManager:
             if session._closed or device_id in self._paused_peers:
                 continue
             peer = self._trust_store.get(device_id)
-            if peer is not None and peer.allow_send:
+            if peer is not None and peer.allow_send and not peer.suspended:
                 count += 1
         return count
 
@@ -791,7 +872,7 @@ class PeerTransportManager:
             if session._closed or device_id in self._paused_peers:
                 continue
             peer = self._trust_store.get(device_id)
-            if peer is not None:
+            if peer is not None and not peer.suspended:
                 out.append((device_id, peer.device_name, peer.allow_send))
         return out
 
@@ -939,19 +1020,81 @@ class PeerTransportManager:
             self._server = None
 
     def broadcast_event(self, event: ClipboardEvent) -> int:
-        """Send `event` to all connected paired peers allowed to receive from us."""
+        """Send `event` to all eligible connected peers, sharing wire serialization across all recipients."""
         if not self._running or self._sync_paused or self._suspended:
             return 0
-        sent_count = 0
+        targets: list[tuple[ActivePeerSession, PairedPeer]] = []
         for device_id, session in list(self._sessions.items()):
-            if device_id in self._paused_peers:
+            if session._closed or device_id in self._paused_peers:
                 continue
             peer = self._trust_store.get(device_id)
-            if peer is None or not peer.allow_send:
+            if peer is None or peer.suspended or not peer.allow_send:
                 continue
-            if session.enqueue_event(event):
+            session.peer = peer
+            targets.append((session, peer))
+        if not targets:
+            return 0
+        prepared = _prepare_wire_event(event, self._config)
+        sent_count = 0
+        for session, _peer in targets:
+            if session.enqueue_event(event, prepared=prepared):
                 sent_count += 1
+        if sent_count > 1:
+            self.wire_cache_saves += sent_count - 1
         return sent_count
+
+    def refresh_live_peer(self, device_id: str) -> None:
+        """Apply updated trust-store permissions/suspension immediately onto an active session."""
+        peer = self._trust_store.get(device_id)
+        session = self._sessions.get(device_id)
+        if peer is None or session is None:
+            return
+        session.peer = peer
+        if peer.suspended or not peer.allow_send:
+            session.purge_outbound_queue()
+        if not session._closed and device_id not in self._paused_peers:
+            if self._sync_paused or peer.suspended:
+                self._state_tracker.transition(device_id, PeerConnectionState.SYNC_PAUSED)
+            elif session.is_degraded():
+                self._state_tracker.transition(device_id, PeerConnectionState.DEGRADED)
+            else:
+                self._state_tracker.transition(device_id, PeerConnectionState.CONNECTED)
+        self._notify_peers_changed()
+
+    def suspend_peer(self, device_id: str, suspended: bool) -> bool:
+        """Temporarily suspend or resume synchronization for one trusted peer without dropping its session."""
+        ok = self._trust_store.set_permissions(device_id, suspended=suspended)
+        if not ok:
+            return False
+        self.refresh_live_peer(device_id)
+        return True
+
+    async def block_peer(self, device_id: str, *, reason: str = "Blocked by user") -> bool:
+        """Revoke trust, terminate active sessions, and add `device_id` to persistent blocklist."""
+        peer = self._trust_store.get(device_id)
+        name = peer.device_name if peer is not None else device_id[:12]
+        await self.revoke_peer(device_id)
+        self._trust_store.block(device_id, device_name=name, reason=reason)
+        self._notify_peers_changed()
+        return True
+
+    def unblock_peer(self, device_id: str) -> bool:
+        """Remove `device_id` from blocklist (still requires explicit PIN pairing to re-trust)."""
+        ok = self._trust_store.unblock(device_id)
+        if ok:
+            self._notify_peers_changed()
+        return ok
+
+    def _on_session_health_changed(self, session: ActivePeerSession) -> None:
+        did = session.peer.device_id
+        current = self._sessions.get(did)
+        if current is not session or session._closed or did in self._paused_peers:
+            return
+        if self._sync_paused or session.peer.suspended:
+            return
+        target = PeerConnectionState.DEGRADED if session.is_degraded() else PeerConnectionState.CONNECTED
+        self._state_tracker.transition(did, target)
+        self._notify_peers_changed()
 
     async def revoke_peer(self, device_id: str) -> bool:
         """Unpair `device_id`, terminate active session, and cancel reconnection."""
@@ -1068,6 +1211,11 @@ class PeerTransportManager:
     async def _reconnect_supervisor(self, device_id: str, host: str, port: int) -> None:
         attempt = 0
         try:
+            # Canonical simultaneous-dial stagger: larger device_id yields briefly on
+            # initial attempt so symmetric reconnects establish one clean TLS session
+            # without concurrent duplicate-session churn.
+            if self._identity.device_id > device_id:
+                await asyncio.sleep(0.035)
             while self._running and not self._suspended:
                 peer = self._trust_store.get(device_id)
                 if peer is None or device_id in self._paused_peers:
@@ -1262,6 +1410,24 @@ class PeerTransportManager:
                 hello=hello,
                 peer_cert_der=peer_cert_der,
             )
+            if self._trust_store.is_blocked(v_id):
+                self.blocked_rejections += 1
+                await write_frame(
+                    writer,
+                    {"type": "pair_error", "reason": "This device is blocked by the user"},
+                    max_frame_bytes=self._config.max_handshake_frame_bytes,
+                )
+                raise PairingError(f"Rejected pairing from blocked device {v_id[:12]}")
+            if (
+                self._trust_store.get(v_id) is None
+                and len(self._trust_store.list_peers()) >= self._config.max_paired_peers
+            ):
+                await write_frame(
+                    writer,
+                    {"type": "pair_error", "reason": f"Maximum paired devices cap ({self._config.max_paired_peers}) reached"},
+                    max_frame_bytes=self._config.max_handshake_frame_bytes,
+                )
+                raise PairingError("Maximum paired device cap reached")
             listen_port = first_msg.get("listen_port")
             peer_port = int(listen_port) if isinstance(listen_port, int) and 0 < listen_port < 65536 else None
             peer_is_simulated = bool(first_msg.get("is_simulated", False))
@@ -1356,6 +1522,14 @@ class PeerTransportManager:
         _configure_tcp_socket(writer)
         try:
             peer_id, _pub, peer_cert_fp = self._extract_verified_tls_peer(writer)
+            if self._trust_store.is_blocked(peer_id):
+                self.blocked_rejections += 1
+                raise PairingError("Target device is in your Blocked list; unblock it before pairing")
+            if (
+                self._trust_store.get(peer_id) is None
+                and len(self._trust_store.list_peers()) >= self._config.max_paired_peers
+            ):
+                raise PairingError(f"Maximum paired device limit ({self._config.max_paired_peers}) reached")
             ssl_obj = writer.get_extra_info("ssl_object")
             peer_cert_der = ssl_obj.getpeercert(binary_form=True)
 
@@ -1595,7 +1769,14 @@ class PeerTransportManager:
     async def _register_session(self, session: ActivePeerSession) -> bool:
         existing = self._sessions.get(session.peer.device_id)
         if existing is not None:
-            # Deterministic simultaneous-dial resolution: smaller device_id owns outbound.
+            # Never tear down an established healthy session (> 0.25s old) or one carrying active transfers
+            # when a delayed duplicate SYN-retransmit connection arrives; close the redundant duplicate instead.
+            age_s = time.monotonic() - existing.connected_monotonic
+            if not existing._closed and (
+                age_s > 0.25 or existing.queue_depth() > 0 or existing._pending_sent_times
+            ):
+                return False
+            # Deterministic simultaneous-dial resolution during initial burst: smaller device_id owns outbound.
             existing_wins = (
                 (existing.direction == "outbound" and self._identity.device_id < session.peer.device_id)
                 or (existing.direction == "inbound" and session.peer.device_id < self._identity.device_id)
@@ -1608,7 +1789,11 @@ class PeerTransportManager:
             self._sessions[session.peer.device_id] = session
 
         session.start()
-        connected_state = PeerConnectionState.SYNC_PAUSED if self._sync_paused else PeerConnectionState.CONNECTED
+        connected_state = (
+            PeerConnectionState.SYNC_PAUSED
+            if (self._sync_paused or session.peer.suspended)
+            else PeerConnectionState.CONNECTED
+        )
         self._state_tracker.transition(session.peer.device_id, connected_state, attempt_count=0, force=True)
         self._logger.info(
             "Authenticated E2EE sync session active with %s (%s) [%s]",
@@ -1661,6 +1846,14 @@ class PeerTransportManager:
         first_msg: dict[str, Any],
     ) -> bool:
         peer_id = str(first_msg.get("device_id") or "")
+        if self._trust_store.is_blocked(peer_id):
+            self.blocked_rejections += 1
+            await write_frame(
+                writer,
+                {"type": "sync_rejected", "reason": "blocked_device"},
+                max_frame_bytes=self._config.max_handshake_frame_bytes,
+            )
+            raise TransportAuthError(f"Rejected blocked device {peer_id[:12]}")
         peer = self._trust_store.get(peer_id)
         if peer is None:
             await write_frame(
@@ -1705,6 +1898,7 @@ class PeerTransportManager:
             on_receipt=self._on_receipt,
             on_closed=self._on_session_closed,
             on_file_message=self._on_file_message,
+            on_health_changed=self._on_session_health_changed,
         )
         accepted = await self._register_session(session)
         return accepted
@@ -1726,9 +1920,14 @@ class PeerTransportManager:
         _configure_tcp_socket(writer)
         keep_open = False
         try:
+            if expected_device_id is not None and expected_device_id in self._sessions:
+                return self._sessions[expected_device_id].info()
             peer_id, _pub, peer_cert_fp = self._extract_verified_tls_peer(writer)
             if expected_device_id is not None and peer_id != expected_device_id:
                 raise TransportAuthError("Connected peer device_id does not match expected_device_id")
+            if self._trust_store.is_blocked(peer_id):
+                self.blocked_rejections += 1
+                raise TransportAuthError(f"Refusing connection to blocked peer {peer_id[:12]}")
 
             peer = self._trust_store.get(peer_id)
             if peer is None or peer.cert_fingerprint_sha256 != peer_cert_fp.lower():
@@ -1757,6 +1956,7 @@ class PeerTransportManager:
                 on_receipt=self._on_receipt,
                 on_closed=self._on_session_closed,
                 on_file_message=self._on_file_message,
+                on_health_changed=self._on_session_health_changed,
             )
             accepted = await self._register_session(session)
             if accepted:

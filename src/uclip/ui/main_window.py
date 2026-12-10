@@ -32,6 +32,7 @@ from uclip.ui.icons import render_svg_icon, render_svg_pixmap
 from uclip.ui.tokens import DesignSystem, ThemeMode, apply_dwm_window_theme
 from uclip.ui.viewmodels import (
     build_activity_vms,
+    build_blocked_peer_vms,
     build_dashboard_vm,
     build_device_vms,
     build_settings_vm,
@@ -224,6 +225,9 @@ class UniversalClipboardWindow(QMainWindow):
         self.devices_view.disconnect_peer_requested.connect(lambda did: self._toggle_disconnect_peer(did, False))
         self.devices_view.reconnect_peer_requested.connect(lambda did: self._toggle_disconnect_peer(did, True))
         self.devices_view.revoke_peer_requested.connect(self._revoke_peer)
+        self.devices_view.suspend_peer_requested.connect(self._suspend_peer)
+        self.devices_view.block_peer_requested.connect(self._block_peer)
+        self.devices_view.unblock_peer_requested.connect(self._unblock_peer)
         self.devices_view.permissions_changed.connect(self._set_peer_permissions)
 
         # Activity
@@ -525,6 +529,31 @@ class UniversalClipboardWindow(QMainWindow):
         self.controller.set_peer_permissions(device_id, allow_send=allow_send, allow_receive=allow_receive)
         self.refresh()
 
+    def _suspend_peer(self, device_id: str, suspended: bool) -> None:
+        ok = self.controller.suspend_peer_sync(device_id, suspended)
+        self.refresh()
+        if ok:
+            self.toast.show_toast(
+                "Device synchronization suspended" if suspended else "Device synchronization resumed",
+                level="info",
+            )
+
+    def _block_peer(self, device_id: str) -> None:
+        ok = self.controller.block_peer_sync(device_id)
+        self.refresh()
+        self.toast.show_toast(
+            "Device blocked permanently" if ok else "Could not block peer",
+            level="info" if ok else "error",
+        )
+
+    def _unblock_peer(self, device_id: str) -> None:
+        ok = self.controller.unblock_peer_sync(device_id)
+        self.refresh()
+        self.toast.show_toast(
+            "Device unblocked — pair again to re-enable sync" if ok else "Could not unblock peer",
+            level="info" if ok else "error",
+        )
+
     def _refresh_network(self) -> None:
         self.controller.refresh_network_and_reconnect()
         self.refresh()
@@ -606,13 +635,14 @@ class UniversalClipboardWindow(QMainWindow):
         snap = self.controller.snapshot()
         dash_vm = build_dashboard_vm(snap)
         dev_vms = build_device_vms(snap)
+        blocked_vms = build_blocked_peer_vms(snap)
         all_act_vms = build_activity_vms(snap, filter_mode="all")
         filtered_act_vms = build_activity_vms(snap, filter_mode=self.activity_view.filter_mode)
         transfer_vms = build_transfer_vms(snap)
         settings_vm = build_settings_vm(snap, self.ds.mode.value)
 
         self.dashboard_view.update_state(dash_vm, dev_vms, all_act_vms, transfer_vms)
-        self.devices_view.update_devices(dev_vms)
+        self.devices_view.update_devices(dev_vms, blocked_peers=blocked_vms)
         self.activity_view.update_items(filtered_act_vms)
         self.transfers_view.update_transfers(
             transfer_vms,

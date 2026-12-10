@@ -75,6 +75,8 @@ class SyncEngine:
         self._last_local_copy_monotonic: float = 0.0
         self._last_local_copy_lamport: int = 0
         self._last_remote_order_by_origin: dict[str, tuple[int, int, str]] = {}
+        self._last_applied_global_order: tuple[int, str] | None = None
+        self._last_remote_apply_monotonic: float = 0.0
         self._screen_locked_paused: bool = False
         self._system_suspended: bool = False
         self._baseline_seq: int | None = None
@@ -327,6 +329,8 @@ class SyncEngine:
             origin_seq = self._origin_seq
             self._last_local_copy_monotonic = time.monotonic()
             self._last_local_copy_lamport = clock
+            if not offline_now:
+                self._last_applied_global_order = (clock, self.device_id)
             self.stats.local_events_emitted += 1
             if ClipboardFormatKind.IMAGE_PNG.value in fmt_ids:
                 self.stats.image_events_synced += 1
@@ -374,6 +378,12 @@ class SyncEngine:
             # last saw from it before disconnect), reset its stale baseline on this new session.
             if prior is not None and peer_lamport_clock < prior[0]:
                 self._last_remote_order_by_origin.pop(peer_device_id, None)
+                if (
+                    self._last_applied_global_order is not None
+                    and self._last_applied_global_order[1] == peer_device_id
+                ):
+                    self._last_applied_global_order = None
+                    self._last_remote_apply_monotonic = 0.0
         self.establish_clipboard_baseline()
 
     def handle_remote_event(
@@ -490,19 +500,28 @@ class SyncEngine:
             # 2. If user copied something locally within `local_copy_guard_seconds`
             #    and the remote event is concurrent/stale relative to that copy ->
             #    protect the fresh local copy and hold the remote item in Inbox.
-            # 3. Same-origin causal order check: unshared pre-pairing local copies or
-            #    independent peers never poison another peer's fresh copy as stale.
+            # 3. Causal order check: both per-origin and deterministic multi-device
+            #    total order `(lamport_clock, origin_device_id)` during active cluster bursts
+            #    so concurrent edits across 3..10+ devices always converge identically.
             incoming_origin_order = (event.lamport_clock, event.origin_seq, event.event_id)
             prior_origin_order = self._last_remote_order_by_origin.get(event.origin_device_id)
+            incoming_global = (event.lamport_clock, event.origin_device_id)
             fresh_local = (
                 self._last_local_copy_monotonic > 0
                 and (now_mono - self._last_local_copy_monotonic) < self.config.local_copy_guard_seconds
                 and event.lamport_clock <= self._last_local_copy_lamport
             )
-            out_of_order_stale = (
+            out_of_order_origin = (
                 prior_origin_order is not None
                 and incoming_origin_order < prior_origin_order
             )
+            out_of_order_global = (
+                self._last_applied_global_order is not None
+                and self._last_remote_apply_monotonic > 0.0
+                and (now_mono - self._last_remote_apply_monotonic) < 10.0
+                and incoming_global < self._last_applied_global_order
+            )
+            out_of_order_stale = out_of_order_origin or out_of_order_global
 
             hold_reason: str | None = None
             if not self.config.auto_apply_remote:
@@ -561,6 +580,8 @@ class SyncEngine:
                     event.origin_seq,
                     event.event_id,
                 )
+                self._last_applied_global_order = (event.lamport_clock, event.origin_device_id)
+                self._last_remote_apply_monotonic = time.monotonic()
                 self.stats.remote_applied_to_os += 1
                 self.stats.last_local_apply_latency_ms = elapsed_ms
                 if ClipboardFormatKind.IMAGE_PNG.value in fmt_ids:
