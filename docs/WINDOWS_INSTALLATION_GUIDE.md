@@ -1,4 +1,4 @@
-# Windows Installation, Transfer, and Removal Guide (v0.3.1)
+# Windows Installation, Transfer, and Removal Guide (v0.4.0)
 
 This guide explains how to run **Universal Clipboard** on two physical Windows 10 or Windows 11 computers **without installing Python, Git, or developer tools**.
 
@@ -8,7 +8,7 @@ This guide explains how to run **Universal Clipboard** on two physical Windows 1
 
 1. Download or locate either:
    - **`UniversalClipboard.exe`** (standalone single-file application), or
-   - **`UniversalClipboard-v0.3.1-win64-portable.zip`** (contains `UniversalClipboard.exe` + user, format compatibility, security & reliability guides).
+   - **`UniversalClipboard-v0.4.0-win64-portable.zip`** (contains `UniversalClipboard.exe` + user, file transfer, format compatibility, security & reliability guides).
 2. Extract the `.zip` file if you downloaded the archive, then copy **`UniversalClipboard.exe`** to both of your Windows computers (for example via a USB flash drive, OneDrive, or local shared folder).
 3. Recommended folder on each PC:
    - Create a simple folder such as `C:\Users\<YourName>\Apps\UniversalClipboard\` (or keep `UniversalClipboard.exe` on your Desktop or Downloads folder).
@@ -39,6 +39,9 @@ Universal Clipboard stores all per-computer files strictly inside your Windows u
 %LOCALAPPDATA%\UniversalClipboard\default\
 ├── device_cert.pem                     # Public self-signed X.509 certificate (unique to this PC)
 ├── settings.json                       # UI theme & toggle preferences (contains NO secrets)
+├── staging\
+│   ├── .incomplete\                    # Temporary partial transfer chunks (auto-cleaned on startup/cancel)
+│   └── ready\                          # Verified received files & folders referenced by Explorer Ctrl+V
 └── secrets\
     ├── device_ed25519_pkcs8.dpapi      # Private device key (locked to your Windows account via DPAPI)
     └── trusted_peers.dpapi             # Paired devices & shared secrets (locked via DPAPI)
@@ -56,21 +59,22 @@ Developers who want to rebuild `UniversalClipboard.exe` cleanly from source:
 powershell -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1
 ```
 
-This script generates `packaging/assets/uclip.ico`, compiles `dist/UniversalClipboard.exe` with PyInstaller, verifies zero secret files exist in `build/` or `dist/`, and builds `dist/UniversalClipboard-v0.3.1-win64-portable.zip`.
+This script generates `packaging/assets/uclip.ico`, compiles `dist/UniversalClipboard.exe` with PyInstaller, verifies zero secret or partial transfer files exist in `build/` or `dist/`, and builds `dist/UniversalClipboard-v0.4.0-win64-portable.zip`.
 
 ---
 
-## 5. Updating Both Physical PCs to V0.3.1 & Compatibility
+## 5. Updating Both Physical PCs to V0.4.0 & Compatibility
 
-- **Backward Compatibility with Existing Pairings**: V0.3.1 preserves all real V0.2.0 – V0.3.0 Ed25519 identities, DPAPI secrets, `trusted_peers.dpapi` pairing records, and `settings.json` toggles seamlessly. No re-pairing is required unless DPAPI data was corrupted or cleared.
-- **Rich Text & Image Transfers**: Both laptops should run **V0.3.1+** to exchange formatted HTML/RTF text and lossless PNG/DIB images cleanly and benefit from background-sync, offline-replay, and privacy fixes. Plain-text backward compatibility (`clipboard_event`) remains intact. See [CLIPBOARD_FORMATS_AND_COMPATIBILITY.md](CLIPBOARD_FORMATS_AND_COMPATIBILITY.md) for supported formats and limits (`16 MiB` raw payload cap).
+- **Backward Compatibility with Existing Pairings**: V0.4.0 preserves all real V0.2.0 – V0.3.1 Ed25519 identities, DPAPI secrets, `trusted_peers.dpapi` pairing records, and `settings.json` toggles seamlessly. No re-pairing is required unless DPAPI data was corrupted or cleared.
+- **File, Folder, Rich Text & Image Transfers**: Both laptops should run **V0.4.0+** to exchange files and folders seamlessly (`Ctrl+C` -> `Ctrl+V` in Windows File Explorer, default `512 MiB` limit configurable in **`⚙ Settings`**). Plain-text, rich-text, and image synchronization remain backward compatible. See [FILE_TRANSFER_ARCHITECTURE.md](FILE_TRANSFER_ARCHITECTURE.md) and [CLIPBOARD_FORMATS_AND_COMPATIBILITY.md](CLIPBOARD_FORMATS_AND_COMPATIBILITY.md).
 - **System Tray, Revocation & Optional Startup Behavior**:
-  - Closing the window (`X`) hides Universal Clipboard to the Windows system tray by default so clipboard sync continues in the background. Right-click the tray icon -> **Exit Universal Clipboard** (or click **Exit App** in the footer) to quit completely.
-  - Each paired device on the main screen now directly shows **Disconnect** / **Reconnect** and **Revoke Trust** buttons (also accessible in **`⚙ Settings`** with mouse-wheel scroll support).
+  - Closing the window (`X`) hides Universal Clipboard to the Windows system tray by default so clipboard sync and transfers continue in the background. Right-click the tray icon -> **Exit Universal Clipboard** (or click **Exit App** in the footer) to quit completely.
+  - Each paired device on the main screen shows **Disconnect** / **Reconnect** and **Revoke Trust** buttons (also accessible in **`⚙ Settings`** with mouse-wheel scroll support).
+  - You can wipe staged incoming files anytime via **`⚙ Settings` -> Clear Staged Files**.
   - Automatic Windows startup on sign-in is **disabled by default**; you can opt in inside **`⚙ Settings` -> System Tray, Startup & Notifications** (writes a non-admin per-user Run entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` using `--background`).
 - **How to Update Safely**:
   1. Right-click any running tray icon and choose **Exit Universal Clipboard** on **Computer A** and **Computer B**.
-  2. Replace the old `UniversalClipboard.exe` with the V0.3.1 `UniversalClipboard.exe` on both machines.
+  2. Replace the old `UniversalClipboard.exe` with the V0.4.0 `UniversalClipboard.exe` on both machines.
   3. Optionally verify the file hash before launching: `(Get-FileHash .\UniversalClipboard.exe -Algorithm SHA256).Hash`.
   4. Re-open both instances — previously paired devices, saved settings, and permissions load automatically.
 

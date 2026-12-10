@@ -27,6 +27,7 @@ from uclip.discovery import (
     inspect_local_network,
     list_local_ipv4_interfaces,
 )
+from uclip.files import FileTransferManager, TransferProgress
 from uclip.logging_setup import TraceEntry, TraceRingBuffer, configure_logging
 from uclip.network import PeerConnectionState, PeerConnectionStatus, PeerSessionInfo, PeerTransportManager
 from uclip.storage import (
@@ -75,6 +76,16 @@ class AppStatusSnapshot:
     screen_locked: bool
     system_suspended: bool
     battery_saver: bool
+    file_transfers: list[TransferProgress]
+    file_sync_enabled: bool
+    auto_accept_files: bool
+    max_file_transfer_bytes: int
+    staging_usage_bytes: int
+    files_sent_count: int
+    files_received_count: int
+    file_bytes_sent: int
+    file_bytes_received: int
+    file_last_speed_bps: float
 
 
 class ApplicationController:
@@ -134,11 +145,24 @@ class ApplicationController:
             on_remote_event=self._handle_remote_event,
             on_receipt=self._handle_receipt,
             on_peers_changed=self._notify_ui,
-            on_peer_revoked=self.sync_engine.purge_peer_state,
+            on_peer_revoked=self._handle_peer_revoked,
             get_lamport_clock=lambda: self.sync_engine.lamport_clock,
             on_peer_sync_ready=self._on_peer_sync_ready,
+            on_file_message=self._handle_file_message,
+            on_peer_session_closed=self._handle_peer_session_closed,
             local_is_simulated=local_is_sim,
             local_platform_family=caps.platform_family,
+        )
+        self.file_manager = FileTransferManager(
+            local_device_id=self.identity.device_id,
+            local_device_name=config.device_name,
+            config=config,
+            logger=self.logger,
+            send_file_control=self.transport.send_file_control,
+            send_file_chunk=self.transport.send_file_chunk,
+            get_eligible_file_peers=self.transport.eligible_file_peers,
+            on_files_staged=self._on_files_staged_locally,
+            on_state_change=self._notify_ui,
         )
         self.sync_engine.set_has_eligible_peers_callback(
             lambda: self.transport.eligible_connected_peer_count() > 0
@@ -198,9 +222,16 @@ class ApplicationController:
             "hide_to_tray_on_close",
             "start_on_boot",
             "notifications_enabled",
+            "file_sync_enabled",
+            "auto_accept_files",
         ):
             if attr in saved:
                 setattr(self.config, attr, bool(saved[attr]))
+        if "max_file_transfer_bytes" in saved:
+            val = int(saved["max_file_transfer_bytes"])
+            if val >= 1_048_576:
+                self.config.max_file_transfer_bytes = val
+                self.config.max_auto_accept_file_bytes = val
 
     def _persist_settings(self) -> None:
         self.settings_store.save(
@@ -216,6 +247,9 @@ class ApplicationController:
                 "hide_to_tray_on_close": self.config.hide_to_tray_on_close,
                 "start_on_boot": self.config.start_on_boot,
                 "notifications_enabled": self.config.notifications_enabled,
+                "file_sync_enabled": self.config.file_sync_enabled,
+                "auto_accept_files": self.config.auto_accept_files,
+                "max_file_transfer_bytes": self.config.max_file_transfer_bytes,
                 "theme": self._saved_theme,
             }
         )
@@ -335,6 +369,7 @@ class ApplicationController:
         self.sync_engine.set_power_or_lock_pause(system_suspended=True)
         loop = self._loop
         if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(self.file_manager.cancel_all, "System suspending for sleep")
             loop.call_soon_threadsafe(self._schedule_suspend_transport)
         self._notify_ui()
 
@@ -451,6 +486,29 @@ class ApplicationController:
                 )
         self._notify_ui()
 
+    def _handle_peer_revoked(self, peer_device_id: str) -> None:
+        self.sync_engine.purge_peer_state(peer_device_id)
+        self.file_manager.cancel_for_peer(peer_device_id, reason="Device trust revoked")
+
+    def _handle_peer_session_closed(self, peer_device_id: str) -> None:
+        self.file_manager.cancel_for_peer(peer_device_id, reason="Peer disconnected")
+
+    async def _handle_file_message(self, peer: PairedPeer, msg_type: str, payload: dict[str, object]) -> None:
+        await self.file_manager.handle_peer_message(
+            peer.device_id,
+            peer.device_name,
+            peer_allow_receive=peer.allow_receive,
+            msg_type=msg_type,
+            payload=payload,
+        )
+
+    def _on_local_file_selection(self, paths: tuple[str, ...]) -> None:
+        self.file_manager.submit_file_selection(paths)
+
+    def _on_files_staged_locally(self, staged_paths: tuple[str, ...]) -> None:
+        if self.config.sync_enabled and self.config.receive_enabled:
+            self.sync_engine.apply_staged_files_to_clipboard(staged_paths)
+
     async def _handle_remote_event(self, event: ClipboardEvent, peer: PairedPeer) -> SyncReceipt:
         return self.sync_engine.handle_remote_event(
             event,
@@ -512,8 +570,10 @@ class ApplicationController:
         if self._started:
             return self.transport.bound_port
         self._loop = asyncio.get_running_loop()
+        self.file_manager.bind_loop(self._loop)
         self.sync_engine.set_callbacks(
             on_outgoing_event=self._on_outgoing_event,
+            on_local_file_selection=self._on_local_file_selection,
             on_state_change=self._notify_ui,
         )
         self.sync_engine.establish_clipboard_baseline()
@@ -556,6 +616,8 @@ class ApplicationController:
             self._network_watch_task = None
         self.power_monitor.stop()
         self.clipboard.stop()
+        self.file_manager.cancel_all(reason="Application stopping")
+        self.file_manager.bind_loop(None)
         await self.discovery.stop()
         await self.transport.stop()
         self.sync_engine.clear_inbox()
@@ -748,13 +810,28 @@ class ApplicationController:
         hide_to_tray_on_close: bool | None = None,
         start_on_boot: bool | None = None,
         notifications_enabled: bool | None = None,
+        file_sync_enabled: bool | None = None,
+        auto_accept_files: bool | None = None,
+        max_file_transfer_bytes: int | None = None,
     ) -> None:
         if sync_enabled is not None:
             was_sync_enabled = self.config.sync_enabled
             self.config.sync_enabled = sync_enabled
             self.transport.set_sync_paused(not sync_enabled)
-            if not was_sync_enabled and sync_enabled:
+            if not sync_enabled:
+                if self._loop is not None and self._loop.is_running():
+                    self._loop.call_soon_threadsafe(self.file_manager.cancel_all, "Synchronization paused")
+            elif not was_sync_enabled:
                 self.sync_engine.establish_clipboard_baseline()
+        if file_sync_enabled is not None:
+            self.config.file_sync_enabled = file_sync_enabled
+            if not file_sync_enabled and self._loop is not None and self._loop.is_running():
+                self._loop.call_soon_threadsafe(self.file_manager.cancel_all, "File transfers disabled")
+        if auto_accept_files is not None:
+            self.config.auto_accept_files = auto_accept_files
+        if max_file_transfer_bytes is not None and max_file_transfer_bytes >= 1_048_576:
+            self.config.max_file_transfer_bytes = max_file_transfer_bytes
+            self.config.max_auto_accept_file_bytes = max_file_transfer_bytes
         if send_enabled is not None:
             was_send_enabled = self.config.send_enabled
             self.config.send_enabled = send_enabled
@@ -798,6 +875,37 @@ class ApplicationController:
     def dismiss_inbox_item(self, event_id: str) -> bool:
         return self.sync_engine.dismiss_inbox_item(event_id)
 
+    def send_local_files_sync(self, paths: tuple[str, ...], timeout: float = 5.0) -> list[str]:
+        if self._loop is not None and self._loop.is_running():
+            async def _go() -> list[str]:
+                return self.file_manager.submit_file_selection(paths, manual=True)
+            return self.submit_coro(_go()).result(timeout=timeout)
+        return []
+
+    def accept_file_transfer_sync(self, transfer_id: str, timeout: float = 5.0) -> bool:
+        if self._loop is not None and self._loop.is_running():
+            return bool(self.submit_coro(self.file_manager.accept_incoming_transfer(transfer_id)).result(timeout=timeout))
+        return False
+
+    def reject_file_transfer_sync(self, transfer_id: str) -> None:
+        if self._loop is not None and self._loop.is_running():
+            self._loop.call_soon_threadsafe(self.file_manager.reject_incoming_transfer, transfer_id)
+
+    def cancel_file_transfer_sync(self, transfer_id: str) -> None:
+        if self._loop is not None and self._loop.is_running():
+            self._loop.call_soon_threadsafe(self.file_manager.cancel_transfer, transfer_id)
+
+    def clear_finished_file_transfers(self) -> int:
+        return self.file_manager.clear_finished()
+
+    def copy_staged_files_to_clipboard(self, paths: tuple[str, ...]) -> tuple[bool, str]:
+        return self.sync_engine.apply_staged_files_to_clipboard(paths)
+
+    def clear_file_staging(self) -> int:
+        cnt = self.file_manager.staging.clear_all_ready()
+        self._notify_ui()
+        return cnt
+
     def trace_entries(self) -> list[TraceEntry]:
         return self.trace_buffer.snapshot()
 
@@ -839,4 +947,14 @@ class ApplicationController:
             screen_locked=psnap.screen_locked and self.config.pause_on_screen_lock,
             system_suspended=psnap.suspended,
             battery_saver=psnap.battery_saver,
+            file_transfers=self.file_manager.list_transfers(),
+            file_sync_enabled=self.config.file_sync_enabled,
+            auto_accept_files=self.config.auto_accept_files,
+            max_file_transfer_bytes=self.config.max_file_transfer_bytes,
+            staging_usage_bytes=self.file_manager.staging.ready_usage_bytes(),
+            files_sent_count=self.file_manager.files_sent_count,
+            files_received_count=self.file_manager.files_received_count,
+            file_bytes_sent=self.file_manager.bytes_sent_total,
+            file_bytes_received=self.file_manager.bytes_received_total,
+            file_last_speed_bps=self.file_manager.last_speed_bps,
         )

@@ -262,6 +262,12 @@ class DeveloperModeWindow:
 
         apply_lat = f"{st.last_local_apply_latency_ms:.2f} ms" if st.last_local_apply_latency_ms is not None else "n/a"
         rtt_lat = f"{st.last_receipt_rtt_ms:.2f} ms" if st.last_receipt_rtt_ms is not None else "n/a"
+        f_speed = (
+            f"{snap.file_last_speed_bps / (1024 * 1024):.2f} MB/s"
+            if snap.file_last_speed_bps > 0
+            else "n/a"
+        )
+        stg_mib = snap.staging_usage_bytes / (1024 * 1024)
         self.lbl_sync_mono.config(
             text=(
                 f"Lamport Clock : L={snap.lamport_clock}   |  OS Clipboard Seq : {snap.clipboard_seq}\n"
@@ -270,6 +276,7 @@ class DeveloperModeWindow:
                 f"Applied to OS : {st.remote_applied_to_os:<5} |  Held in Inbox    : {st.remote_held_in_inbox}\n"
                 f"Echo Suppr.   : {st.suppressed_echoes:<5} |  Dup Suppr.       : {st.suppressed_duplicates}\n"
                 f"Policy Block  : {st.suppressed_policy:<5} |  OS Privacy Skip  : {st.suppressed_sensitive_os}  | Dedup Hits: {st.remote_dedup_hits}\n"
+                f"Files TX/RX   : {snap.files_sent_count} / {snap.files_received_count}  |  File Speed: {f_speed:<11} | Staging: {stg_mib:.1f} MiB\n"
                 f"Apply Latency : {apply_lat:<10} |  Receipt RTT      : {rtt_lat}"
             )
         )

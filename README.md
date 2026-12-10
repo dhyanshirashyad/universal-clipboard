@@ -1,12 +1,18 @@
-# Universal Clipboard — Windows Prototype (v0.3.1)
+# Universal Clipboard — Windows Prototype (v0.4.0)
 
-An educational, security-first, modular prototype for Windows-to-Windows local-network encrypted clipboard synchronization (plain text, HTML/RTF rich text, and lossless PNG/DIB images), grounded directly in the project's foundational research (*Clipboard Project — Foundational Research and Technical Education*, Dec 8, 2026).
+An educational, security-first, modular prototype for Windows-to-Windows local-network encrypted clipboard synchronization (plain text, HTML/RTF rich text, lossless PNG/DIB images, and streamed files/folders), grounded directly in the project's foundational research (*Clipboard Project — Foundational Research and Technical Education*, Dec 8, 2026).
 
-> **Verified Platform Scope (v0.3.1)**: Native Win32 multi-format capture & reconstruction (`CF_UNICODETEXT`, `HTML Format`, `Rich Text Format`, `PNG`, `CF_DIBV5`, `CF_DIB`), Windows DPAPI key protection, hardened TLS 1.3 + ChaCha20-Poly1305 AEAD sync with 256 KiB chunked streaming and zlib lossless compression, background Win32 system tray (`Shell_NotifyIconW`) close-to-tray sync, offline replay prevention, expanded sensitive-token filtering, direct main-window **Revoke Trust** controls, optional per-user Windows sign-in startup (`HKCU\...\Run` with `--background`), per-user single-instance enforcement, Windows power/sleep/lock-screen lifecycle recovery, simplified Light/Dark Tkinter frontend, and end-to-end tested PyInstaller executable (`dist/UniversalClipboard.exe`) are **tested and verified on Windows 11 (`x86_64`)**. Live third-party desktop app pasting (Microsoft Word/Excel/PowerPoint, Chrome/Edge, Google Docs, Paint, Snipping Tool) and two-laptop physical Wi-Fi re-validation await user verification using the 28-point checklist in [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](docs/PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md). Secondary prototype skeletons for Linux/macOS and mobile compatibility notes remain **untested**.
+> **Verified Platform Scope (v0.4.0)**: Native Win32 multi-format & file clipboard capture & reconstruction (`CF_UNICODETEXT`, `HTML Format`, `Rich Text Format`, `PNG`, `CF_DIBV5`, `CF_DIB`, `CF_HDROP` + `Preferred DropEffect = DROPEFFECT_COPY`), dedicated bounded-memory `128 KiB` encrypted file/folder streaming (`uclip.files`, SHA-256 verification, atomic `.incomplete` -> `ready/` staging), Windows DPAPI key protection, hardened TLS 1.3 + ChaCha20-Poly1305 AEAD sync with priority scheduling, background Win32 system tray (`Shell_NotifyIconW`) close-to-tray sync, offline replay prevention, expanded sensitive-token filtering, direct main-window **Revoke Trust** controls, optional per-user Windows sign-in startup (`HKCU\...\Run` with `--background`), per-user single-instance enforcement, Windows power/sleep/lock-screen lifecycle recovery, simplified Light/Dark Tkinter frontend, and end-to-end tested PyInstaller executable (`dist/UniversalClipboard.exe`) are **tested and verified on Windows 11 (`x86_64`)**. Live third-party desktop app pasting and two-laptop physical Wi-Fi Explorer `Ctrl+C`/`Ctrl+V` validation await user verification using the 34-point checklist in [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](docs/PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md). Secondary prototype skeletons for Linux/macOS and mobile compatibility notes remain **untested**.
 
 ---
 
-## Key Capabilities (v0.3.1)
+## Key Capabilities (v0.4.0)
+
+- **Encrypted Streaming File & Folder Transfers (`CF_HDROP`, New in v0.4.0)**:
+  - **Native Explorer Copy & Paste**: Captures single files, multi-file selections, nested folders, empty folders, zero-byte files, and Unicode filenames (`Ctrl+C` -> `CF_HDROP`) over TLS 1.3 + ChaCha20-Poly1305 AEAD, preserving original source files (`DROPEFFECT_MOVE` never deletes origins; receiver always writes `Preferred DropEffect = DROPEFFECT_COPY (1)`).
+  - **Bounded `O(chunk)` Streaming & Priority Preemption**: Streams files in **128 KiB** slices across a bounded 8-chunk queue + 16-chunk ack window without loading entire files into RAM (`+3.77 MiB` WorkingSet delta measured on a **256 MiB** loopback transfer), while `ActivePeerSession._write_loop()` strictly prioritizes ordinary text/image clipboard updates so text syncs stay responsive mid-stream.
+  - **Hardened Staging & Verification**: Enforces manifest SHA-256 commitment + per-file streaming SHA-256 verification, rejects directory traversal, drive/UNC injection, Win32 reserved device names, and symlinks/junctions (`FILE_ATTRIBUTE_REPARSE_POINT`), validates free disk space (`64 MiB` reserve), stages atomically via `.incomplete/<id>/*.part` -> `os.replace` -> `ready/<id>/` with collision-safe naming (`name (1).ext`), cleans orphans on startup, and never auto-executes received files.
+  - **UI & Controls**: Live **File & Folder Transfers** card on the main window (progress %, MB/s, ETA, Accept/Decline when auto-accept is off, Cancel, Copy to Clipboard, Open Folder, Clear Finished) plus transfer toggles, max transfer size cap (default `512 MiB`), and **Clear Staged Files** in **`⚙ Settings`**.
 
 - **Multi-Format Rich Text & Lossless Image Sync (New in v0.3.0)**:
   - **Formatted Rich Text (`HTML Format` & `Rich Text Format`)**: Preserves bold, italic, underline, font sizes/colors, hyperlinks, lists, tables, and paragraphs alongside `CF_UNICODETEXT` fallback; strips `<script>`, `<iframe>`, `on*=`, and unsafe URIs, rebuilds exact 10-digit UTF-8 `CF_HTML` byte offsets, validates RTF braces, and scans extracted visible text against sensitive heuristics.
@@ -56,7 +62,7 @@ powershell -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1
 ```
 Output artifacts (ignored by Git, audited for zero bundled secrets):
 - `dist\UniversalClipboard.exe` (`--onefile --windowed`, launches GUI cleanly on double-click; supports `gui --background` for silent tray start)
-- `dist\UniversalClipboard-v0.3.1-win64-portable.zip` (`.exe` + installation, pairing, formats, security & reliability guides)
+- `dist\UniversalClipboard-v0.4.0-win64-portable.zip` (`.exe` + installation, pairing, file transfer, formats, security & reliability guides)
 
 ---
 
@@ -76,7 +82,7 @@ $env:PYTHONPATH = "$PWD\src"
 ```powershell
 .\.venv\Scripts\pytest.exe tests -v -s -rs
 ```
-Expected result in a standard Windows desktop session: **`43 passed`** (all v0.1–v0.2.3 suites + 4 V0.3 rich-text, lossless PNG/DIB, chunking, security & Win32 live round-trip tests). *(Inside restricted sandboxes, Win32 clipboard write tests skip cleanly with `winerror=5`.)*
+Expected result in a standard Windows desktop session: **`56 passed`** (55 dev/integration tests + packaged executable E2E verification including V0.4.0 file/folder transfer tests). *(Inside restricted sandboxes, Win32 clipboard write tests skip cleanly with `winerror=5`.)*
 
 ### 3. Run the Self-Contained Dual-Instance Loopback Demo
 ```powershell
@@ -120,7 +126,8 @@ Type `help` in the daemon console for commands (`pair`, `peers`, `inbox`, `apply
   - `config.py`, `logging_setup.py`, `__main__.py`
   - `storage/` — `secret_store.py` (Win32 DPAPI), `trust_store.py`, `settings_store.py`
   - `crypto/` — `identity.py`, `pairing.py`, `e2ee.py`
-  - `clipboard/` — `base.py`, `windows_win32.py`, `image_codec.py`, `rich_text.py`, `virtual.py`, `linux_adapter.py`, `macos_adapter.py`, `factory.py`
+  - `clipboard/` — `base.py`, `windows_win32.py`, `win_files.py`, `image_codec.py`, `rich_text.py`, `virtual.py`, `linux_adapter.py`, `macos_adapter.py`, `factory.py`
+  - `files/` — `models.py`, `security.py`, `staging.py`, `manager.py` (dedicated streaming file/folder transfer subsystem)
   - `sync/` — `models.py`, `policy.py`, `loop_guard.py`, `engine.py`
   - `discovery/` — `mdns.py`, `network_info.py`
   - `network/` — `framing.py`, `state_machine.py`, `transport.py`
@@ -128,8 +135,9 @@ Type `help` in the daemon console for commands (`pair`, `peers`, `inbox`, `apply
 - **Windows Packaging (`packaging/`)**:
   - `make_icon.py`, `win_entry.py`, `universal_clipboard.spec`, `file_version_info.txt`, `build_windows.ps1`, `assets/uclip.ico`
 - **Automated Tests (`tests/`)**:
-  - `test_crypto_and_storage.py`, `test_sync_engine.py`, `test_network_and_e2e.py`, `test_multiprocess_ipc.py`, `test_gui_v011.py`, `test_v02_networking_and_packaging.py`, `test_security_audit_v021.py`, `test_reliability_v022.py`, `test_background_tray_v023.py`, `test_multiformat_v030.py`
+  - `test_crypto_and_storage.py`, `test_sync_engine.py`, `test_network_and_e2e.py`, `test_multiprocess_ipc.py`, `test_gui_v011.py`, `test_v02_networking_and_packaging.py`, `test_security_audit_v021.py`, `test_reliability_v022.py`, `test_background_tray_v023.py`, `test_multiformat_v030.py`, `test_physical_regressions_v031.py`, `test_file_transfers_v040.py`
 - **Deliverable Documentation (`docs/`)**:
+  - [FILE_TRANSFER_ARCHITECTURE.md](docs/FILE_TRANSFER_ARCHITECTURE.md) — `CF_HDROP` + `Preferred DropEffect` design, bounded streaming, AEAD priority scheduler, staging & threat mitigations
   - [CLIPBOARD_FORMATS_AND_COMPATIBILITY.md](docs/CLIPBOARD_FORMATS_AND_COMPATIBILITY.md) — Supported formats, PNG<->DIB & CF_HTML internals, delayed rendering notes & app compatibility matrix
   - [RELIABILITY_ENGINEERING.md](docs/RELIABILITY_ENGINEERING.md) — Educational guide & Mermaid diagrams for single-instance mutexes, Win32 power/lock hooks, 12-state lifecycle, jittered backoff & 3-node loop freedom
   - [MASTER_FEATURE_BACKLOG.md](docs/MASTER_FEATURE_BACKLOG.md) — Persistent catalog across all long-term desktop, rich-content, security & cross-platform areas

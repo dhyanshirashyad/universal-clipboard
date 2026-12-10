@@ -1,4 +1,4 @@
-# Physical Device Pairing, Sync, and Troubleshooting Guide (v0.3.1)
+# Physical Device Pairing, Sync, and Troubleshooting Guide (v0.4.0)
 
 This beginner-friendly guide walks through connecting **two separate Windows computers** on the same Wi-Fi or home Ethernet network using **Universal Clipboard**.
 
@@ -31,9 +31,11 @@ This beginner-friendly guide walks through connecting **two separate Windows com
 ## 2. Normal Copy & Paste Workflow
 
 Once paired:
-1. Copy text normally on **Computer A** (`Ctrl+C` in Notepad, Chrome, Edge, Word, etc.).
-2. Switch to **Computer B** and press `Ctrl+V` — the copied text arrives automatically without clicking anything.
-3. Copy text normally on **Computer B** (`Ctrl+C`), then paste (`Ctrl+V`) on **Computer A**.
+1. Copy text, rich text, or images normally on **Computer A** (`Ctrl+C`), then paste (`Ctrl+V`) on **Computer B** (and vice versa).
+2. **Copy & Paste Files and Folders (`V0.4.0`)**:
+   - Select one or more files and/or folders in **Windows File Explorer** on **Computer A** and press `Ctrl+C` (even if you pressed `Ctrl+X`, originals on Computer A are always preserved safely).
+   - Switch to **Computer B**, open any destination folder in File Explorer, and press `Ctrl+V`.
+   - For larger transfers, watch real-time progress, speed, and ETA inside **File & Folder Transfers** on the main screen (you can click **Cancel**, **Open Folder**, or **Copy to Clipboard** anytime; if auto-accept is turned off in **`⚙ Settings`**, click **Accept** or **Decline** first).
 
 ### Privacy Reminders
 - Click **`Pause Sync`** on the main screen before copying passwords, recovery codes, or sensitive banking details.
@@ -111,3 +113,9 @@ Use only **synthetic, non-sensitive text** (e.g., `clip-test-01`, `café ✓ �
 | **26. V0.3.1 Background Sync After Clicking `X` & Offline No-Replay** | Click `X` on Laptop 1's window -> copy 3 different snippets (`Before`/`After`) from Notepad/Browser -> verify Laptop 2 receives all 3 immediately; then click **Disconnect** (or disable Wi-Fi) on Laptop 2 -> copy `"Offline_Synth_No_Replay"` on Laptop 1 -> reconnect -> verify Laptop 2 does **NOT** receive `"Offline_Synth_No_Replay"`, while a fresh post-reconnect copy syncs immediately. | Clicking `X` hides to tray with uninterrupted Win32 sync; offline copy never replays on reconnect, and newly copied items sync normally. | [ ] |
 | **27. V0.3.1 Synthetic Dummy API Key Protection** | Copy a synthetic dummy key such as `sk-dummyOpenAIStyleKey1234567890` or `api_key=dummy_api_key_987654` on Laptop 1 (plain text and browser/HTML selection). | Blocked locally before transmission (`Policy Block` counter increments in `>_ Dev`); Laptop 2's clipboard remains unchanged and zero key plaintext appears in logs. | [ ] |
 | **28. V0.3.1 Direct Trust Revocation From Main Screen & Settings** | Click **Revoke Trust** directly on Laptop 2's row inside Laptop 1's **Paired Devices** card -> copy text on Laptop 2 -> reopen Laptop 1. | Active encrypted session drops immediately, subsequent copies/reconnects fail until explicitly re-paired via PIN, and revocation persists across app restarts. | [ ] |
+| **29. File & Multi-File Copy/Paste (`V0.4.0`)** | Select 2+ test files in File Explorer on Laptop 1 -> `Ctrl+C` -> open a test folder on Laptop 2 -> `Ctrl+V` (and verify SHA-256 / content match + non-overwrite when pasting a second time). | Both files paste cleanly with exact contents; original files on Laptop 1 remain untouched; staged files coexist safely without silent overwrites. | [ ] |
+| **30. Nested & Empty Folders, Unicode & Zero-Byte Files (`V0.4.0`)** | Copy a folder containing nested subdirectories, an empty folder, a 0-byte file, and Unicode filenames (`café 🚀.txt`) from Laptop 1 -> `Ctrl+V` on Laptop 2. | Entire folder tree, empty subdirectory, 0-byte file, and Unicode names arrive intact. | [ ] |
+| **31. Large File Streaming + Mid-Stream Text Preemption (`V0.4.0`)** | Start copying a large file (`50–250 MiB`, exceeding the 16 MiB clipboard limit) from Laptop 1; while the **File & Folder Transfers** bar is streaming, copy plain text `"mid-stream-hello"` on Laptop 1 -> paste in Notepad on Laptop 2 -> then let the file finish and `Ctrl+V` into Explorer. | Plain text arrives within milliseconds without waiting for the large file; File Transfers card shows live MB/s & ETA; once `Ready to paste (Ctrl+V)`, File Explorer pastes the complete large file without corruption. | [ ] |
+| **32. Explorer `Ctrl+X` Safety & Symlink Rejection (`V0.4.0`)** | Press `Ctrl+X` on a synthetic test file on Laptop 1 -> paste on Laptop 2; separately attempt copying a folder with a directory junction/symlink if desired. | Source file on Laptop 1 is **never** deleted (`DROPEFFECT_COPY` published on Laptop 2); symlinks/junctions are rejected safely. | [ ] |
+| **33. Manual File Approval & Mid-Stream Cancel (`V0.4.0`)** | In **`⚙ Settings`** on Laptop 2, uncheck *Automatically accept incoming files*; copy a file on Laptop 1 -> click **Accept** (and repeat with **Decline** or **Cancel** mid-transfer). | Transfer waits in `Waiting your approval`, stages on **Accept**, and aborts cleanly with zero partial files left when declined/cancelled. | [ ] |
+| **34. Offline File Copy No-Replay (`V0.4.0`)** | Temporarily **Disconnect** Laptop 2, select & copy a synthetic file on Laptop 1 (`Ctrl+C`), wait 5s, click **Reconnect** on Laptop 1/2. | Offline file selection does **NOT** transmit retroactively upon reconnect; a fresh `Ctrl+C` afterwards syncs normally. | [ ] |

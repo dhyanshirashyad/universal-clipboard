@@ -119,6 +119,18 @@ class PeerSessionInfo:
     last_rtt_ms: float | None = None
 
 
+class _OutboundDeque(deque):
+    """Bounded priority deque that exposes Queue-compatible `put_nowait` and wakes writer."""
+
+    def __init__(self, wakeup: asyncio.Event, *, maxlen: int = 64) -> None:
+        super().__init__(maxlen=maxlen)
+        self._wakeup = wakeup
+
+    def put_nowait(self, item: Any) -> None:
+        self.append(item)
+        self._wakeup.set()
+
+
 class ActivePeerSession:
     """Manages one authenticated duplex TLS 1.3 + E2EE ChaCha20-Poly1305 connection."""
 
@@ -137,6 +149,7 @@ class ActivePeerSession:
         on_remote_event: Callable[[ClipboardEvent, PairedPeer], Awaitable[SyncReceipt]],
         on_receipt: Callable[[SyncReceipt, str, float | None], None],
         on_closed: Callable[["ActivePeerSession"], None],
+        on_file_message: Callable[[PairedPeer, str, dict[str, Any]], Awaitable[None]] | None = None,
     ) -> None:
         self.peer = peer
         self.cipher = cipher
@@ -150,8 +163,13 @@ class ActivePeerSession:
         self._on_remote_event = on_remote_event
         self._on_receipt = on_receipt
         self._on_closed = on_closed
+        self._on_file_message = on_file_message
 
-        self._outbound_queue: asyncio.Queue[tuple[float, ClipboardEvent] | None] = asyncio.Queue(maxsize=64)
+        self._tx_wakeup = asyncio.Event()
+        self._outbound_queue: _OutboundDeque = _OutboundDeque(self._tx_wakeup, maxlen=64)
+        self._file_ctrl_queue: deque[tuple[str, str, dict[str, Any]]] = deque(maxlen=512)
+        self._file_chunk_queue: asyncio.Queue[tuple[str, str, dict[str, Any]]] = asyncio.Queue(maxsize=8)
+        self._closed_event = asyncio.Event()
         self._pending_sent_times: dict[str, float] = {}
         self._pending_chunks: dict[str, _PendingChunkAssembly] = {}
         self._last_rx_monotonic = time.monotonic()
@@ -180,46 +198,76 @@ class ActivePeerSession:
     def enqueue_event(self, event: ClipboardEvent) -> bool:
         if self._closed or not self.peer.allow_send:
             return False
-        if self._outbound_queue.full():
-            try:
-                _ = self._outbound_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                pass
-        try:
-            self._outbound_queue.put_nowait((time.monotonic(), event))
-            return True
-        except asyncio.QueueFull:
+        self._outbound_queue.append((time.monotonic(), event))
+        self._tx_wakeup.set()
+        return True
+
+    def enqueue_file_control(self, msg_type: str, transfer_id: str, payload: dict[str, Any]) -> bool:
+        """Queue an encrypted file-transfer control frame cleanly (offers, accepts, acks, cancels)."""
+        if self._closed:
             return False
+        self._file_ctrl_queue.append((msg_type, transfer_id, payload))
+        self._tx_wakeup.set()
+        return True
+
+    async def enqueue_file_chunk(self, msg_type: str, transfer_id: str, payload: dict[str, Any]) -> None:
+        """Queue one bounded file chunk with backpressure; unblocks immediately if session closes."""
+        while not self._closed:
+            if not self._file_chunk_queue.full():
+                self._file_chunk_queue.put_nowait((msg_type, transfer_id, payload))
+                self._tx_wakeup.set()
+                return
+            put_task = asyncio.create_task(self._file_chunk_queue.put((msg_type, transfer_id, payload)))
+            close_task = asyncio.create_task(self._closed_event.wait())
+            done, pending = await asyncio.wait(
+                {put_task, close_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
+            if close_task in done or self._closed:
+                raise RuntimeError("Peer session closed during file chunk enqueue")
+            # put_task succeeded cleanly!
+            self._tx_wakeup.set()
+            return
+        raise RuntimeError("Peer session closed during file chunk enqueue")
 
     def purge_outbound_queue(self) -> int:
-        """Discard any pending unsent clipboard events immediately (prevents offline replay)."""
+        """Discard any pending unsent clipboard & file-chunk events cleanly."""
         dropped = 0
-        while True:
+        had_sentinel = False
+        while self._outbound_queue:
+            item = self._outbound_queue.popleft()
+            if item is None:
+                had_sentinel = True
+            else:
+                dropped += 1
+        if had_sentinel:
+            self._outbound_queue.append(None)
+        while not self._file_chunk_queue.empty():
             try:
-                item = self._outbound_queue.get_nowait()
-                if item is None:
-                    try:
-                        self._outbound_queue.put_nowait(None)
-                    except asyncio.QueueFull:
-                        pass
-                    break
+                self._file_chunk_queue.get_nowait()
                 dropped += 1
             except asyncio.QueueEmpty:
                 break
+        self._file_ctrl_queue.clear()
         return dropped
 
     async def close(self, reason: str = "closed") -> None:
         if self._closed:
             return
         self._closed = True
+        self._closed_event.set()
         self._pending_chunks.clear()
         self.purge_outbound_queue()
+        self._outbound_queue.append(None)
+        self._tx_wakeup.set()
         try:
-            self._outbound_queue.put_nowait(None)
-        except asyncio.QueueFull:
-            pass
+            cur_task = asyncio.current_task()
+        except RuntimeError:
+            cur_task = None
         for task in self._tasks:
-            if not task.done() and task is not asyncio.current_task():
+            if not task.done() and task is not cur_task:
                 task.cancel()
         try:
             self.writer.close()
@@ -237,15 +285,142 @@ class ActivePeerSession:
     async def _send_raw(self, payload: dict[str, Any]) -> None:
         await asyncio.wait_for(
             write_frame(self.writer, payload, max_frame_bytes=self.config.max_frame_bytes),
-            timeout=5.0,
+            timeout=10.0,
         )
+
+    async def _send_clipboard_event(self, item: ClipboardEvent) -> None:
+        if len(self._pending_sent_times) >= 256:
+            cutoff = time.perf_counter() - 120.0
+            stale_ids = [eid for eid, ts in self._pending_sent_times.items() if ts < cutoff]
+            for eid in stale_ids:
+                self._pending_sent_times.pop(eid, None)
+            while len(self._pending_sent_times) >= 256:
+                oldest = next(iter(self._pending_sent_times))
+                self._pending_sent_times.pop(oldest, None)
+        self._pending_sent_times[item.event_id] = time.perf_counter()
+        payload_dict = item.to_payload_dict(enable_compression=self.config.enable_compression)
+        raw_json = json.dumps(payload_dict, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        chunk_size = max(1024, self.config.chunk_size_bytes)
+        single_frame_threshold = min(chunk_size, max(65_536, self.config.max_frame_bytes // 2))
+
+        if len(raw_json) <= single_frame_threshold:
+            envelope = self.cipher.encrypt_json(
+                msg_type="clipboard_event",
+                event_id=item.event_id,
+                origin_device_id=item.origin_device_id,
+                lamport_clock=item.lamport_clock,
+                origin_seq=item.origin_seq,
+                created_at_ms=item.created_at_ms,
+                ttl_seconds=item.ttl_seconds,
+                payload=payload_dict,
+            )
+            await self._send_raw({"type": "clipboard_event", "envelope": envelope.to_dict()})
+            self.logger.info(
+                "Stage 5-6 Transmit: sent encrypted event=%s -> %s",
+                item.event_id[:8],
+                self.peer.short_id,
+                extra={"stage": "transmit"},
+            )
+        else:
+            total_chunks = (len(raw_json) + chunk_size - 1) // chunk_size
+            wire_sha = hashlib.sha256(raw_json).hexdigest()
+            for chunk_idx in range(total_chunks):
+                chunk_slice = raw_json[chunk_idx * chunk_size : (chunk_idx + 1) * chunk_size]
+                chunk_env = self.cipher.encrypt_json(
+                    msg_type="clipboard_event_chunk",
+                    event_id=item.event_id,
+                    origin_device_id=item.origin_device_id,
+                    lamport_clock=item.lamport_clock,
+                    origin_seq=item.origin_seq,
+                    created_at_ms=item.created_at_ms,
+                    ttl_seconds=item.ttl_seconds,
+                    payload={
+                        "event_id": item.event_id,
+                        "chunk_index": chunk_idx,
+                        "total_chunks": total_chunks,
+                        "total_wire_bytes": len(raw_json),
+                        "wire_sha256": wire_sha,
+                        "chunk_b64": base64.b64encode(chunk_slice).decode("ascii"),
+                    },
+                )
+                await self._send_raw({"type": "clipboard_event_chunk", "envelope": chunk_env.to_dict()})
+                await asyncio.sleep(0)
+            self.logger.info(
+                "Stage 5-6 Transmit: sent encrypted chunked event=%s (%d chunks, %dB) -> %s",
+                item.event_id[:8],
+                total_chunks,
+                len(raw_json),
+                self.peer.short_id,
+                extra={"stage": "transmit"},
+            )
+
+    async def _send_file_frame(self, msg_type: str, transfer_id: str, payload: dict[str, Any]) -> None:
+        env = self.cipher.encrypt_json(
+            msg_type=msg_type,
+            event_id=transfer_id,
+            origin_device_id=self.cipher.local_device_id,
+            lamport_clock=0,
+            origin_seq=0,
+            created_at_ms=int(time.time() * 1000),
+            ttl_seconds=300,
+            payload=payload,
+        )
+        await self._send_raw({"type": msg_type, "envelope": env.to_dict()})
 
     async def _write_loop(self) -> None:
         try:
+            last_ping_check = time.monotonic()
             while not self._closed:
+                # 1. Prioritize regular clipboard text/rich/image events over file chunks cleanly!
+                if self._outbound_queue:
+                    queued = self._outbound_queue.popleft()
+                    if queued is None:
+                        break
+                    enqueued_mono, item = queued
+                    queue_age = time.monotonic() - enqueued_mono
+                    max_age = self.config.max_outbound_queue_age_seconds
+                    if queue_age > max_age or self._closed or not self.peer.allow_send:
+                        self.logger.debug(
+                            "Dropped stale/ineligible outbound event=%s (age=%.2fs) for %s",
+                            item.event_id[:8],
+                            queue_age,
+                            self.peer.short_id,
+                            extra={"stage": "transport"},
+                        )
+                        continue
+                    await self._send_clipboard_event(item)
+                    last_ping_check = time.monotonic()
+                    continue
+
+                # 2. Next drain file-transfer control frames (offers, accepts, acks, cancels).
+                if self._file_ctrl_queue:
+                    mtype, tid, fpayload = self._file_ctrl_queue.popleft()
+                    await self._send_file_frame(mtype, tid, fpayload)
+                    last_ping_check = time.monotonic()
+                    continue
+
+                # 3. Next send one chunk from the bounded file-chunk queue, yielding afterward so clipboard copies preempt.
+                if not self._file_chunk_queue.empty():
+                    try:
+                        mtype, tid, fpayload = self._file_chunk_queue.get_nowait()
+                        await self._send_file_frame(mtype, tid, fpayload)
+                        await asyncio.sleep(0)
+                        if (time.monotonic() - last_ping_check) >= self.config.heartbeat_interval_seconds:
+                            last_ping_check = time.monotonic()
+                            if (time.monotonic() - self._last_rx_monotonic) > self.config.heartbeat_timeout_seconds:
+                                break
+                            self._last_ping_sent_monotonic = time.monotonic()
+                            await self._send_raw({"type": "ping", "ts": int(time.time() * 1000)})
+                        continue
+                    except asyncio.QueueEmpty:
+                        pass
+
+                self._tx_wakeup.clear()
+                if self._outbound_queue or self._file_ctrl_queue or not self._file_chunk_queue.empty():
+                    continue
                 try:
-                    queued = await asyncio.wait_for(
-                        self._outbound_queue.get(),
+                    await asyncio.wait_for(
+                        self._tx_wakeup.wait(),
                         timeout=self.config.heartbeat_interval_seconds,
                     )
                 except asyncio.TimeoutError:
@@ -256,92 +431,10 @@ class ActivePeerSession:
                             extra={"stage": "transport"},
                         )
                         break
-                    self._last_ping_sent_monotonic = time.monotonic()
+                    last_ping_check = time.monotonic()
+                    self._last_ping_sent_monotonic = last_ping_check
                     await self._send_raw({"type": "ping", "ts": int(time.time() * 1000)})
-                    continue
-
-                if queued is None:
-                    break
-
-                enqueued_mono, item = queued
-                queue_age = time.monotonic() - enqueued_mono
-                max_age = self.config.max_outbound_queue_age_seconds
-                if queue_age > max_age or self._closed or not self.peer.allow_send:
-                    self.logger.debug(
-                        "Dropped stale/ineligible outbound event=%s (age=%.2fs) for %s",
-                        item.event_id[:8],
-                        queue_age,
-                        self.peer.short_id,
-                        extra={"stage": "transport"},
-                    )
-                    continue
-
-                if len(self._pending_sent_times) >= 256:
-                    cutoff = time.perf_counter() - 120.0
-                    stale_ids = [eid for eid, ts in self._pending_sent_times.items() if ts < cutoff]
-                    for eid in stale_ids:
-                        self._pending_sent_times.pop(eid, None)
-                    while len(self._pending_sent_times) >= 256:
-                        oldest = next(iter(self._pending_sent_times))
-                        self._pending_sent_times.pop(oldest, None)
-                self._pending_sent_times[item.event_id] = time.perf_counter()
-                payload_dict = item.to_payload_dict(enable_compression=self.config.enable_compression)
-                raw_json = json.dumps(payload_dict, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                chunk_size = max(1024, self.config.chunk_size_bytes)
-                # Leave comfortable margin under max_frame_bytes for AEAD + base64 JSON envelope overhead.
-                single_frame_threshold = min(chunk_size, max(65_536, self.config.max_frame_bytes // 2))
-
-                if len(raw_json) <= single_frame_threshold:
-                    envelope = self.cipher.encrypt_json(
-                        msg_type="clipboard_event",
-                        event_id=item.event_id,
-                        origin_device_id=item.origin_device_id,
-                        lamport_clock=item.lamport_clock,
-                        origin_seq=item.origin_seq,
-                        created_at_ms=item.created_at_ms,
-                        ttl_seconds=item.ttl_seconds,
-                        payload=payload_dict,
-                    )
-                    await self._send_raw({"type": "clipboard_event", "envelope": envelope.to_dict()})
-                    self.logger.info(
-                        "Stage 5-6 Transmit: sent encrypted event=%s -> %s",
-                        item.event_id[:8],
-                        self.peer.short_id,
-                        extra={"stage": "transmit"},
-                    )
-                else:
-                    total_chunks = (len(raw_json) + chunk_size - 1) // chunk_size
-                    wire_sha = hashlib.sha256(raw_json).hexdigest()
-                    for chunk_idx in range(total_chunks):
-                        chunk_slice = raw_json[chunk_idx * chunk_size : (chunk_idx + 1) * chunk_size]
-                        chunk_env = self.cipher.encrypt_json(
-                            msg_type="clipboard_event_chunk",
-                            event_id=item.event_id,
-                            origin_device_id=item.origin_device_id,
-                            lamport_clock=item.lamport_clock,
-                            origin_seq=item.origin_seq,
-                            created_at_ms=item.created_at_ms,
-                            ttl_seconds=item.ttl_seconds,
-                            payload={
-                                "event_id": item.event_id,
-                                "chunk_index": chunk_idx,
-                                "total_chunks": total_chunks,
-                                "total_wire_bytes": len(raw_json),
-                                "wire_sha256": wire_sha,
-                                "chunk_b64": base64.b64encode(chunk_slice).decode("ascii"),
-                            },
-                        )
-                        await self._send_raw({"type": "clipboard_event_chunk", "envelope": chunk_env.to_dict()})
-                        await asyncio.sleep(0)
-                    self.logger.info(
-                        "Stage 5-6 Transmit: sent encrypted chunked event=%s (%d chunks, %dB) -> %s",
-                        item.event_id[:8],
-                        total_chunks,
-                        len(raw_json),
-                        self.peer.short_id,
-                        extra={"stage": "transmit"},
-                    )
-        except (asyncio.CancelledError, EOFError, ConnectionError, OSError, FrameError):
+        except (asyncio.CancelledError, EOFError, ConnectionError, OSError, FrameError, asyncio.TimeoutError):
             pass
         finally:
             await self.close("write_loop_exit")
@@ -376,6 +469,10 @@ class ActivePeerSession:
 
                 if mtype == "clipboard_receipt":
                     await self._handle_encrypted_receipt(msg)
+                    continue
+
+                if mtype in ("ft_offer", "ft_accept", "ft_chunk", "ft_ack", "ft_complete", "ft_cancel"):
+                    await self._handle_encrypted_file_frame(mtype, msg)
                     continue
 
                 self.logger.warning(
@@ -563,6 +660,30 @@ class ActivePeerSession:
         rtt_ms = (time.perf_counter() - t_sent) * 1000.0 if t_sent is not None else None
         self._on_receipt(receipt, self.peer.device_id, rtt_ms)
 
+    async def _handle_encrypted_file_frame(self, msg_type: str, msg: dict[str, Any]) -> None:
+        if self._on_file_message is None:
+            return
+        raw_env = msg.get("envelope")
+        if not isinstance(raw_env, dict):
+            return
+        try:
+            env = EncryptedEnvelope.from_dict(raw_env)
+            if env.msg_type != msg_type:
+                raise CipherError("Envelope file msg_type mismatch")
+            if env.origin_device_id != self.peer.device_id:
+                raise CipherError("File frame origin_device_id spoofing mismatch")
+            payload = self.cipher.decrypt_json(env)
+        except (CipherError, ValueError) as exc:
+            self.logger.warning(
+                "Security: rejected tampered file frame %s from %s (%s)",
+                msg_type,
+                self.peer.short_id,
+                exc,
+                extra={"stage": "security"},
+            )
+            return
+        await self._on_file_message(self.peer, msg_type, payload)
+
 
 class PeerTransportManager:
     """TLS 1.3 TCP server, outbound connector, pairing client/server, and reconnect supervisor."""
@@ -581,6 +702,8 @@ class PeerTransportManager:
         on_peer_revoked: Callable[[str], None] | None = None,
         get_lamport_clock: Callable[[], int] | None = None,
         on_peer_sync_ready: Callable[[str, int], None] | None = None,
+        on_file_message: Callable[[PairedPeer, str, dict[str, Any]], Awaitable[None]] | None = None,
+        on_peer_session_closed: Callable[[str], None] | None = None,
         local_is_simulated: bool = False,
         local_platform_family: str = "unknown",
     ) -> None:
@@ -595,6 +718,8 @@ class PeerTransportManager:
         self._on_peer_revoked = on_peer_revoked
         self._get_lamport_clock = get_lamport_clock
         self._on_peer_sync_ready = on_peer_sync_ready
+        self._on_file_message = on_file_message
+        self._on_peer_session_closed = on_peer_session_closed
         self._local_is_simulated = local_is_simulated
         self._local_platform_family = local_platform_family
 
@@ -656,6 +781,47 @@ class PeerTransportManager:
             if peer is not None and peer.allow_send:
                 count += 1
         return count
+
+    def eligible_file_peers(self) -> list[tuple[str, str, bool]]:
+        """Return `[(device_id, device_name, allow_send), ...]` for active authenticated sessions."""
+        if not self._running or self._sync_paused or self._suspended:
+            return []
+        out: list[tuple[str, str, bool]] = []
+        for device_id, session in list(self._sessions.items()):
+            if session._closed or device_id in self._paused_peers:
+                continue
+            peer = self._trust_store.get(device_id)
+            if peer is not None:
+                out.append((device_id, peer.device_name, peer.allow_send))
+        return out
+
+    def send_file_control(
+        self,
+        peer_device_id: str,
+        msg_type: str,
+        transfer_id: str,
+        payload: dict[str, Any],
+    ) -> bool:
+        session = self._sessions.get(peer_device_id)
+        if session is None or session._closed or peer_device_id in self._paused_peers:
+            return False
+        if self._trust_store.get(peer_device_id) is None:
+            return False
+        return session.enqueue_file_control(msg_type, transfer_id, payload)
+
+    async def send_file_chunk(
+        self,
+        peer_device_id: str,
+        msg_type: str,
+        transfer_id: str,
+        payload: dict[str, Any],
+    ) -> None:
+        session = self._sessions.get(peer_device_id)
+        if session is None or session._closed or peer_device_id in self._paused_peers:
+            raise RuntimeError("Peer disconnected during file transfer")
+        if self._trust_store.get(peer_device_id) is None:
+            raise RuntimeError("Peer trust revoked during file transfer")
+        await session.enqueue_file_chunk(msg_type, transfer_id, payload)
 
     def temporarily_disconnected_peers(self) -> frozenset[str]:
         return frozenset(self._paused_peers)
@@ -1468,6 +1634,11 @@ class PeerTransportManager:
             else:
                 self._state_tracker.transition(did, PeerConnectionState.DISCONNECTED)
             self._notify_peers_changed()
+            if self._on_peer_session_closed is not None:
+                try:
+                    self._on_peer_session_closed(did)
+                except Exception:
+                    pass
             if (
                 self._running
                 and not self._suspended
@@ -1533,6 +1704,7 @@ class PeerTransportManager:
             on_remote_event=self._on_remote_event,
             on_receipt=self._on_receipt,
             on_closed=self._on_session_closed,
+            on_file_message=self._on_file_message,
         )
         accepted = await self._register_session(session)
         return accepted
@@ -1584,6 +1756,7 @@ class PeerTransportManager:
                 on_remote_event=self._on_remote_event,
                 on_receipt=self._on_receipt,
                 on_closed=self._on_session_closed,
+                on_file_message=self._on_file_message,
             )
             accepted = await self._register_session(session)
             if accepted:

@@ -179,7 +179,14 @@ def test_windows_win32_clipboard_adapter_live(tmp_path):
 
     events: list[int] = []
     ev = threading.Event()
-    adapter.start(lambda s: (events.append(s), ev.set()))
+    target_seq = [0]
+
+    def _on_win_clip(s: int) -> None:
+        events.append(s)
+        if target_seq[0] and s >= target_seq[0]:
+            ev.set()
+
+    adapter.start(_on_win_clip)
     try:
         synth = "UCLIP_WIN32_LIVE_SYNTHETIC café ✓ 🎯\r\nLine2"
         wr = adapter.write_text(synth)
@@ -187,7 +194,10 @@ def test_windows_win32_clipboard_adapter_live(tmp_path):
             pytest.skip(f"Restricted sandbox blocked Win32 clipboard write: {wr.detail}")
 
         assert wr.success, wr
-        assert ev.wait(timeout=2.0), "WM_CLIPBOARDUPDATE did not fire"
+        target_seq[0] = wr.sequence_number
+        if any(s >= wr.sequence_number for s in events):
+            ev.set()
+        assert ev.wait(timeout=2.0), f"WM_CLIPBOARDUPDATE did not fire for seq={wr.sequence_number} (saw={events})"
         assert wr.sequence_number in events or any(s >= wr.sequence_number for s in events)
 
         rd = adapter.read_text()

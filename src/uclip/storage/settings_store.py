@@ -24,6 +24,9 @@ SETTINGS_KEYS: tuple[str, ...] = (
     "hide_to_tray_on_close",
     "start_on_boot",
     "notifications_enabled",
+    "file_sync_enabled",
+    "auto_accept_files",
+    "max_file_transfer_bytes",
     "theme",
 )
 
@@ -57,6 +60,9 @@ class SettingsStore:
             val = raw[key]
             if key == "theme":
                 if val in ("light", "dark"):
+                    out[key] = val
+            elif key == "max_file_transfer_bytes":
+                if isinstance(val, int) and not isinstance(val, bool) and val >= 1_048_576:
                     out[key] = val
             elif isinstance(val, bool):
                 out[key] = val

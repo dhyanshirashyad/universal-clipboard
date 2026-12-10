@@ -10,12 +10,13 @@ from typing import Callable
 
 
 class ClipboardFormatKind(str, Enum):
-    """Canonical cross-platform representation identifiers synced in V0.3."""
+    """Canonical cross-platform representation identifiers."""
 
     PLAIN_TEXT = "text/plain"
     HTML = "text/html"
     RTF = "application/rtf"
     IMAGE_PNG = "image/png"
+    FILE_DROP = "application/x-uclip-files"
 
 
 class ClipboardReadStatus(str, Enum):
@@ -97,6 +98,22 @@ class ClipboardBundleReadResult:
 
 
 @dataclass(frozen=True, slots=True)
+class ClipboardFileSelection:
+    """Snapshot of filesystem paths (`CF_HDROP`) selected on the OS clipboard."""
+
+    status: ClipboardReadStatus
+    sequence_number: int
+    paths: tuple[str, ...] = ()
+    preferred_drop_effect: int = 1
+    selection_sha256: str = ""
+    detail: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.status == ClipboardReadStatus.OK and len(self.paths) > 0
+
+
+@dataclass(frozen=True, slots=True)
 class ClipboardWriteResult:
     """Result of writing content to the local OS (or virtual) clipboard."""
 
@@ -116,6 +133,7 @@ class AdapterCapabilities:
     verified_in_current_env: bool
     notes: str = ""
     supported_formats: tuple[str, ...] = (ClipboardFormatKind.PLAIN_TEXT.value,)
+    supports_files: bool = False
 
 
 ClipboardChangeCallback = Callable[[int], None]
@@ -178,4 +196,20 @@ class ClipboardAdapter(ABC):
             success=False,
             sequence_number=self.get_sequence_number(),
             detail="Adapter supports plain text only and payload contains no plain text fallback",
+        )
+
+    def read_file_selection(self) -> ClipboardFileSelection:
+        """Inspect clipboard for local file/folder paths (`CF_HDROP`); unsupported by default."""
+        return ClipboardFileSelection(
+            status=ClipboardReadStatus.UNSUPPORTED_FORMAT,
+            sequence_number=self.get_sequence_number(),
+            detail="File selection capture not implemented on this adapter",
+        )
+
+    def write_file_selection(self, paths: tuple[str, ...]) -> ClipboardWriteResult:
+        """Publish staged local file/folder paths (`CF_HDROP`) to clipboard for native paste."""
+        return ClipboardWriteResult(
+            success=False,
+            sequence_number=self.get_sequence_number(),
+            detail="File selection publishing not implemented on this adapter",
         )

@@ -30,6 +30,7 @@ from uclip.clipboard.base import (
     ClipboardAdapter,
     ClipboardBundleReadResult,
     ClipboardChangeCallback,
+    ClipboardFileSelection,
     ClipboardFormatKind,
     ClipboardReadResult,
     ClipboardReadStatus,
@@ -38,6 +39,15 @@ from uclip.clipboard.base import (
 )
 from uclip.clipboard.image_codec import ImageCodecError, dib_to_png, inspect_png, png_to_win32_dibs
 from uclip.clipboard.rich_text import RichTextFormatError, normalize_cf_html, validate_rtf
+from uclip.clipboard.win_files import (
+    DROPEFFECT_COPY,
+    DropFilesError,
+    build_cf_hdrop,
+    build_preferred_drop_effect,
+    compute_file_selection_sha256,
+    parse_cf_hdrop,
+    parse_preferred_drop_effect,
+)
 
 # Win32 constants
 _WM_DESTROY = 0x0002
@@ -133,10 +143,11 @@ class WindowsClipboardAdapter(ClipboardAdapter):
             "CanUploadClipboardDataToCloud"
         )
 
-        # Register rich-text & lossless image formats (V0.3).
+        # Register rich-text, lossless image (V0.3), & file drop effect formats (V0.4).
         self._cf_html = self._user32.RegisterClipboardFormatW("HTML Format")
         self._cf_rtf = self._user32.RegisterClipboardFormatW("Rich Text Format")
         self._cf_png = self._user32.RegisterClipboardFormatW("PNG")
+        self._cf_preferred_drop_effect = self._user32.RegisterClipboardFormatW("Preferred DropEffect")
 
         self._io_lock = threading.Lock()
         self._on_change: ClipboardChangeCallback | None = None
@@ -259,13 +270,15 @@ class WindowsClipboardAdapter(ClipboardAdapter):
             change_detection="event_listener",
             supports_privacy_markers=True,
             verified_in_current_env=True,
-            notes="Native Win32 HWND_MESSAGE + AddClipboardFormatListener (Text, HTML, RTF, PNG/DIBV5/DIB)",
+            notes="Native Win32 HWND_MESSAGE + AddClipboardFormatListener (Text, HTML, RTF, PNG/DIBV5/DIB, CF_HDROP)",
             supported_formats=(
                 ClipboardFormatKind.PLAIN_TEXT.value,
                 ClipboardFormatKind.HTML.value,
                 ClipboardFormatKind.RTF.value,
                 ClipboardFormatKind.IMAGE_PNG.value,
+                ClipboardFormatKind.FILE_DROP.value,
             ),
+            supports_files=True,
         )
 
     def start(self, on_change: ClipboardChangeCallback) -> None:
@@ -495,6 +508,7 @@ class WindowsClipboardAdapter(ClipboardAdapter):
     def _has_any_known_format(self) -> bool:
         for fmt in (
             _CF_UNICODETEXT,
+            _CF_HDROP,
             _CF_DIB,
             _CF_DIBV5,
             self._cf_html,
@@ -719,6 +733,10 @@ class WindowsClipboardAdapter(ClipboardAdapter):
                 detail="No valid representations remained after sanitization",
             )
 
+        return self._write_raw_formats(prepared)
+
+    def _write_raw_formats(self, prepared: list[tuple[int, bytes]]) -> ClipboardWriteResult:
+        """Atomically publish prepared native Win32 `(format_id, bytes)` entries inside EmptyClipboard()."""
         with self._io_lock:
             ephemeral_hwnd: wintypes.HWND | None = None
             owner_hwnd = self._hwnd
@@ -769,76 +787,189 @@ class WindowsClipboardAdapter(ClipboardAdapter):
                 if ephemeral_hwnd:
                     self._user32.DestroyWindow(ephemeral_hwnd)
 
+    def read_file_selection(self, *, retry_transient_empty: bool = True) -> ClipboardFileSelection:
+        """Read `CF_HDROP` path list and `Preferred DropEffect` from the Windows clipboard."""
+        max_empty_attempts = 4 if retry_transient_empty else 1
+        with self._io_lock:
+            for empty_attempt in range(max_empty_attempts):
+                seq = self.get_sequence_number()
+                opened, open_err = self._open_clipboard_with_retry()
+                if not opened:
+                    return ClipboardFileSelection(
+                        status=ClipboardReadStatus.BUSY_LOCKED,
+                        sequence_number=seq,
+                        detail=f"OpenClipboard busy after retries (winerror={open_err})",
+                    )
+                should_retry_empty = False
+                try:
+                    excluded_reason = self._is_sensitive_excluded()
+                    if excluded_reason is not None:
+                        return ClipboardFileSelection(
+                            status=ClipboardReadStatus.SENSITIVE_EXCLUDED,
+                            sequence_number=seq,
+                            detail=excluded_reason,
+                        )
+                    if not self._user32.IsClipboardFormatAvailable(_CF_HDROP):
+                        avail_names, enum_err = self._enumerate_format_names()
+                        if not avail_names and empty_attempt + 1 < max_empty_attempts and (enum_err == 1418 or empty_attempt < 2):
+                            should_retry_empty = True
+                        elif not avail_names:
+                            return ClipboardFileSelection(
+                                status=ClipboardReadStatus.EMPTY,
+                                sequence_number=seq,
+                                detail="Clipboard has no formats",
+                            )
+                        else:
+                            return ClipboardFileSelection(
+                                status=ClipboardReadStatus.UNSUPPORTED_FORMAT,
+                                sequence_number=seq,
+                                detail="CF_HDROP absent",
+                            )
+                    else:
+                        raw_hdrop = self._read_raw_format(_CF_HDROP, 16 * 1024 * 1024)
+                        if raw_hdrop is None:
+                            return ClipboardFileSelection(
+                                status=ClipboardReadStatus.ERROR,
+                                sequence_number=seq,
+                                detail="Failed to read CF_HDROP handle",
+                            )
+                        try:
+                            paths = parse_cf_hdrop(raw_hdrop)
+                        except DropFilesError as exc:
+                            return ClipboardFileSelection(
+                                status=ClipboardReadStatus.ERROR,
+                                sequence_number=seq,
+                                detail=str(exc),
+                            )
+                        if not paths:
+                            return ClipboardFileSelection(
+                                status=ClipboardReadStatus.EMPTY,
+                                sequence_number=seq,
+                                detail="CF_HDROP contained no paths",
+                            )
+                        effect_raw = self._read_raw_format(self._cf_preferred_drop_effect, 16) if self._cf_preferred_drop_effect else None
+                        effect = parse_preferred_drop_effect(effect_raw)
+                        return ClipboardFileSelection(
+                            status=ClipboardReadStatus.OK,
+                            sequence_number=seq,
+                            paths=paths,
+                            preferred_drop_effect=effect,
+                            selection_sha256=compute_file_selection_sha256(paths),
+                        )
+                finally:
+                    self._user32.CloseClipboard()
+                if should_retry_empty:
+                    time.sleep(0.015 * (empty_attempt + 1))
+
+            return ClipboardFileSelection(
+                status=ClipboardReadStatus.EMPTY,
+                sequence_number=self.get_sequence_number(),
+                detail="Clipboard has no formats",
+            )
+
+    def write_file_selection(self, paths: tuple[str, ...]) -> ClipboardWriteResult:
+        """Publish `CF_HDROP` + `DROPEFFECT_COPY` (1) atomically onto Windows clipboard."""
+        try:
+            hdrop_bytes = build_cf_hdrop(paths)
+        except DropFilesError as exc:
+            return ClipboardWriteResult(
+                success=False,
+                sequence_number=self.get_sequence_number(),
+                detail=str(exc),
+            )
+        prepared: list[tuple[int, bytes]] = [(_CF_HDROP, hdrop_bytes)]
+        if self._cf_preferred_drop_effect:
+            prepared.append((self._cf_preferred_drop_effect, build_preferred_drop_effect(DROPEFFECT_COPY)))
+        return self._write_raw_formats(prepared)
+
     def read_text(self) -> ClipboardReadResult:
         with self._io_lock:
-            seq = self.get_sequence_number()
-            opened, open_err = self._open_clipboard_with_retry()
-            if not opened:
-                return ClipboardReadResult(
-                    status=ClipboardReadStatus.BUSY_LOCKED,
-                    sequence_number=seq,
-                    detail=f"OpenClipboard busy after retries (winerror={open_err})",
-                )
-            try:
-                excluded_reason = self._is_sensitive_excluded()
-                if excluded_reason is not None:
+            for attempt in range(4):
+                seq = self.get_sequence_number()
+                opened, open_err = self._open_clipboard_with_retry()
+                if not opened:
                     return ClipboardReadResult(
-                        status=ClipboardReadStatus.SENSITIVE_EXCLUDED,
+                        status=ClipboardReadStatus.BUSY_LOCKED,
                         sequence_number=seq,
-                        detail=excluded_reason,
+                        detail=f"OpenClipboard busy after retries (winerror={open_err})",
                     )
-
-                if not self._user32.IsClipboardFormatAvailable(_CF_UNICODETEXT):
-                    first_fmt = self._user32.EnumClipboardFormats(0)
-                    if first_fmt == 0:
-                        return ClipboardReadResult(
-                            status=ClipboardReadStatus.EMPTY,
-                            sequence_number=seq,
-                            detail="Clipboard has no formats",
-                        )
-                    return ClipboardReadResult(
-                        status=ClipboardReadStatus.UNSUPPORTED_FORMAT,
-                        sequence_number=seq,
-                        detail=f"CF_UNICODETEXT absent (first format={first_fmt})",
-                    )
-
-                handle = self._user32.GetClipboardData(_CF_UNICODETEXT)
-                if not handle:
-                    err = ctypes.get_last_error()
-                    return ClipboardReadResult(
-                        status=ClipboardReadStatus.ERROR,
-                        sequence_number=seq,
-                        detail=f"GetClipboardData failed (winerror={err})",
-                    )
-
-                byte_len = int(self._kernel32.GlobalSize(handle))
-                ptr = self._kernel32.GlobalLock(handle)
-                if not ptr:
-                    err = ctypes.get_last_error()
-                    return ClipboardReadResult(
-                        status=ClipboardReadStatus.ERROR,
-                        sequence_number=seq,
-                        detail=f"GlobalLock failed (winerror={err})",
-                    )
+                should_retry = False
                 try:
-                    raw = ctypes.string_at(ptr, byte_len)
-                finally:
-                    self._kernel32.GlobalUnlock(handle)
+                    excluded_reason = self._is_sensitive_excluded()
+                    if excluded_reason is not None:
+                        return ClipboardReadResult(
+                            status=ClipboardReadStatus.SENSITIVE_EXCLUDED,
+                            sequence_number=seq,
+                            detail=excluded_reason,
+                        )
 
-                # Decode UTF-16LE up to the first NUL code unit (Win32 string contract).
-                if len(raw) % 2 == 1:
-                    raw = raw[:-1]
-                decoded = raw.decode("utf-16-le", errors="replace")
-                nul_idx = decoded.find("\x00")
-                if nul_idx != -1:
-                    decoded = decoded[:nul_idx]
-                return ClipboardReadResult(
-                    status=ClipboardReadStatus.OK,
-                    sequence_number=seq,
-                    text=decoded,
-                )
-            finally:
-                self._user32.CloseClipboard()
+                    if not self._user32.IsClipboardFormatAvailable(_CF_UNICODETEXT):
+                        first_fmt = self._user32.EnumClipboardFormats(0)
+                        if first_fmt == 0:
+                            err = ctypes.get_last_error()
+                            if attempt < 3 and (err == 1418 or attempt < 1):
+                                should_retry = True
+                            else:
+                                return ClipboardReadResult(
+                                    status=ClipboardReadStatus.EMPTY,
+                                    sequence_number=seq,
+                                    detail="Clipboard has no formats",
+                                )
+                        else:
+                            return ClipboardReadResult(
+                                status=ClipboardReadStatus.UNSUPPORTED_FORMAT,
+                                sequence_number=seq,
+                                detail=f"CF_UNICODETEXT absent (first format={first_fmt})",
+                            )
+                    else:
+                        handle = self._user32.GetClipboardData(_CF_UNICODETEXT)
+                        if not handle:
+                            err = ctypes.get_last_error()
+                            if err == 1418 and attempt < 3:
+                                should_retry = True
+                            else:
+                                return ClipboardReadResult(
+                                    status=ClipboardReadStatus.ERROR,
+                                    sequence_number=seq,
+                                    detail=f"GetClipboardData failed (winerror={err})",
+                                )
+                        else:
+                            byte_len = int(self._kernel32.GlobalSize(handle))
+                            ptr = self._kernel32.GlobalLock(handle)
+                            if not ptr:
+                                err = ctypes.get_last_error()
+                                return ClipboardReadResult(
+                                    status=ClipboardReadStatus.ERROR,
+                                    sequence_number=seq,
+                                    detail=f"GlobalLock failed (winerror={err})",
+                                )
+                            try:
+                                raw = ctypes.string_at(ptr, byte_len)
+                            finally:
+                                self._kernel32.GlobalUnlock(handle)
+
+                            # Decode UTF-16LE up to the first NUL code unit (Win32 string contract).
+                            if len(raw) % 2 == 1:
+                                raw = raw[:-1]
+                            decoded = raw.decode("utf-16-le", errors="replace")
+                            nul_idx = decoded.find("\x00")
+                            if nul_idx != -1:
+                                decoded = decoded[:nul_idx]
+                            return ClipboardReadResult(
+                                status=ClipboardReadStatus.OK,
+                                sequence_number=seq,
+                                text=decoded,
+                            )
+                finally:
+                    self._user32.CloseClipboard()
+                if should_retry:
+                    time.sleep(0.015 * (attempt + 1))
+
+            return ClipboardReadResult(
+                status=ClipboardReadStatus.EMPTY,
+                sequence_number=self.get_sequence_number(),
+                detail="Clipboard has no formats",
+            )
 
     def write_text(self, text: str) -> ClipboardWriteResult:
         return self.write_bundle(

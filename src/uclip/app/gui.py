@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import queue
 import sys
 import time
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import messagebox, ttk
 from typing import TYPE_CHECKING
 
 from uclip import __version__
@@ -16,6 +17,7 @@ from uclip.app.network_help_dialog import NetworkHelpDialog
 from uclip.app.pairing_dialog import GuidedPairingDialog
 from uclip.app.settings_dialog import SettingsDialog
 from uclip.app.tray_icon import WindowsSystemTray, build_tray_status_model
+from uclip.files import TransferDirection, TransferProgress, TransferState
 from uclip.network import PeerConnectionState
 
 if TYPE_CHECKING:
@@ -44,6 +46,39 @@ def _format_age(received_monotonic: float) -> str:
         return f"{secs}s ago"
     mins = secs // 60
     return f"{mins}m ago"
+
+
+def _format_bytes(num: int) -> str:
+    if num >= 1_073_741_824:
+        return f"{num / (1024 * 1024 * 1024):.2f} GiB"
+    if num >= 1_048_576:
+        return f"{num / (1024 * 1024):.1f} MiB"
+    if num >= 1024:
+        return f"{num / 1024:.1f} KiB"
+    return f"{num} B"
+
+
+def _format_transfer_detail(tr: TransferProgress) -> str:
+    if tr.state == TransferState.AWAITING_APPROVAL:
+        return f"Waiting your approval · {_format_bytes(tr.total_bytes)}"
+    if tr.state in (TransferState.QUEUED, TransferState.OFFERING):
+        return f"Preparing encrypted transfer · {_format_bytes(tr.total_bytes)}"
+    if tr.state == TransferState.TRANSFERRING:
+        pct = int(tr.fraction * 100)
+        spd = f"{tr.speed_bps / (1024 * 1024):.1f} MB/s" if tr.speed_bps >= 1024 * 1024 else f"{tr.speed_bps / 1024:.0f} KB/s"
+        eta = f" · ~{max(1, int(tr.eta_seconds))}s" if tr.eta_seconds is not None and tr.eta_seconds > 0.5 else ""
+        return f"{pct}% · {_format_bytes(tr.bytes_transferred)} / {_format_bytes(tr.total_bytes)} · {spd}{eta}"
+    if tr.state == TransferState.FINALIZING:
+        return f"Verifying SHA-256 & staging ({_format_bytes(tr.total_bytes)})"
+    if tr.state == TransferState.COMPLETED:
+        if tr.direction == TransferDirection.INCOMING:
+            return f"Ready to paste (Ctrl+V) · {_format_bytes(tr.total_bytes)}"
+        return f"Delivered & verified · {_format_bytes(tr.total_bytes)}"
+    if tr.state == TransferState.CANCELLED:
+        return f"Cancelled ({tr.error or 'stopped'})"
+    if tr.state == TransferState.REJECTED:
+        return f"Declined ({tr.error or 'rejected'})"
+    return f"Failed: {tr.error or 'error'}"
 
 
 def _friendly_inbox_reason(reason: str) -> str:
@@ -81,13 +116,15 @@ class UniversalClipboardGUI:
 
         self.root = tk.Tk()
         self.root.title(f"Universal Clipboard — {controller.config.device_name}")
-        self.root.geometry("650x750")
-        self.root.minsize(560, 560)
+        self.root.geometry("660x830")
+        self.root.minsize(560, 620)
         apply_window_icon(self.root)
 
         self._dev_window: DeveloperModeWindow | None = None
         self._inbox_render_sig: tuple[tuple[str, str, bool], ...] | None = None
         self._devices_render_sig: tuple[tuple[str, bool, bool, bool, bool, bool, str, int], ...] | None = None
+        self._transfers_render_sig: tuple[tuple[str, str], ...] | None = None
+        self._transfer_widgets: dict[str, tuple[tk.Label, ttk.Progressbar | None]] = {}
 
         self._build_ui()
         self.controller.add_ui_listener(self._schedule_refresh)
@@ -416,7 +453,44 @@ class UniversalClipboardGUI:
         self.inbox_container = tk.Frame(inbox_card, bg=p.card_bg)
         self.inbox_container.pack(fill=tk.BOTH, expand=True)
 
-        # 5. Subtle Background / Exit Distinction Bar
+        # 5. File & Folder Transfers Card (V0.4 dedicated streaming queue)
+        ft_card = tk.Frame(
+            outer,
+            bg=p.card_bg,
+            highlightbackground=p.border,
+            highlightthickness=1,
+            padx=14,
+            pady=10,
+        )
+        ft_card.pack(fill=tk.BOTH, expand=True, pady=(10, 0))
+
+        ft_hdr = tk.Frame(ft_card, bg=p.card_bg)
+        ft_hdr.pack(fill=tk.X, pady=(0, 6))
+        tk.Label(ft_hdr, text="File & Folder Transfers", font=FONT_HEADING, fg=p.text, bg=p.card_bg).pack(
+            side=tk.LEFT
+        )
+        make_flat_button(
+            ft_hdr,
+            text="Clear Finished",
+            command=self._clear_finished_transfers,
+            palette=p,
+            font=FONT_SMALL,
+            padx=8,
+            pady=2,
+        ).pack(side=tk.RIGHT)
+        self.lbl_ft_caption = tk.Label(
+            ft_hdr,
+            text="Ready",
+            font=FONT_SMALL,
+            fg=p.muted,
+            bg=p.card_bg,
+        )
+        self.lbl_ft_caption.pack(side=tk.RIGHT, padx=(0, 8))
+
+        self.transfers_container = tk.Frame(ft_card, bg=p.card_bg)
+        self.transfers_container.pack(fill=tk.BOTH, expand=True)
+
+        # 6. Subtle Background / Exit Distinction Bar
         footer_bar = tk.Frame(outer, bg=p.bg)
         footer_bar.pack(fill=tk.X, pady=(10, 0))
         self.lbl_close_hint = tk.Label(
@@ -509,6 +583,7 @@ class UniversalClipboardGUI:
         self._refresh_status_and_security(snap)
         self._refresh_devices(snap)
         self._refresh_inbox(snap)
+        self._refresh_transfers(snap)
         if hasattr(self, "lbl_close_hint"):
             hint = (
                 "Closing window (X) hides to system tray · Sync stays active"
@@ -865,6 +940,164 @@ class UniversalClipboardGUI:
         if not self.controller.apply_inbox_item(event_id):
             messagebox.showerror("Clipboard Busy", "Could not write the item to your OS clipboard.", parent=self.root)
         self.refresh()
+
+    def _clear_finished_transfers(self) -> None:
+        self.controller.clear_finished_file_transfers()
+        self.refresh()
+
+    def _open_staged_folder(self, folder_path: str) -> None:
+        if not folder_path or not os.path.isdir(folder_path):
+            messagebox.showinfo("Folder Unavailable", "Staged transfer folder is no longer on disk.", parent=self.root)
+            return
+        try:
+            if sys.platform == "win32" and hasattr(os, "startfile"):
+                os.startfile(folder_path)
+        except OSError as exc:
+            messagebox.showerror("Cannot Open Folder", str(exc), parent=self.root)
+
+    def _copy_staged_to_clipboard(self, paths: tuple[str, ...]) -> None:
+        ok, detail = self.controller.copy_staged_files_to_clipboard(paths)
+        if not ok:
+            messagebox.showerror("Clipboard Busy", detail or "Could not place staged files on clipboard.", parent=self.root)
+        self.refresh()
+
+    def _refresh_transfers(self, snap: AppStatusSnapshot) -> None:
+        if not hasattr(self, "transfers_container"):
+            return
+        p = self.palette
+        items = snap.file_transfers[:4]
+        active_n = sum(1 for t in snap.file_transfers if not t.is_terminal)
+        if not snap.file_sync_enabled:
+            self.lbl_ft_caption.config(text="File sync off")
+        elif active_n > 0:
+            self.lbl_ft_caption.config(text=f"{active_n} active")
+        else:
+            self.lbl_ft_caption.config(text=f"{len(snap.file_transfers)} recent")
+
+        sig = tuple((tr.transfer_id, tr.state.value) for tr in items)
+        if sig == self._transfers_render_sig:
+            for tr in items:
+                widgets = self._transfer_widgets.get(tr.transfer_id)
+                if widgets is not None:
+                    lbl_det, bar = widgets
+                    lbl_det.config(text=_format_transfer_detail(tr))
+                    if bar is not None:
+                        bar["value"] = int(tr.fraction * 100)
+            return
+
+        self._transfers_render_sig = sig
+        self._transfer_widgets.clear()
+        for child in self.transfers_container.winfo_children():
+            child.destroy()
+
+        if not items:
+            tk.Label(
+                self.transfers_container,
+                text="Copy files or folders in File Explorer (Ctrl+C) to send them directly to connected devices.",
+                font=FONT_SMALL,
+                fg=p.muted,
+                bg=p.card_bg,
+                wraplength=460,
+                justify=tk.LEFT,
+            ).pack(anchor=tk.W, pady=6)
+            return
+
+        for tr in items:
+            row = tk.Frame(
+                self.transfers_container,
+                bg=p.card_alt_bg,
+                highlightbackground=p.border,
+                highlightthickness=1,
+                padx=10,
+                pady=6,
+            )
+            row.pack(fill=tk.X, pady=(0, 5))
+
+            arrow = "↑" if tr.direction == TransferDirection.OUTGOING else "↓"
+            verb = "To" if tr.direction == TransferDirection.OUTGOING else "From"
+            top = tk.Frame(row, bg=p.card_alt_bg)
+            top.pack(fill=tk.X)
+            tk.Label(
+                top,
+                text=f"{arrow} {tr.label} ({verb} {tr.peer_device_name})",
+                font=FONT_BODY_BOLD,
+                fg=p.text,
+                bg=p.card_alt_bg,
+            ).pack(side=tk.LEFT)
+
+            btns = tk.Frame(top, bg=p.card_alt_bg)
+            btns.pack(side=tk.RIGHT)
+            if tr.state == TransferState.AWAITING_APPROVAL:
+                make_flat_button(
+                    btns,
+                    text="Accept",
+                    command=lambda tid=tr.transfer_id: self.controller.accept_file_transfer_sync(tid),
+                    palette=p,
+                    primary=True,
+                    font=FONT_SMALL,
+                    padx=8,
+                    pady=2,
+                ).pack(side=tk.LEFT)
+                make_flat_button(
+                    btns,
+                    text="Decline",
+                    command=lambda tid=tr.transfer_id: self.controller.reject_file_transfer_sync(tid),
+                    palette=p,
+                    danger=True,
+                    font=FONT_SMALL,
+                    padx=8,
+                    pady=2,
+                ).pack(side=tk.LEFT, padx=(4, 0))
+            elif not tr.is_terminal:
+                make_flat_button(
+                    btns,
+                    text="Cancel",
+                    command=lambda tid=tr.transfer_id: self.controller.cancel_file_transfer_sync(tid),
+                    palette=p,
+                    danger=True,
+                    font=FONT_SMALL,
+                    padx=8,
+                    pady=2,
+                ).pack(side=tk.LEFT)
+            elif tr.state == TransferState.COMPLETED and tr.direction == TransferDirection.INCOMING:
+                if tr.staged_paths:
+                    make_flat_button(
+                        btns,
+                        text="Copy to Clipboard",
+                        command=lambda ps=tr.staged_paths: self._copy_staged_to_clipboard(ps),
+                        palette=p,
+                        primary=True,
+                        font=FONT_SMALL,
+                        padx=8,
+                        pady=2,
+                    ).pack(side=tk.LEFT)
+                if tr.stage_dir:
+                    make_flat_button(
+                        btns,
+                        text="Open Folder",
+                        command=lambda fd=tr.stage_dir: self._open_staged_folder(fd),
+                        palette=p,
+                        font=FONT_SMALL,
+                        padx=8,
+                        pady=2,
+                    ).pack(side=tk.LEFT, padx=(4, 0))
+
+            det_fg = p.danger if tr.state == TransferState.FAILED else (p.success if tr.state == TransferState.COMPLETED else p.muted)
+            lbl_det = tk.Label(
+                row,
+                text=_format_transfer_detail(tr),
+                font=FONT_SMALL,
+                fg=det_fg,
+                bg=p.card_alt_bg,
+            )
+            lbl_det.pack(anchor=tk.W, pady=(2, 0))
+
+            bar: ttk.Progressbar | None = None
+            if not tr.is_terminal:
+                bar = ttk.Progressbar(row, orient=tk.HORIZONTAL, mode="determinate", maximum=100)
+                bar["value"] = int(tr.fraction * 100)
+                bar.pack(fill=tk.X, pady=(4, 0))
+            self._transfer_widgets[tr.transfer_id] = (lbl_det, bar)
 
     def exit_application(self) -> None:
         self._on_close()

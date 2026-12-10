@@ -8,6 +8,8 @@ from uclip.clipboard.base import (
     AdapterCapabilities,
     ClipboardAdapter,
     ClipboardBundleReadResult,
+    ClipboardChangeCallback,
+    ClipboardFileSelection,
     ClipboardFormatKind,
     ClipboardReadResult,
     ClipboardReadStatus,

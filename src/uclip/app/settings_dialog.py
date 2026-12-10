@@ -59,6 +59,12 @@ class SettingsDialog:
         self.var_hide_tray = tk.BooleanVar(master=self.win, value=snap.hide_to_tray_on_close)
         self.var_start_boot = tk.BooleanVar(master=self.win, value=snap.start_on_boot)
         self.var_notifications = tk.BooleanVar(master=self.win, value=snap.notifications_enabled)
+        self.var_file_sync = tk.BooleanVar(master=self.win, value=snap.file_sync_enabled)
+        self.var_auto_files = tk.BooleanVar(master=self.win, value=snap.auto_accept_files)
+        self.var_max_file_mb = tk.StringVar(
+            master=self.win,
+            value=str(max(1, snap.max_file_transfer_bytes // (1024 * 1024))),
+        )
         self.var_theme = tk.StringVar(master=self.win, value=palette.name)
 
         self._build()
@@ -157,7 +163,54 @@ class SettingsDialog:
             pady=8,
         ).pack(fill=tk.X, pady=(6, 0))
 
-        # Section 3: Background, System Tray & Startup (V0.2.3)
+        # Section 3: File & Folder Transfers (V0.4)
+        file_card = self._make_card(wrap, "File & Folder Transfers")
+        self._add_toggle(
+            file_card,
+            "Enable file & folder clipboard transfers",
+            "Streams copied File Explorer selections directly across connected devices cleanly over TLS 1.3 + AEAD.",
+            self.var_file_sync,
+        )
+        self._add_toggle(
+            file_card,
+            "Automatically accept incoming files",
+            "When off, incoming file offers pause until you click Accept in the main window.",
+            self.var_auto_files,
+        )
+        f_lim = tk.Frame(file_card, bg=p.card_bg)
+        f_lim.pack(fill=tk.X, pady=(4, 0))
+        tk.Label(f_lim, text="Max transfer limit (MiB):", font=FONT_SMALL, fg=p.text, bg=p.card_bg).pack(side=tk.LEFT)
+        tk.Entry(
+            f_lim,
+            textvariable=self.var_max_file_mb,
+            width=7,
+            font=FONT_SMALL,
+            bg=p.input_bg,
+            fg=p.text,
+            relief=tk.FLAT,
+            highlightbackground=p.border,
+            highlightthickness=1,
+        ).pack(side=tk.LEFT, padx=(6, 6))
+        make_flat_button(
+            f_lim,
+            text="Apply Limit",
+            command=self._save_file_limit,
+            palette=p,
+            font=FONT_SMALL,
+            padx=8,
+            pady=2,
+        ).pack(side=tk.LEFT)
+        make_flat_button(
+            f_lim,
+            text="Clear Staged Files",
+            command=self._clear_staging,
+            palette=p,
+            font=FONT_SMALL,
+            padx=8,
+            pady=2,
+        ).pack(side=tk.RIGHT)
+
+        # Section 4: Background, System Tray & Startup (V0.2.3)
         tray_card = self._make_card(wrap, "System Tray, Startup & Notifications")
         self._add_toggle(
             tray_card,
@@ -257,10 +310,31 @@ class SettingsDialog:
                 hide_to_tray_on_close=self.var_hide_tray.get(),
                 start_on_boot=want_boot,
                 notifications_enabled=self.var_notifications.get(),
+                file_sync_enabled=self.var_file_sync.get(),
+                auto_accept_files=self.var_auto_files.get(),
             )
         except StartupError as exc:
             self.var_start_boot.set(self.controller.config.start_on_boot)
             messagebox.showerror("Startup Setting Error", str(exc), parent=self.win)
+        if self.on_changed is not None:
+            self.on_changed()
+
+    def _save_file_limit(self) -> None:
+        try:
+            mb = int(self.var_max_file_mb.get().strip())
+            if mb < 1 or mb > 16384:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Invalid Limit", "Enter a whole number between 1 and 16384 MiB.", parent=self.win)
+            self.var_max_file_mb.set(str(max(1, self.controller.config.max_file_transfer_bytes // (1024 * 1024))))
+            return
+        self.controller.set_sync_flags(max_file_transfer_bytes=mb * 1024 * 1024)
+        if self.on_changed is not None:
+            self.on_changed()
+
+    def _clear_staging(self) -> None:
+        removed = self.controller.clear_file_staging()
+        messagebox.showinfo("Staging Cleared", f"Removed {removed} staged transfer folder(s).", parent=self.win)
         if self.on_changed is not None:
             self.on_changed()
 

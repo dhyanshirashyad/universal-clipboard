@@ -1,6 +1,6 @@
 # Universal Clipboard — Persistent Master Feature Backlog
 
-**Last Updated:** 2026-12-09 (V0.3.1 Release Baseline)  
+**Last Updated:** 2026-12-09 (V0.4.0 Release Baseline)  
 **Product Vision:** A lightweight, zero-trust, encrypted, local-first flagship clipboard management and device continuity platform—starting with rock-solid Windows reliability before expanding cleanly across desktop and mobile operating systems.
 
 > **Governance Rule:** No planned feature is silently abandoned. Technically challenging features (including rich formatting, mobile OS background constraints, and resumable transfers) remain tracked here with explicit research notes, OS boundaries, and acceptance criteria.
@@ -8,7 +8,7 @@
 ---
 
 ## Status Legend
-- **Implemented (V0.1 – V0.3.1)**: Built and verified in automated/local tests (or physically validated as noted).
+- **Implemented (V0.1 – V0.4.0)**: Built and verified in automated/local tests (or physically validated as noted).
 - **Planned**: Scheduled for a dedicated upcoming development phase.
 - **Requires Research / OS Constraint**: Feasible only within explicit operating-system security boundaries or needing deeper protocol/API investigation.
 
@@ -41,8 +41,8 @@
 | **Rich Content & Files** | Rich Text synchronization (`HTML Format`, `RTF`, fonts, colors, tables, links) | V0.3 | Format sanitizer & `LoopGuard` | **Implemented (V0.3)** | Strips scripts/events cleanly, rebuilds 10-digit UTF-8 offsets, validates RTF brace balance; real Office/Docs manual matrix pending | Formatted paste & plain fallback verified cleanly |
 | **Rich Content & Files** | Image & Screenshot synchronization (`PNG`, `CF_DIBV5`, `CF_DIB` lossless codec) | V0.3 | Stdlib PNG<->DIB codec, 256 KiB AEAD chunking | **Implemented (V0.3)** | Preserves RGBA alpha cleanly and emits Paint-compatible `CF_DIB` alongside `PNG`/`CF_DIBV5` up to 16 MiB | Lossless pixel/alpha round-trip & chunked sync pass |
 | **Rich Content & Files** | Application-specific clipboard formats (custom MIME / registered format opt-in) | V0.6 | Format allowlist negotiation | **Requires Research** | Binary proprietary formats may embed OLE/file handles invalid across machines | Explicit opt-in safe format passthrough |
-| **Rich Content & Files** | File & folder transfer (`CF_HDROP` + virtual/staged copy) | V0.6 | Chunked streaming transport | **Planned / Requires Research** | Receiving OS cannot dereference remote drive paths; must stage locally with size quota | Drag/Ctrl+C file on A, Ctrl+V pastes downloaded file on B |
-| **Rich Content & Files** | Resumable large-file & multi-GB chunked transfers | V0.6 | BLAKE3/SHA-256 chunk hashes | **Planned** | Must survive Wi-Fi drops & wake cycles without duplicating temp disk usage | Interrupted 1 GB transfer resumes from last verified chunk |
+| **Rich Content & Files** | File & folder transfer (`CF_HDROP` + encrypted staged streaming) | V0.4.0 | `uclip.files` + `win_files` + `ActivePeerSession` priority queues | **Implemented (V0.4.0)** | Eagerly stages verified files locally in `ready/<id>/` with symlink/traversal guards & `DROPEFFECT_COPY=1`; physical Explorer two-laptop Ctrl+C/V pending user validation | Explorer `Ctrl+C` -> `Ctrl+V` across files, multi-files, nested/empty folders, Unicode & >16 MiB files |
+| **Rich Content & Files** | Resumable large-file & multi-GB chunked transfers | V1.3 | Chunk bitmaps / offset checkpoints | **Planned** | Must survive Wi-Fi drops & wake cycles without duplicating temp disk usage | Interrupted 1 GB transfer resumes from last verified chunk |
 | **Multi-Device & Workflows** | N-device mesh / star-safe multi-device sync | V0.4–V0.5 | V0.2.2 non-forwarding invariant | **Planned (Foundation Ready)** | Needs configurable target routing without broadcast storms | Seamless sync across 3+ paired devices with zero loops |
 | **Multi-Device & Workflows** | Device groups & selective sharing profiles (Work vs Personal) | V0.5 | Group ACLs in TrustStore | **Planned** | Must enforce group boundaries cryptographically per session | Restrict "Work Laptop" group away from "Personal Tablet" |
 | **History & Productivity** | Searchable encrypted local clipboard history (opt-in) | V0.4 | SQLite / encrypted DPAPI store | **Planned** | Disabled by default for zero-retention privacy unless opted in | Sub-50ms search over encrypted local snippets |

@@ -50,6 +50,15 @@ class AppConfig:
     chunk_size_bytes: int = 262_144  # 256 KiB slice size when chunking large images/rich payloads
     max_pending_reassembly_bytes: int = 33_554_432  # 32 MiB incomplete chunk staging cap per session
     enable_compression: bool = True  # Lossless zlib compression on text/HTML/RTF representations
+    # V0.4 Dedicated streaming file & folder transfer limits
+    file_sync_enabled: bool = True
+    auto_accept_files: bool = True
+    max_file_transfer_bytes: int = 536_870_912  # 512 MiB default cap per transfer
+    max_auto_accept_file_bytes: int = 536_870_912
+    max_files_per_transfer: int = 10_000
+    max_staging_storage_bytes: int = 1_073_741_824  # 1 GiB completed staging cap
+    file_chunk_bytes: int = 131_072  # 128 KiB streaming file chunk
+    file_disk_reserve_bytes: int = 67_108_864  # 64 MiB free headroom required
     max_handshake_frame_bytes: int = 16_384  # 16 KiB strict ceiling before authentication
     max_concurrent_inbound_connections: int = 32
     auth_failure_limit_per_ip: int = 12
@@ -103,3 +112,7 @@ class AppConfig:
             raise ValueError("default_ttl_seconds must be at least 5 seconds")
         if self.pairing_max_attempts < 1:
             raise ValueError("pairing_max_attempts must be at least 1")
+        if self.file_chunk_bytes < 4096 or self.file_chunk_bytes > 524_288:
+            raise ValueError("file_chunk_bytes must be between 4096 and 524288")
+        if self.max_file_transfer_bytes <= 0 or self.max_files_per_transfer <= 0:
+            raise ValueError("file transfer limits must be positive")

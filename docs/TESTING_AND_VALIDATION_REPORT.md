@@ -234,3 +234,37 @@ This report records actual test executions observed on **Windows 11 (`win32`, Py
 - **Expected Result**: Active session terminates immediately, `TransportAuthError` rejects subsequent reconnects, and `trust_store.list_peers()` remains empty on restart.
 - **Actual Result**: Passed (`4 passed in 11.81s`).
 - **Status**: **PASS (GUI + DPAPI Persistence) / PENDING (Physical Two-Laptop Retest)**
+
+### TC-29: v0.4.0 File Path Sanitization, Symlink/Junction Blocking, Collision Naming, Manifest Commitment & Disk Reserve (`test_file_transfers_v040.py`)
+- **Objective**: Verify all filesystem security guards before any remote file or manifest reaches staging.
+- **Procedure**: Execute `test_file_security_paths_symlinks_collisions_manifests_and_disk_space`, probing `..`, `/etc/passwd`, backslashes, `C:\...`, `\\server\share`, Windows reserved names (`CON`, `NUL`, `LPT1`), control characters, OS symlinks/Win32 junctions (`mklink /J`), tampered `manifest_sha256` commitments, collision-safe `report (1).txt` / `report (2).txt`, and impossible disk space requests (`10^18 B`).
+- **Expected Result**: Every unsafe path/symlink/manifest raises `FileSecurityError`, insufficient disk raises `TransferLimitError`, and collision resolution preserves originals untouched.
+- **Actual Result**: Passed cleanly.
+- **Status**: **PASS**
+
+### TC-30: v0.4.0 Win32 `CF_HDROP` / `Preferred DropEffect` & Native Windows 11 Round-Trip (`test_file_transfers_v040.py`)
+- **Objective**: Verify `DROPFILES` binary encoding/decoding, malformed header bounds, and live Win32 `WindowsClipboardAdapter.write_file_selection` / `read_file_selection` with Unicode filenames and `DROPEFFECT_COPY = 1`.
+- **Procedure**: Run `test_cf_hdrop_binary_and_live_win32_file_clipboard_roundtrip` on the Windows 11 host clipboard (`finally:` restores prior clipboard contents).
+- **Expected Result**: Exact Unicode path tuples round-trip via Win32 `CF_HDROP` with `DROPEFFECT_COPY`, malformed buffers raise `DropFilesError`, and source items remain intact.
+- **Actual Result**: Passed on real Windows 11 Win32 clipboard. Live cross-PC File Explorer `Ctrl+C`/`Ctrl+V` remains **PENDING USER VALIDATION**.
+- **Status**: **PASS (Native Win32 APIs) / PENDING (Physical Explorer Two-Laptop Test)**
+
+### TC-31: v0.4.0 Encrypted File/Folder Streaming, Priority Text Preemption, Manual Approval, Failure Aborts & Offline No-Replay (`test_file_transfers_v040.py`)
+- **Objective**: Validate end-to-end TLS 1.3 + ChaCha20-Poly1305 file transfers across single/multiple files, nested & empty folders, zero-byte & Unicode files, `20 MiB` large file (> 16 MiB clipboard limit) with `tracemalloc` bounded RAM (`< 14 MiB`), simultaneous bidirectional streams + mid-stream text preemption, `DROPEFFECT_MOVE` source preservation, manual Accept/Reject, SHA-256 mismatch abort + `.incomplete` cleanup, mid-stream source mutation abort, cancellation, peer trust revocation, offline `CF_HDROP` no-replay, startup orphan cleanup, GUI File Transfers card, `SettingsDialog` persistence, and packaged `UniversalClipboard.exe` streaming to real Win32 `CF_HDROP`.
+- **Procedure**: Run `test_file_transfers_v040.py` + full regression suite across all prior modules (`pytest tests -v -s -rs`).
+- **Expected Result**: Byte-identical SHA-256 staged copies, bounded streaming memory, immediate preemption of ordinary text, fail-closed integrity/trust aborts, and clean packaged `.exe` execution.
+- **Actual Result**: **`57 passed in 124.86s`** across the full V0.1–V0.4.0 automated suite, including all 9 tests in `tests/test_file_transfers_v040.py` (`test_packaged_executable_file_transfer` verified real `UniversalClipboard.exe` `v0.4.0.0` streaming a Unicode + nested + empty folder and publishing to native Win32 `CF_HDROP`). Two-laptop physical Wi-Fi Explorer `Ctrl+C`/`Ctrl+V` tests remain **PENDING USER VALIDATION**.
+- **Status**: **PASS (Loopback + Win32 + Packaged EXE) / PENDING (Physical Two-Laptop Wi-Fi)**
+
+### TC-32: v0.4.0 Loopback File Streaming Throughput, Memory Ceiling & Text Preemption Benchmarks (`bench_v040.py`)
+- **Objective**: Measure real initiation latency, throughput (`MB/s`), WorkingSet/Private memory delta (`GetProcessMemoryInfo`), CPU utilization, SHA-256 / AEAD primitive baselines, and mid-stream plain-text preemption RTT on loopback Windows 11.
+- **Procedure**: Stream 200 small 4 KiB files (`800 KiB`), a 28-level deep nested folder, a `16 MiB` file with mid-stream text copy, a `64 MiB` file, and a `256 MiB` file between two loopback `ApplicationController` TLS 1.3 nodes (`file_chunk_bytes = 131_072`, idle baseline `WorkingSet = 48.01 MiB`, `Private = 28.12 MiB`).
+- **Expected Result**: Memory delta remains `O(chunk)` (`<< file size`), SHA-256 adds minimal CPU cost, and plain-text copies preempt active multi-MB streams cleanly.
+- **Actual Result** *(Loopback Measurements Only — physical Wi-Fi throughput depends on router/NIC speed)*:
+  - **256 MiB single file**: `26.69 s` (`9.59 MB/s`), init `266.20 ms`, peak memory delta **`+3.77 MiB` WorkingSet / `+3.76 MiB` Private** (`98.9%` of 1 core on loopback hosting both TLS endpoints).
+  - **64 MiB single file**: `7.09 s` (`9.03 MB/s`), init `96.18 ms`, peak memory delta **`+3.40 MiB` WS / `+4.77 MiB` Private**.
+  - **16 MiB single file + concurrent text copy**: `1.96 s` (`8.17 MB/s`), init `51.90 ms`, peak memory delta **`+3.88 MiB` WS / `+3.79 MiB` Private**, **mid-stream text preemption RTT = `135.57 ms`**.
+  - **200 small files × 4 KiB (`800 KiB`, 5 folders)**: `2.17 s` (`0.36 MB/s`), init `1598.75 ms` (per-file walk/SHA-256 + atomic `.part`/`os.replace` NTFS overhead), `+1.38 MiB` WS, `30.9%` CPU.
+  - **28-level nested folder + empty folder**: `0.43 s`, init `267.37 ms`, `+0.29 MiB` WS.
+  - **Primitive Baselines**: `SHA-256` = **`1688.97 MB/s`** (`0.038 s` for 64 MiB); `ChaCha20-Poly1305 + base64 JSON` = **`87.55 MB/s`** (`0.183 s` for 16 MiB).
+- **Status**: **PASS (Single-Host Loopback Benchmarks) / PENDING (Two-Laptop LAN Wi-Fi Measurements)**

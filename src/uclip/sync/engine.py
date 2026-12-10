@@ -16,6 +16,7 @@ from uclip.clipboard.base import (
     ClipboardReadStatus,
     ClipboardRepresentation,
 )
+from uclip.clipboard.win_files import compute_file_selection_sha256
 from uclip.config import AppConfig
 from uclip.logging_setup import summarize_event_redacted, summarize_text_redacted
 from uclip.sync.loop_guard import LoopGuard
@@ -85,6 +86,7 @@ class SyncEngine:
 
         self._has_eligible_peers: Callable[[], bool] | None = has_eligible_peers
         self._on_outgoing_event: Callable[[ClipboardEvent], None] | None = None
+        self._on_local_file_selection: Callable[[tuple[str, ...]], None] | None = None
         self._on_state_change: Callable[[], None] | None = None
 
     def set_has_eligible_peers_callback(self, callback: Callable[[], bool] | None) -> None:
@@ -97,11 +99,28 @@ class SyncEngine:
         except Exception:
             bundle = None
         seq = self.clipboard.get_sequence_number()
+        file_sha: str | None = None
+        file_seq = seq
+        if (
+            (bundle is None or not bundle.ok)
+            and self.clipboard.capabilities().supports_files
+            and (bundle is None or "CF_HDROP" in bundle.available_format_names)
+        ):
+            try:
+                fsel = self.clipboard.read_file_selection()
+                if fsel.ok and fsel.selection_sha256:
+                    file_sha = fsel.selection_sha256
+                    file_seq = max(seq, fsel.sequence_number)
+            except Exception:
+                pass
         now = time.monotonic()
         with self._lock:
             if bundle is not None and bundle.ok and bundle.bundle_sha256:
                 self._baseline_seq = max(seq, bundle.sequence_number)
                 self._baseline_sha256 = bundle.bundle_sha256
+            elif file_sha is not None:
+                self._baseline_seq = file_seq
+                self._baseline_sha256 = file_sha
             else:
                 self._baseline_seq = seq
             self._baseline_set_monotonic = now
@@ -110,9 +129,11 @@ class SyncEngine:
         self,
         *,
         on_outgoing_event: Callable[[ClipboardEvent], None] | None = None,
+        on_local_file_selection: Callable[[tuple[str, ...]], None] | None = None,
         on_state_change: Callable[[], None] | None = None,
     ) -> None:
         self._on_outgoing_event = on_outgoing_event
+        self._on_local_file_selection = on_local_file_selection
         self._on_state_change = on_state_change
 
     def _notify_state_change(self) -> None:
@@ -184,6 +205,12 @@ class SyncEngine:
             return None
 
         if not bundle.ok or not bundle.representations:
+            if (
+                bundle.status == ClipboardReadStatus.UNSUPPORTED_FORMAT
+                and "CF_HDROP" in bundle.available_format_names
+                and self.clipboard.capabilities().supports_files
+            ):
+                return self._handle_local_file_drop(observed_seq=observed_seq, bypass_offline_gate=bypass_offline_gate)
             self.logger.debug(
                 "Stage 2 Retrieve: skipped clipboard (%s: %s)",
                 bundle.status.value,
@@ -664,4 +691,90 @@ class SyncEngine:
             detail = res.detail
         finally:
             self.loop_guard.finish_own_write(seq_after, content_sha256, success=success)
+        return success, detail
+
+    def _handle_local_file_drop(
+        self,
+        *,
+        observed_seq: int | None = None,
+        bypass_offline_gate: bool = False,
+    ) -> None:
+        fsel = self.clipboard.read_file_selection()
+        if fsel.status == ClipboardReadStatus.SENSITIVE_EXCLUDED:
+            with self._lock:
+                self.stats.suppressed_sensitive_os += 1
+            return None
+        if not fsel.ok or not fsel.paths:
+            return None
+
+        seq = fsel.sequence_number if observed_seq is None else observed_seq
+        sel_sha = fsel.selection_sha256 or compute_file_selection_sha256(fsel.paths)
+
+        if self.loop_guard.is_own_write_echo(seq, sel_sha):
+            with self._lock:
+                self.stats.suppressed_echoes += 1
+            return None
+
+        if self.loop_guard.should_suppress_duplicate_capture(sel_sha):
+            with self._lock:
+                self.stats.suppressed_duplicates += 1
+            return None
+
+        if not self.config.sync_enabled or not self.config.send_enabled or not self.config.file_sync_enabled:
+            with self._lock:
+                self.stats.suppressed_policy += 1
+                self._baseline_seq = seq
+                self._baseline_sha256 = sel_sha
+                self._baseline_set_monotonic = time.monotonic()
+            return None
+
+        with self._lock:
+            now_mono = time.monotonic()
+            if (
+                self._baseline_sha256 is not None
+                and self._baseline_sha256 == sel_sha
+                and (
+                    (self._baseline_seq is not None and seq <= self._baseline_seq)
+                    or (now_mono - self._baseline_set_monotonic) < 1.5
+                )
+            ):
+                self.stats.suppressed_policy += 1
+                return None
+
+        offline_now = self._has_eligible_peers is not None and not self._has_eligible_peers()
+        if offline_now and not bypass_offline_gate:
+            with self._lock:
+                self._baseline_seq = seq
+                self._baseline_sha256 = sel_sha
+                self._baseline_set_monotonic = time.monotonic()
+                self.stats.suppressed_policy += 1
+            return None
+
+        with self._lock:
+            self._baseline_seq = None
+            self._baseline_sha256 = None
+            self._lamport_clock += 1
+
+        if self._on_local_file_selection is not None:
+            self._on_local_file_selection(fsel.paths)
+        return None
+
+    def apply_staged_files_to_clipboard(self, paths: tuple[str, ...]) -> tuple[bool, str]:
+        """Publish staged file/folder paths (`CF_HDROP` + `DROPEFFECT_COPY`) cleanly with LoopGuard."""
+        if not paths:
+            return False, "No paths provided"
+        sel_sha = compute_file_selection_sha256(paths)
+        self.loop_guard.begin_own_write(sel_sha)
+        seq_after: int | None = None
+        success = False
+        detail = ""
+        try:
+            res = self.clipboard.write_file_selection(paths)
+            success = res.success
+            seq_after = res.sequence_number
+            detail = res.detail
+        finally:
+            self.loop_guard.finish_own_write(seq_after, sel_sha, success=success)
+        if success:
+            self._notify_state_change()
         return success, detail
