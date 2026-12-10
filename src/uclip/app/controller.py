@@ -140,6 +140,9 @@ class ApplicationController:
             local_is_simulated=local_is_sim,
             local_platform_family=caps.platform_family,
         )
+        self.sync_engine.set_has_eligible_peers_callback(
+            lambda: self.transport.eligible_connected_peer_count() > 0
+        )
         self.discovery = MdnsDiscoveryService(
             device_id=self.identity.device_id,
             device_name=config.device_name,
@@ -153,6 +156,8 @@ class ApplicationController:
         self._bg_thread: threading.Thread | None = None
         self._network_watch_task: asyncio.Task[None] | None = None
         self._wake_recovery_task: asyncio.Task[None] | None = None
+        self._clipboard_settle_handle: asyncio.TimerHandle | None = None
+        self._pending_clipboard_seq: int | None = None
         self._cached_lan_ips: list[str] = self._compute_lan_ipv4_list()
         self._ui_callbacks: list[Callable[[], None]] = []
         self._notification_cb: Callable[[str, str, str], None] | None = None
@@ -479,7 +484,29 @@ class ApplicationController:
         loop = self._loop
         if loop is None or not loop.is_running():
             return
-        loop.call_soon_threadsafe(self.sync_engine.handle_local_change, seq)
+        if self.clipboard.capabilities().platform_family == "windows":
+            loop.call_soon_threadsafe(self._schedule_settled_clipboard_capture, seq)
+        else:
+            loop.call_soon_threadsafe(self.sync_engine.handle_local_change, seq)
+
+    def _schedule_settled_clipboard_capture(self, seq: int) -> None:
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return
+        self._pending_clipboard_seq = seq
+        if self._clipboard_settle_handle is not None:
+            self._clipboard_settle_handle.cancel()
+        self._clipboard_settle_handle = loop.call_later(
+            0.025,
+            self._flush_settled_clipboard_capture,
+        )
+
+    def _flush_settled_clipboard_capture(self) -> None:
+        self._clipboard_settle_handle = None
+        seq = self._pending_clipboard_seq
+        self._pending_clipboard_seq = None
+        if self._started:
+            self.sync_engine.handle_local_change(seq)
 
     async def start_async(self) -> int:
         if self._started:
@@ -489,6 +516,7 @@ class ApplicationController:
             on_outgoing_event=self._on_outgoing_event,
             on_state_change=self._notify_ui,
         )
+        self.sync_engine.establish_clipboard_baseline()
         port = await self.transport.start()
         self.clipboard.start(self._on_clipboard_changed)
         if sys.platform == "win32" and self.clipboard.capabilities().platform_family == "windows":
@@ -508,6 +536,10 @@ class ApplicationController:
         if not self._started:
             return
         self._started = False
+        if self._clipboard_settle_handle is not None:
+            self._clipboard_settle_handle.cancel()
+            self._clipboard_settle_handle = None
+        self._pending_clipboard_seq = None
         if self._wake_recovery_task is not None:
             self._wake_recovery_task.cancel()
             try:
@@ -552,6 +584,8 @@ class ApplicationController:
 
                 if woke_from_sleep or ips_changed:
                     last_ips = cur_ips
+                    self.transport.purge_all_outbound_queues()
+                    self.sync_engine.establish_clipboard_baseline()
                     self.logger.info(
                         "Network/power change detected (wake=%s, ip_changed=%s); refreshing discovery and peer connections",
                         woke_from_sleep,
@@ -591,6 +625,8 @@ class ApplicationController:
 
     def start_in_background_thread(self) -> int:
         """Start the asyncio loop in a dedicated daemon thread (ideal for Tkinter GUI)."""
+        if self._bg_thread is not None and self._bg_thread.is_alive():
+            return self.transport.bound_port
         ready = threading.Event()
         result: dict[str, object] = {}
 
@@ -714,10 +750,16 @@ class ApplicationController:
         notifications_enabled: bool | None = None,
     ) -> None:
         if sync_enabled is not None:
+            was_sync_enabled = self.config.sync_enabled
             self.config.sync_enabled = sync_enabled
             self.transport.set_sync_paused(not sync_enabled)
+            if not was_sync_enabled and sync_enabled:
+                self.sync_engine.establish_clipboard_baseline()
         if send_enabled is not None:
+            was_send_enabled = self.config.send_enabled
             self.config.send_enabled = send_enabled
+            if not was_send_enabled and send_enabled:
+                self.sync_engine.establish_clipboard_baseline()
         if receive_enabled is not None:
             self.config.receive_enabled = receive_enabled
         if auto_apply_remote is not None:
@@ -745,11 +787,10 @@ class ApplicationController:
         self._notify_ui()
 
     def send_synthetic_text(self, text: str) -> None:
-        if isinstance(self.clipboard, VirtualClipboardAdapter):
-            self.clipboard.set_local_text(text)
+        if self._loop is not None and self._loop.is_running():
+            self._loop.call_soon_threadsafe(self.sync_engine.emit_manual_text, text)
         else:
-            if self._loop is not None and self._loop.is_running():
-                self._loop.call_soon_threadsafe(self.sync_engine.emit_manual_text, text)
+            self.sync_engine.emit_manual_text(text)
 
     def apply_inbox_item(self, event_id: str) -> bool:
         return self.sync_engine.apply_inbox_item(event_id)

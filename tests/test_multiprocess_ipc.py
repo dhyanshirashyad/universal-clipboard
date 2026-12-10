@@ -198,7 +198,8 @@ def test_windows_win32_clipboard_adapter_live(tmp_path):
         k32 = adapter._kernel32
         assert adapter._hwnd is not None
         for fmt in (adapter._cf_exclude_monitor, adapter._cf_can_upload_cloud):
-            assert u32.OpenClipboard(adapter._hwnd)
+            opened, open_err = adapter._open_clipboard_with_retry(adapter._hwnd)
+            assert opened, f"OpenClipboard failed (winerror={open_err})"
             try:
                 u32.EmptyClipboard()
                 txt_bytes = "sensitive-test".encode("utf-16-le") + b"\x00\x00"

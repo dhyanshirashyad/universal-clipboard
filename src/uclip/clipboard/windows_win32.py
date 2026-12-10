@@ -222,6 +222,9 @@ class WindowsClipboardAdapter(ClipboardAdapter):
         u32.EnumClipboardFormats.argtypes = [wintypes.UINT]
         u32.EnumClipboardFormats.restype = wintypes.UINT
 
+        u32.CountClipboardFormats.argtypes = []
+        u32.CountClipboardFormats.restype = ctypes.c_int
+
         u32.GetClipboardFormatNameW.argtypes = [wintypes.UINT, wintypes.LPWSTR, ctypes.c_int]
         u32.GetClipboardFormatNameW.restype = ctypes.c_int
 
@@ -474,9 +477,11 @@ class WindowsClipboardAdapter(ClipboardAdapter):
         finally:
             self._kernel32.GlobalUnlock(handle)
 
-    def _enumerate_format_names(self) -> tuple[str, ...]:
+    def _enumerate_format_names(self) -> tuple[tuple[str, ...], int]:
         names: list[str] = []
+        ctypes.set_last_error(0)
         fmt = self._user32.EnumClipboardFormats(0)
+        first_err = ctypes.get_last_error() if fmt == 0 else 0
         buf = ctypes.create_unicode_buffer(128)
         while fmt != 0 and len(names) < 64:
             if fmt in _STD_FORMAT_NAMES:
@@ -485,124 +490,168 @@ class WindowsClipboardAdapter(ClipboardAdapter):
                 n = self._user32.GetClipboardFormatNameW(fmt, buf, 128)
                 names.append(buf.value if n > 0 else f"Format({fmt})")
             fmt = self._user32.EnumClipboardFormats(fmt)
-        return tuple(names)
+        return tuple(names), first_err
 
-    def read_bundle(self, *, max_payload_bytes: int = 16_777_216) -> ClipboardBundleReadResult:
-        """Capture plain text, CF_HTML, RTF, and lossless PNG/DIB representations cleanly."""
+    def _has_any_known_format(self) -> bool:
+        for fmt in (
+            _CF_UNICODETEXT,
+            _CF_DIB,
+            _CF_DIBV5,
+            self._cf_html,
+            self._cf_rtf,
+            self._cf_png,
+        ):
+            if fmt and self._user32.IsClipboardFormatAvailable(fmt):
+                return True
+        return False
+
+    def read_bundle(
+        self,
+        *,
+        max_payload_bytes: int = 16_777_216,
+        retry_transient_empty: bool = True,
+    ) -> ClipboardBundleReadResult:
+        """Capture plain text, CF_HTML, RTF, and lossless PNG/DIB representations cleanly.
+
+        Handles the Windows 10/11 `EmptyClipboard()` -> `SetClipboardData()` transition
+        where `WM_CLIPBOARDUPDATE` can arrive milliseconds before formats become visible
+        to `EnumClipboardFormats(0)` (including transient `ERROR_CLIPBOARD_NOT_OPEN=1418`).
+        """
+        max_empty_attempts = 4 if retry_transient_empty else 1
         with self._io_lock:
-            seq = self.get_sequence_number()
-            opened, open_err = self._open_clipboard_with_retry()
-            if not opened:
-                return ClipboardBundleReadResult(
-                    status=ClipboardReadStatus.BUSY_LOCKED,
-                    sequence_number=seq,
-                    detail=f"OpenClipboard busy after retries (winerror={open_err})",
-                )
-            try:
-                excluded_reason = self._is_sensitive_excluded()
-                if excluded_reason is not None:
+            for empty_attempt in range(max_empty_attempts):
+                seq = self.get_sequence_number()
+                opened, open_err = self._open_clipboard_with_retry()
+                if not opened:
                     return ClipboardBundleReadResult(
-                        status=ClipboardReadStatus.SENSITIVE_EXCLUDED,
+                        status=ClipboardReadStatus.BUSY_LOCKED,
                         sequence_number=seq,
-                        detail=excluded_reason,
+                        detail=f"OpenClipboard busy after retries (winerror={open_err})",
                     )
-
-                avail_names = self._enumerate_format_names()
-                if not avail_names:
-                    return ClipboardBundleReadResult(
-                        status=ClipboardReadStatus.EMPTY,
-                        sequence_number=seq,
-                        detail="Clipboard has no formats",
-                    )
-
-                reps: list[ClipboardRepresentation] = []
-
-                # 1. Plain Unicode Text
-                raw_txt = self._read_raw_format(_CF_UNICODETEXT, max_payload_bytes * 2)
-                if raw_txt is not None:
-                    if len(raw_txt) % 2 == 1:
-                        raw_txt = raw_txt[:-1]
-                    decoded = raw_txt.decode("utf-16-le", errors="replace")
-                    nul_idx = decoded.find("\x00")
-                    if nul_idx != -1:
-                        decoded = decoded[:nul_idx]
-                    reps.append(
-                        ClipboardRepresentation(
-                            format_id=ClipboardFormatKind.PLAIN_TEXT.value,
-                            data=decoded.encode("utf-8"),
+                should_retry_empty = False
+                try:
+                    excluded_reason = self._is_sensitive_excluded()
+                    if excluded_reason is not None:
+                        return ClipboardBundleReadResult(
+                            status=ClipboardReadStatus.SENSITIVE_EXCLUDED,
+                            sequence_number=seq,
+                            detail=excluded_reason,
                         )
-                    )
 
-                # 2. HTML Format
-                raw_html = self._read_raw_format(self._cf_html, max_payload_bytes)
-                if raw_html is not None:
-                    try:
-                        norm_html = normalize_cf_html(raw_html, max_bytes=max_payload_bytes)
-                        reps.append(
-                            ClipboardRepresentation(
-                                format_id=ClipboardFormatKind.HTML.value,
-                                data=norm_html,
+                    avail_names, enum_err = self._enumerate_format_names()
+                    if not avail_names:
+                        fmt_count = int(self._user32.CountClipboardFormats())
+                        has_known = self._has_any_known_format()
+                        if empty_attempt + 1 < max_empty_attempts and (
+                            enum_err == 1418
+                            or fmt_count > 0
+                            or has_known
+                            or empty_attempt < 2
+                        ):
+                            should_retry_empty = True
+                        else:
+                            return ClipboardBundleReadResult(
+                                status=ClipboardReadStatus.EMPTY,
+                                sequence_number=seq,
+                                detail="Clipboard has no formats",
                             )
-                        )
-                    except RichTextFormatError:
-                        pass
+                    else:
+                        reps: list[ClipboardRepresentation] = []
 
-                # 3. Rich Text Format (RTF)
-                raw_rtf = self._read_raw_format(self._cf_rtf, max_payload_bytes)
-                if raw_rtf is not None:
-                    try:
-                        clean_rtf = validate_rtf(raw_rtf, max_bytes=max_payload_bytes)
-                        reps.append(
-                            ClipboardRepresentation(
-                                format_id=ClipboardFormatKind.RTF.value,
-                                data=clean_rtf,
+                        # 1. Plain Unicode Text
+                        raw_txt = self._read_raw_format(_CF_UNICODETEXT, max_payload_bytes * 2)
+                        if raw_txt is not None:
+                            if len(raw_txt) % 2 == 1:
+                                raw_txt = raw_txt[:-1]
+                            decoded = raw_txt.decode("utf-16-le", errors="replace")
+                            nul_idx = decoded.find("\x00")
+                            if nul_idx != -1:
+                                decoded = decoded[:nul_idx]
+                            reps.append(
+                                ClipboardRepresentation(
+                                    format_id=ClipboardFormatKind.PLAIN_TEXT.value,
+                                    data=decoded.encode("utf-8"),
+                                )
                             )
-                        )
-                    except RichTextFormatError:
-                        pass
 
-                # 4. Lossless Image: prefer verbatim PNG when published, else CF_DIBV5 -> CF_DIB -> PNG
-                png_bytes: bytes | None = self._read_raw_format(self._cf_png, max_payload_bytes)
-                if png_bytes is None:
-                    raw_dib = self._read_raw_format(_CF_DIBV5, max_payload_bytes * 4)
-                    if raw_dib is None:
-                        raw_dib = self._read_raw_format(_CF_DIB, max_payload_bytes * 4)
-                    if raw_dib is not None:
-                        try:
-                            png_bytes = dib_to_png(raw_dib)
-                        except ImageCodecError:
-                            png_bytes = None
-                if png_bytes is not None:
-                    try:
-                        pinfo = inspect_png(png_bytes, max_bytes=max_payload_bytes)
-                        reps.append(
-                            ClipboardRepresentation(
-                                format_id=ClipboardFormatKind.IMAGE_PNG.value,
-                                data=png_bytes,
-                                width=pinfo.width,
-                                height=pinfo.height,
-                                has_alpha=pinfo.has_alpha,
+                        # 2. HTML Format
+                        raw_html = self._read_raw_format(self._cf_html, max_payload_bytes)
+                        if raw_html is not None:
+                            try:
+                                norm_html = normalize_cf_html(raw_html, max_bytes=max_payload_bytes)
+                                reps.append(
+                                    ClipboardRepresentation(
+                                        format_id=ClipboardFormatKind.HTML.value,
+                                        data=norm_html,
+                                    )
+                                )
+                            except RichTextFormatError:
+                                pass
+
+                        # 3. Rich Text Format (RTF)
+                        raw_rtf = self._read_raw_format(self._cf_rtf, max_payload_bytes)
+                        if raw_rtf is not None:
+                            try:
+                                clean_rtf = validate_rtf(raw_rtf, max_bytes=max_payload_bytes)
+                                reps.append(
+                                    ClipboardRepresentation(
+                                        format_id=ClipboardFormatKind.RTF.value,
+                                        data=clean_rtf,
+                                    )
+                                )
+                            except RichTextFormatError:
+                                pass
+
+                        # 4. Lossless Image: prefer verbatim PNG when published, else CF_DIBV5 -> CF_DIB -> PNG
+                        png_bytes: bytes | None = self._read_raw_format(self._cf_png, max_payload_bytes)
+                        if png_bytes is None:
+                            raw_dib = self._read_raw_format(_CF_DIBV5, max_payload_bytes * 4)
+                            if raw_dib is None:
+                                raw_dib = self._read_raw_format(_CF_DIB, max_payload_bytes * 4)
+                            if raw_dib is not None:
+                                try:
+                                    png_bytes = dib_to_png(raw_dib)
+                                except ImageCodecError:
+                                    png_bytes = None
+                        if png_bytes is not None:
+                            try:
+                                pinfo = inspect_png(png_bytes, max_bytes=max_payload_bytes)
+                                reps.append(
+                                    ClipboardRepresentation(
+                                        format_id=ClipboardFormatKind.IMAGE_PNG.value,
+                                        data=png_bytes,
+                                        width=pinfo.width,
+                                        height=pinfo.height,
+                                        has_alpha=pinfo.has_alpha,
+                                    )
+                                )
+                            except ImageCodecError:
+                                pass
+
+                        if not reps:
+                            return ClipboardBundleReadResult(
+                                status=ClipboardReadStatus.UNSUPPORTED_FORMAT,
+                                sequence_number=seq,
+                                available_format_names=avail_names,
+                                detail=f"No syncable formats found (available={','.join(avail_names[:6])})",
                             )
+
+                        return ClipboardBundleReadResult(
+                            status=ClipboardReadStatus.OK,
+                            sequence_number=seq,
+                            representations=tuple(reps),
+                            available_format_names=avail_names,
                         )
-                    except ImageCodecError:
-                        pass
+                finally:
+                    self._user32.CloseClipboard()
+                if should_retry_empty:
+                    time.sleep(0.015 * (empty_attempt + 1))
 
-                if not reps:
-                    return ClipboardBundleReadResult(
-                        status=ClipboardReadStatus.UNSUPPORTED_FORMAT,
-                        sequence_number=seq,
-                        available_format_names=avail_names,
-                        detail=f"No syncable formats found (available={','.join(avail_names[:6])})",
-                    )
-
-                return ClipboardBundleReadResult(
-                    status=ClipboardReadStatus.OK,
-                    sequence_number=seq,
-                    representations=tuple(reps),
-                    available_format_names=avail_names,
-                )
-            finally:
-                self._user32.CloseClipboard()
+            return ClipboardBundleReadResult(
+                status=ClipboardReadStatus.EMPTY,
+                sequence_number=self.get_sequence_number(),
+                detail="Clipboard has no formats",
+            )
 
     def _alloc_and_set_clipboard_data(self, fmt: int, payload: bytes) -> str | None:
         hmem = self._kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(payload))

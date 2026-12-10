@@ -54,6 +54,7 @@ class SyncEngine:
         config: AppConfig,
         clipboard: ClipboardAdapter,
         logger: logging.Logger,
+        has_eligible_peers: Callable[[], bool] | None = None,
     ) -> None:
         self.device_id = device_id
         self.device_name = device_name
@@ -75,12 +76,35 @@ class SyncEngine:
         self._last_remote_order_by_origin: dict[str, tuple[int, int, str]] = {}
         self._screen_locked_paused: bool = False
         self._system_suspended: bool = False
+        self._baseline_seq: int | None = None
+        self._baseline_sha256: str | None = None
+        self._baseline_set_monotonic: float = 0.0
 
         self._inbox: deque[InboxItem] = deque(maxlen=config.inbox_max_items)
         self.stats = SyncStats()
 
+        self._has_eligible_peers: Callable[[], bool] | None = has_eligible_peers
         self._on_outgoing_event: Callable[[ClipboardEvent], None] | None = None
         self._on_state_change: Callable[[], None] | None = None
+
+    def set_has_eligible_peers_callback(self, callback: Callable[[], bool] | None) -> None:
+        self._has_eligible_peers = callback
+
+    def establish_clipboard_baseline(self) -> None:
+        """Snapshot current OS clipboard as silent baseline so offline copies never replay."""
+        try:
+            bundle = self.clipboard.read_bundle()
+        except Exception:
+            bundle = None
+        seq = self.clipboard.get_sequence_number()
+        now = time.monotonic()
+        with self._lock:
+            if bundle is not None and bundle.ok and bundle.bundle_sha256:
+                self._baseline_seq = max(seq, bundle.sequence_number)
+                self._baseline_sha256 = bundle.bundle_sha256
+            else:
+                self._baseline_seq = seq
+            self._baseline_set_monotonic = now
 
     def set_callbacks(
         self,
@@ -114,14 +138,26 @@ class SyncEngine:
         screen_locked: bool | None = None,
         system_suspended: bool | None = None,
     ) -> None:
+        should_baseline = False
         with self._lock:
+            was_paused = self._screen_locked_paused or self._system_suspended
             if screen_locked is not None:
                 self._screen_locked_paused = screen_locked and self.config.pause_on_screen_lock
             if system_suspended is not None:
                 self._system_suspended = system_suspended
+            now_paused = self._screen_locked_paused or self._system_suspended
+            if was_paused and not now_paused:
+                should_baseline = True
+        if should_baseline:
+            self.establish_clipboard_baseline()
         self._notify_state_change()
 
-    def handle_local_change(self, observed_seq: int | None = None) -> ClipboardEvent | None:
+    def handle_local_change(
+        self,
+        observed_seq: int | None = None,
+        *,
+        bypass_offline_gate: bool = False,
+    ) -> ClipboardEvent | None:
         """Called when the OS clipboard notifies of a change (Stage 1 -> Stage 4)."""
         with self._lock:
             self.stats.local_changes_observed += 1
@@ -194,6 +230,10 @@ class SyncEngine:
         if not decision.allowed:
             with self._lock:
                 self.stats.suppressed_policy += 1
+                if decision.reason in ("sync_paused", "send_disabled"):
+                    self._baseline_seq = seq
+                    self._baseline_sha256 = content_sha256
+                    self._baseline_set_monotonic = time.monotonic()
             self.logger.info(
                 "Stage 4 Policy: blocked outgoing capture (%s) %s",
                 decision.reason,
@@ -203,8 +243,55 @@ class SyncEngine:
             self._notify_state_change()
             return None
 
+        # Never transmit stale/re-emitted offline baseline copies right after reconnect/resume.
+        with self._lock:
+            now_mono = time.monotonic()
+            if (
+                self._baseline_sha256 is not None
+                and self._baseline_sha256 == content_sha256
+                and (
+                    (self._baseline_seq is not None and seq <= self._baseline_seq)
+                    or (now_mono - self._baseline_set_monotonic) < 1.5
+                )
+            ):
+                self.stats.suppressed_policy += 1
+                self.logger.debug(
+                    "Stage 4 Baseline: suppressed offline/reconnect baseline seq=%d %s",
+                    seq,
+                    log_summary,
+                    extra={"stage": "policy"},
+                )
+                return None
+
+        # When disconnected (zero eligible online peers), record as local baseline & do NOT emit/queue
+        # automatic background copies. Explicit manual triggers (`bypass_offline_gate=True`) still
+        # update local baseline so nothing is replayed later upon reconnection.
+        offline_now = self._has_eligible_peers is not None and not self._has_eligible_peers()
+        if offline_now and not bypass_offline_gate:
+            with self._lock:
+                self._lamport_clock += 1
+                self._baseline_seq = seq
+                self._baseline_sha256 = content_sha256
+                self._baseline_set_monotonic = time.monotonic()
+                self.stats.suppressed_policy += 1
+            self.logger.debug(
+                "Stage 4 Offline: ignored copy while disconnected (seq=%d); recorded baseline %s",
+                seq,
+                log_summary,
+                extra={"stage": "policy"},
+            )
+            self._notify_state_change()
+            return None
+
         fmt_ids = {r.format_id for r in bundle.representations}
         with self._lock:
+            if offline_now:
+                self._baseline_seq = seq
+                self._baseline_sha256 = content_sha256
+                self._baseline_set_monotonic = time.monotonic()
+            else:
+                self._baseline_seq = None
+                self._baseline_sha256 = None
             self._lamport_clock += 1
             self._origin_seq += 1
             clock = self._lamport_clock
@@ -246,10 +333,10 @@ class SyncEngine:
         res = self.clipboard.write_text(text)
         if not res.success:
             return None
-        return self.handle_local_change(res.sequence_number)
+        return self.handle_local_change(res.sequence_number, bypass_offline_gate=True)
 
     def on_peer_session_ready(self, peer_device_id: str, peer_lamport_clock: int) -> None:
-        """Align our Lamport floor when a trusted session establishes and clear stale restart state."""
+        """Align Lamport floor, clear stale restart cursors, and snapshot clipboard baseline."""
         with self._lock:
             if peer_lamport_clock > self._lamport_clock:
                 self._lamport_clock = peer_lamport_clock
@@ -258,6 +345,7 @@ class SyncEngine:
             # last saw from it before disconnect), reset its stale baseline on this new session.
             if prior is not None and peer_lamport_clock < prior[0]:
                 self._last_remote_order_by_origin.pop(peer_device_id, None)
+        self.establish_clipboard_baseline()
 
     def handle_remote_event(
         self,

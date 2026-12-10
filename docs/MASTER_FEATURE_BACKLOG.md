@@ -1,6 +1,6 @@
 # Universal Clipboard — Persistent Master Feature Backlog
 
-**Last Updated:** 2026-12-09 (V0.2.2 Release Baseline)  
+**Last Updated:** 2026-12-09 (V0.3.1 Release Baseline)  
 **Product Vision:** A lightweight, zero-trust, encrypted, local-first flagship clipboard management and device continuity platform—starting with rock-solid Windows reliability before expanding cleanly across desktop and mobile operating systems.
 
 > **Governance Rule:** No planned feature is silently abandoned. Technically challenging features (including rich formatting, mobile OS background constraints, and resumable transfers) remain tracked here with explicit research notes, OS boundaries, and acceptance criteria.
@@ -8,7 +8,7 @@
 ---
 
 ## Status Legend
-- **Implemented (V0.1 – V0.2.2)**: Built and verified in automated/local tests (or physically validated as noted).
+- **Implemented (V0.1 – V0.3.1)**: Built and verified in automated/local tests (or physically validated as noted).
 - **Planned**: Scheduled for a dedicated upcoming development phase.
 - **Requires Research / OS Constraint**: Feasible only within explicit operating-system security boundaries or needing deeper protocol/API investigation.
 

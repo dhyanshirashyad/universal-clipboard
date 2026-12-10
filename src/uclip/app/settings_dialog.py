@@ -98,6 +98,12 @@ class SettingsDialog:
         wrap.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
         canvas.bind("<Configure>", lambda e: canvas.itemconfigure(wrap_id, width=e.width))
 
+        def _on_mousewheel(event: tk.Event) -> None:
+            if canvas.winfo_exists():
+                canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        self.win.bind("<MouseWheel>", _on_mousewheel)
+
         # Section 1: Sync Behavior
         sync_card = self._make_card(wrap, "Synchronization")
         self._add_toggle(
@@ -307,7 +313,7 @@ class SettingsDialog:
             cb = make_perm_cb(peer.device_id, v_send, v_recv)
             make_flat_button(
                 row,
-                text="Remove",
+                text="Revoke Trust",
                 command=lambda did=peer.device_id, nm=peer.device_name: self._remove_peer(did, nm),
                 palette=p,
                 danger=True,

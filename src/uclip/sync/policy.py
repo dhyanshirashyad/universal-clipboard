@@ -28,10 +28,38 @@ class PolicyDecision:
 
 
 _SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("pem_private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
-    ("github_pat", re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
-    ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
-    ("api_secret_key", re.compile(r"\b(?:sk-proj-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,})\b")),
+    ("pem_private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")),
+    (
+        "github_pat",
+        re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
+    ),
+    ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b")),
+    (
+        "api_secret_key",
+        re.compile(
+            r"(?:"
+            r"\bsk-(?:proj-|ant-|svcacct-)?[A-Za-z0-9_-]{20,}\b|"
+            r"\bAIza[0-9A-Za-z_-]{20,}\b|"
+            r"\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{12,}\b|"
+            r"\bwhsec_[0-9A-Za-z]{16,}\b|"
+            r"\b(?:xox[baprs]-[A-Za-z0-9-]{14,}|glpat-[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,})\b|"
+            r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b"
+            r")"
+        ),
+    ),
+    (
+        "auth_header",
+        re.compile(r"(?i)\bAuthorization\s*[:=]\s*(?:Bearer|Basic|Token|ApiKey)\s+[A-Za-z0-9._~+/=-]{12,}"),
+    ),
+    (
+        "labeled_api_credential",
+        re.compile(
+            r"(?i)\b(?:api[-_]?key|x-api-key|secret[-_]?key|access[-_]?token|auth[-_]?token|refresh[-_]?token|client[-_]?secret|aws_secret_access_key|private[-_]?key)\b"
+            r"\s*(?:=|:)\s*['\"]?(?=[A-Za-z0-9._~+/=-]*[0-9+/_=-])[A-Za-z0-9._~+/=-]{12,}['\"]?(?!\s*\()"
+        ),
+    ),
+    ("url_embedded_credential", re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp|https?)://[^\s:/?#]+:[^\s/@]{6,}@[^\s/]+")),
+    ("webhook_secret_url", re.compile(r"https://(?:hooks\.slack\.com/services|discord(?:app)?\.com/api/webhooks)/[A-Za-z0-9/_-]{16,}")),
     ("jwt_token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
 )
 

@@ -1,12 +1,12 @@
-# Universal Clipboard — Windows Prototype (v0.3.0)
+# Universal Clipboard — Windows Prototype (v0.3.1)
 
 An educational, security-first, modular prototype for Windows-to-Windows local-network encrypted clipboard synchronization (plain text, HTML/RTF rich text, and lossless PNG/DIB images), grounded directly in the project's foundational research (*Clipboard Project — Foundational Research and Technical Education*, Dec 8, 2026).
 
-> **Verified Platform Scope (v0.3.0)**: Native Win32 multi-format capture & reconstruction (`CF_UNICODETEXT`, `HTML Format`, `Rich Text Format`, `PNG`, `CF_DIBV5`, `CF_DIB`), Windows DPAPI key protection, hardened TLS 1.3 + ChaCha20-Poly1305 AEAD sync with 256 KiB chunked streaming and zlib lossless compression, background Win32 system tray (`Shell_NotifyIconW`) operation, optional per-user Windows sign-in startup (`HKCU\...\Run` with `--background`), per-user single-instance enforcement, Windows power/sleep/lock-screen lifecycle recovery, explicit 12-state peer reconnection, simplified Light/Dark Tkinter frontend, and standalone PyInstaller executable (`dist/UniversalClipboard.exe`) are **tested and verified on Windows 11 (`x86_64`)**. Live third-party desktop app pasting (Microsoft Word/Excel/PowerPoint, Chrome/Edge, Google Docs, Paint, Snipping Tool) and two-laptop physical Wi-Fi validation await user verification using the 25-point checklist in [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](docs/PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md). Secondary prototype skeletons for Linux/macOS and mobile compatibility notes remain **untested**.
+> **Verified Platform Scope (v0.3.1)**: Native Win32 multi-format capture & reconstruction (`CF_UNICODETEXT`, `HTML Format`, `Rich Text Format`, `PNG`, `CF_DIBV5`, `CF_DIB`), Windows DPAPI key protection, hardened TLS 1.3 + ChaCha20-Poly1305 AEAD sync with 256 KiB chunked streaming and zlib lossless compression, background Win32 system tray (`Shell_NotifyIconW`) close-to-tray sync, offline replay prevention, expanded sensitive-token filtering, direct main-window **Revoke Trust** controls, optional per-user Windows sign-in startup (`HKCU\...\Run` with `--background`), per-user single-instance enforcement, Windows power/sleep/lock-screen lifecycle recovery, simplified Light/Dark Tkinter frontend, and end-to-end tested PyInstaller executable (`dist/UniversalClipboard.exe`) are **tested and verified on Windows 11 (`x86_64`)**. Live third-party desktop app pasting (Microsoft Word/Excel/PowerPoint, Chrome/Edge, Google Docs, Paint, Snipping Tool) and two-laptop physical Wi-Fi re-validation await user verification using the 28-point checklist in [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](docs/PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md). Secondary prototype skeletons for Linux/macOS and mobile compatibility notes remain **untested**.
 
 ---
 
-## Key Capabilities (v0.3.0)
+## Key Capabilities (v0.3.1)
 
 - **Multi-Format Rich Text & Lossless Image Sync (New in v0.3.0)**:
   - **Formatted Rich Text (`HTML Format` & `Rich Text Format`)**: Preserves bold, italic, underline, font sizes/colors, hyperlinks, lists, tables, and paragraphs alongside `CF_UNICODETEXT` fallback; strips `<script>`, `<iframe>`, `on*=`, and unsafe URIs, rebuilds exact 10-digit UTF-8 `CF_HTML` byte offsets, validates RTF braces, and scans extracted visible text against sensitive heuristics.
@@ -56,7 +56,7 @@ powershell -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1
 ```
 Output artifacts (ignored by Git, audited for zero bundled secrets):
 - `dist\UniversalClipboard.exe` (`--onefile --windowed`, launches GUI cleanly on double-click; supports `gui --background` for silent tray start)
-- `dist\UniversalClipboard-v0.3.0-win64-portable.zip` (`.exe` + installation, pairing, formats, security & reliability guides)
+- `dist\UniversalClipboard-v0.3.1-win64-portable.zip` (`.exe` + installation, pairing, formats, security & reliability guides)
 
 ---
 

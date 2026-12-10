@@ -83,8 +83,9 @@ class AppConfig:
 
     # Transport & reliability
     connect_timeout_seconds: float = 5.0
-    heartbeat_interval_seconds: float = 10.0
-    heartbeat_timeout_seconds: float = 25.0
+    heartbeat_interval_seconds: float = 5.0
+    heartbeat_timeout_seconds: float = 12.0
+    max_outbound_queue_age_seconds: float = 3.0
     reconnect_initial_delay_seconds: float = 1.0
     reconnect_max_delay_seconds: float = 20.0
     pairing_ttl_seconds: int = 120

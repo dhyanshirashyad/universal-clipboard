@@ -1,4 +1,4 @@
-# Testing and Validation Report (Versions 0.1.0 – 0.3.0)
+# Testing and Validation Report (Versions 0.1.0 – 0.3.1)
 
 This report records actual test executions observed on **Windows 11 (`win32`, Python `3.13.17`, OpenSSL `3.5.9`)** after the final code edit. Every test used **synthetic clipboard strings only** (no personal clipboard contents or credentials were accessed or transmitted).
 
@@ -14,21 +14,16 @@ This report records actual test executions observed on **Windows 11 (`win32`, Py
 
 ---
 
-## 2. Suite Summary (Version 0.3.0)
+## 2. Suite Summary (Version 0.3.1)
 
-- **Targeted V0.3.0 Multi-Format Suite (`.\.venv\Scripts\pytest.exe tests/test_multiformat_v030.py -v`)**: **`4 passed in 2.08s`** (pure-stdlib PNG/CF_DIBV5/CF_DIB RGB+RGBA+bomb defense, HTML/RTF sanitization + policy, end-to-end TLS 1.3 multi-format + chunked >150 KiB RGBA PNG + bomb rejection + interrupted chunk cleanup + GUI Inbox, and live Windows 11 `WindowsClipboardAdapter` 6-format atomic round-trip).
-- **Full Regression Suite (`.\.venv\Scripts\pytest.exe tests -v -s -rs`)**: Covers all **43** tests across V0.1.0 – V0.3.0 modules; executed after documentation edits in the release validation step below.
-- **V0.3.0 Multi-Format & Large-Image Benchmark (`bench_v030.py`, loopback TLS 1.3)**:
-  - `1920x1080` synthetic PNG payload: **`329,943` bytes** vs uncompressed `CF_DIBV5` (**`8,294,524` bytes**) and `CF_DIB` 24-bpp (**`6,220,840` bytes**).
-  - Pure-stdlib PNG <-> Win32 DIB conversion (`1920x1080`): `png_to_win32_dibs = 693.72 ms`, `dib24_to_png = 98.09 ms`.
-  - Multi-format Rich Text (`12,026` bytes raw `text+HTML+RTF` -> **`1,397` bytes** zlib wire payload, **`8.61x`** compression ratio): 15-trial TLS 1.3 loopback latency **`p50 = 5.09 ms`**, **`p95 = 8.11 ms`**.
-  - HD PNG (`152,634` bytes, chunked at `64 KiB` threshold / `clipboard_event_chunk`): 5-trial TLS 1.3 loopback latency **`p50 = 13.82 ms`**, **worst `15.01 ms`**.
-- **Packaged V0.3.0 Windows EXE (`dist/UniversalClipboard.exe`, `gui --background` smoke test)**:
-  - Standalone EXE: **`17,706,088` bytes (`16.89 MiB`)** (`SHA256: aa9daa63240e235f0591b00599c642127688edcbf0e223a93b6a7f8260656808`), portable ZIP: **`17,466,386` bytes (`16.66 MiB`)** (`SHA256: 87364736490106d52b21cac067a6304a5ed74bdc4d5f67088c24b46993459b98`).
-  - Zero-secrets build audit passed (`0` private keys, certificates, peer stores, or runtime configs in `build/` or `dist/`).
-  - Isolated `--data-dir` `--background` boot check: **`5309 ms`** to ready tray (`tray_hwnd > 0`), process tree `2` (bootloader + app), **`72.57 MiB` RSS / `38.39 MiB` Private Bytes**, independent `device_cert.pem` + DPAPI `.dpapi` private key created on launch.
-- **Previous Checkpoints**: v0.2.3 (`39 passed in 31.58s`, packaged `--background` startup `[4633.79, 2965.34] ms`, idle `69.27 MiB` RSS / `36.18 MiB` Private), v0.2.2 (`36 passed in 23.43s`), v0.2.1 (`27 passed`, OSV.dev 19 packages `0` advisories), v0.2.0 (`22 passed`), v0.1.1 (`18 passed`), v0.1.0 (`17 passed`).
-- **Two Physical Windows PC & Desktop App Compatibility Execution**: **NOT EXECUTED HERE** (V0.3.0 multi-app rich-text/image physical validation awaits user execution on both laptops using [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md)).
+- **Targeted V0.3.1 Physical-Regression Suite (`tests/test_physical_regressions_v031.py`)**:
+  - `test_win32_gui_wm_close_preserves_live_clipboard_sync_and_tray` + `test_offline_clipboard_replay_blocked_across_disconnect_pause_restart_and_queue_expiry` + `test_expanded_sensitive_credential_detection_and_low_false_positives` + `test_gui_main_window_and_settings_revoke_trust_e2e`: **`4 passed in 11.81s`**.
+  - `test_packaged_executable_wm_close_sync_and_no_offline_replay` (live packaged `UniversalClipboard.exe` `gui` + Win32 `WM_CLOSE` + separate-process copy + offline no-replay): **`1 passed in 10.62s`**.
+- **Full Regression Suite (`.\.venv\Scripts\pytest.exe tests -v -s -rs`)**: Covers all **48** automated tests across V0.1.0 – V0.3.1 modules, executed after final documentation edits and final packaged `.exe` build.
+- **Packaged V0.3.1 Windows Artifacts**:
+  - Standalone EXE: `dist/UniversalClipboard.exe` (`17,711,820` bytes / `16.89 MiB`), Portable ZIP: `dist/UniversalClipboard-v0.3.1-win64-portable.zip`, zero-secrets audit passed.
+- **Previous Checkpoints**: v0.3.0 (`43 passed in 27.97s`, 1080p PNG `329,943 B` / DIBV5 `8,294,524 B`, rich text `p50=5.09 ms`, chunked HD PNG `p50=13.82 ms`, packaged `--background` `5309 ms` / `72.57 MiB` RSS / `38.39 MiB` Private), v0.2.3 (`39 passed in 31.58s`), v0.2.2 (`36 passed in 23.43s`), v0.2.1 (`27 passed`), v0.2.0 (`22 passed`), v0.1.1 (`18 passed`), v0.1.0 (`17 passed`).
+- **Two Physical Windows PC Cross-Machine Execution**: **NOT EXECUTED HERE** (User reported 4 V0.3.0 physical discrepancies which are reproduced, fixed, and regression-tested on single-host Win32 + packaged EXE here; two-laptop physical revalidation awaits execution on both laptops using the 28-point checklist in [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md)).
 
 ---
 
@@ -218,3 +213,24 @@ This report records actual test executions observed on **Windows 11 (`win32`, Py
 - **Expected Result**: Both multi-format bundles sync byte-accurately; tampered/bomb payloads fail closed; mid-chunk disconnect frees `_pending_chunks` (`len == 0`); Inbox rows display concise badges (`Rich Text + Plain` / `Image + Plain`) without executing markup.
 - **Actual Result**: Passed over live loopback TLS 1.3 sockets (`4 passed in 2.08s`); cross-router physical Wi-Fi transfers remain **PENDING USER VALIDATION**.
 - **Status**: **PASS (Loopback TLS 1.3 + GUI Inbox) / PENDING (Physical Two-Laptop Wi-Fi)**
+
+### TC-26: v0.3.1 Win32 GUI `WM_CLOSE` Hide-to-Tray Background Sync & Packaged `.exe` Verification (`test_physical_regressions_v031.py`)
+- **Objective**: Reproduce and verify fixing Bug #1 (clicking `[X]` / `WM_CLOSE` stopping background sync on Windows due to `EmptyClipboard()`/`WM_CLIPBOARDUPDATE` `EMPTY: Clipboard has no formats` / `ERROR_CLIPBOARD_NOT_OPEN=1418` race and dual background loop calls).
+- **Procedure**: Run `test_win32_gui_wm_close_preserves_live_clipboard_sync_and_tray` and `test_packaged_executable_wm_close_sync_and_no_offline_replay` sending genuine Win32 `WM_CLOSE` (`0x0010`) to visible GUI & packaged `UniversalClipboard.exe` windows and writing multiple sequential clipboard strings from independent OS processes.
+- **Expected Result**: Window withdraws cleanly to active `tray_hwnd`, clipboard listener remains active, all sequential copies sync A->B and B->A reliably, and zero offline copies replay on peer restart.
+- **Actual Result**: Passed (`4 passed in 11.81s` + packaged `.exe` test `1 passed in 10.62s`); two-laptop physical revalidation remains **PENDING USER VALIDATION**.
+- **Status**: **PASS (Native Win32 + Packaged EXE) / PENDING (Physical Two-Laptop Retest)**
+
+### TC-27: v0.3.1 Offline Clipboard Replay Blocking & Expanded Sensitive-Content Filtering (`test_physical_regressions_v031.py`)
+- **Objective**: Verify offline copies (disconnect, pause, sleep, peer crash, stale outbound queue) never replay on reconnect, and expanded API-key/auth-header/credential patterns block dummy keys without false-blocking benign text/code/URLs.
+- **Procedure**: Run `test_offline_clipboard_replay_blocked_across_disconnect_pause_restart_and_queue_expiry` and `test_expanded_sensitive_credential_detection_and_low_false_positives`.
+- **Expected Result**: All offline, baseline-re-fire, paused, sleeping, and >3s aged queued items never reach Peer B while post-reconnect new copies sync; 9 dummy API key variants fail closed in plain & rich HTML+PNG bundles with zero trace leakage and 5 benign prose/code/URL/UUID/SHA samples sync cleanly.
+- **Actual Result**: Passed (`4 passed in 11.81s`).
+- **Status**: **PASS (Loopback TLS 1.3 + Policy)**
+
+### TC-28: v0.3.1 Main-Window & Settings `Revoke Trust` UI E2E + Persistent Block (`test_physical_regressions_v031.py`)
+- **Objective**: Verify the visible `Revoke Trust` control on both the Main Window (`Paired Devices` card) and `Settings` (`Revoke Trust`), immediate active session teardown, connection rejection, and persistence across DPAPI store restarts.
+- **Procedure**: Run `test_gui_main_window_and_settings_revoke_trust_e2e`, invoking the rendered `Revoke Trust` button and attempting post-revoke TLS reconnection and controller reload.
+- **Expected Result**: Active session terminates immediately, `TransportAuthError` rejects subsequent reconnects, and `trust_store.list_peers()` remains empty on restart.
+- **Actual Result**: Passed (`4 passed in 11.81s`).
+- **Status**: **PASS (GUI + DPAPI Persistence) / PENDING (Physical Two-Laptop Retest)**

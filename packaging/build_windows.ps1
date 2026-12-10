@@ -53,8 +53,8 @@ if ($LeakHits.Count -gt 0) {
 Write-Host "Audit passed: 0 private keys, certificates, peer stores, or runtime configs in build/dist."
 
 Write-Host "[5/5] Creating clean portable transfer zip..."
-$StageDir = Join-Path $RepoRoot "dist\UniversalClipboard-v0.3.0-win64"
-$ZipPath  = Join-Path $RepoRoot "dist\UniversalClipboard-v0.3.0-win64-portable.zip"
+$StageDir = Join-Path $RepoRoot "dist\UniversalClipboard-v0.3.1-win64"
+$ZipPath  = Join-Path $RepoRoot "dist\UniversalClipboard-v0.3.1-win64-portable.zip"
 Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $StageDir
 Remove-Item -Force -ErrorAction SilentlyContinue $ZipPath
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null

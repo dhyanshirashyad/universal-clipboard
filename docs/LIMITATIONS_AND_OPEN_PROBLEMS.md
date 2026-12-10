@@ -1,12 +1,12 @@
-# Known Limitations and Unresolved Technical Problems (Version 0.3.0)
+# Known Limitations and Unresolved Technical Problems (Version 0.3.1)
 
-Consistent with engineering honesty principles and **Part VIII–IX** of the foundational research, this file explicitly lists all known limitations, platform gaps, and unresolved problems in V0.2.3.
+Consistent with engineering honesty principles and **Part VIII–IX** of the foundational research, this file explicitly lists all known limitations, platform gaps, and unresolved problems in V0.3.1.
 
 ---
 
 ## 1. Platform & Environment Scope Limitations
 1. **Windows-Only Live Verification**: Only `WindowsClipboardAdapter`, `WindowsDpapiSecretStore`, `WindowsPowerMonitor`, `WindowsSystemTray`, `WindowsStartupManager`, `SingleInstanceGuard`, and `VirtualClipboardAdapter` have been executed on a real OS (`Windows 11 x86_64`). `LinuxClipboardAdapter` and `MacOSClipboardAdapter` are untested skeleton implementations; Android, iOS, and iPadOS native clients do not exist yet.
-2. **Physical Two-Laptop V0.3.0 Validation Pending**: Prior V0.2.0 physical two-laptop plain-text synchronization succeeded per user test; V0.2.3 background/tray behavior and V0.3.0 rich-text/image multi-format transfers across real Word, Excel, PowerPoint, Chrome, Edge, Paint, Snipping Tool, Google Docs, Google Sheets, VS Code, and File Explorer await user execution on both laptops using the 25-point checklist in [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md).
+2. **Physical Two-Laptop V0.3.1 Re-Validation Pending**: Prior V0.2.0 and V0.3.0 physical two-laptop tests surfaced real issues (X-button close stopping background sync due to the Win32 `EmptyClipboard` race, offline replay, dummy API key allowance, and hidden revocation button), all now fixed and regression-tested against both native Win32 and the standalone `.exe`; two-laptop physical verification of these fixes plus real Word/Excel/PowerPoint/Chrome/Edge/Paint/Snipping Tool/Docs/VS Code pasting awaits user retesting using the 28-point checklist in [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md).
 3. **Foreground Window Focus Behavior & Explorer Tray Focus**: When a duplicate launch runs, `SetForegroundWindow` or registered `WM_UCLIP_SHOW_WINDOW` restores the existing window from tray cleanly, though Windows Explorer's foreground lock rules can occasionally flash the taskbar icon if the existing instance was long-idle.
 4. **Notification Area Overflow & Balloon Style**: Windows 11 places newly registered tray icons in the overflow chevron (`^`) by default until pinned to the taskbar by the user, and `Shell_NotifyIconW` uses standard desktop notification banners.
 
@@ -21,4 +21,4 @@ Consistent with engineering honesty principles and **Part VIII–IX** of the fou
 ## 4. Security & Persistence Limitations
 9. **In-Memory Deduplication Cache**: `LoopGuard`'s processed-event LRU (`1000` entries) lives in RAM only and resets across full process restarts (mitigated cryptographically by per-session keys and TTL replay bounds).
 10. **POSIX Secret Storage Fallback & Ephemeral TLS Key Tempfile**: `PosixFileSecretStore` (`Linux`/`macOS` untested fallback) uses `0o600` files without OS keyring encryption until Keychain/libsecret work completes; Python's `ssl.SSLContext.load_cert_chain` briefly writes and wipes a temporary PEM file during startup.
-11. **No Per-Application Exclusion List Yet**: OS exclusion formats and heuristic token filters remain best-effort only and do not guarantee catching every password; per-process allow/deny filtering (`GetForegroundWindow`) is planned for V0.3.
+11. **Heuristic Privacy Filtering & No Per-Application Exclusion List Yet**: Expanded V0.3.1 token patterns catch recognizable API keys, private key headers, auth headers, and labeled credentials while avoiding normal code/URL false positives, but arbitrary passwords, custom secrets without recognizable prefixes/labels, or screenshots of secrets cannot be classified accurately from bytes alone (`Pause Sync` + OS exclusion markers remain essential). Per-process allow/deny filtering (`GetForegroundWindow`) is planned in the backlog.

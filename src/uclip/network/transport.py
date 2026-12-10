@@ -13,6 +13,7 @@ import logging
 import secrets
 import socket
 import ssl
+import sys
 import time
 from typing import Any, Awaitable, Callable
 
@@ -38,7 +39,7 @@ from uclip.sync.models import ClipboardEvent, EventOutcome, SyncReceipt
 
 
 def _configure_tcp_socket(writer: asyncio.StreamWriter) -> None:
-    """Enable TCP_NODELAY and OS-level SO_KEEPALIVE on connected TLS sockets."""
+    """Enable TCP_NODELAY and OS-level TCP keepalive probes on connected TLS sockets."""
     sock = writer.get_extra_info("socket")
     if sock is None:
         return
@@ -50,6 +51,19 @@ def _configure_tcp_socket(writer: asyncio.StreamWriter) -> None:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
     except OSError:
         pass
+    if sys.platform == "win32":
+        for opt_name, val in (("TCP_KEEPIDLE", 5), ("TCP_KEEPINTVL", 2), ("TCP_KEEPCNT", 3)):
+            opt = getattr(socket, opt_name, None)
+            if opt is not None:
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, opt, val)
+                except (AttributeError, OSError):
+                    pass
+        if hasattr(sock, "ioctl") and hasattr(socket, "SIO_KEEPALIVE_VALS"):
+            try:
+                sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 5000, 2000))
+            except (AttributeError, OSError):
+                pass
 
 
 class TransportAuthError(RuntimeError):
@@ -137,7 +151,7 @@ class ActivePeerSession:
         self._on_receipt = on_receipt
         self._on_closed = on_closed
 
-        self._outbound_queue: asyncio.Queue[ClipboardEvent | None] = asyncio.Queue(maxsize=64)
+        self._outbound_queue: asyncio.Queue[tuple[float, ClipboardEvent] | None] = asyncio.Queue(maxsize=64)
         self._pending_sent_times: dict[str, float] = {}
         self._pending_chunks: dict[str, _PendingChunkAssembly] = {}
         self._last_rx_monotonic = time.monotonic()
@@ -164,7 +178,7 @@ class ActivePeerSession:
         ]
 
     def enqueue_event(self, event: ClipboardEvent) -> bool:
-        if self._closed:
+        if self._closed or not self.peer.allow_send:
             return False
         if self._outbound_queue.full():
             try:
@@ -172,16 +186,34 @@ class ActivePeerSession:
             except asyncio.QueueEmpty:
                 pass
         try:
-            self._outbound_queue.put_nowait(event)
+            self._outbound_queue.put_nowait((time.monotonic(), event))
             return True
         except asyncio.QueueFull:
             return False
+
+    def purge_outbound_queue(self) -> int:
+        """Discard any pending unsent clipboard events immediately (prevents offline replay)."""
+        dropped = 0
+        while True:
+            try:
+                item = self._outbound_queue.get_nowait()
+                if item is None:
+                    try:
+                        self._outbound_queue.put_nowait(None)
+                    except asyncio.QueueFull:
+                        pass
+                    break
+                dropped += 1
+            except asyncio.QueueEmpty:
+                break
+        return dropped
 
     async def close(self, reason: str = "closed") -> None:
         if self._closed:
             return
         self._closed = True
         self._pending_chunks.clear()
+        self.purge_outbound_queue()
         try:
             self._outbound_queue.put_nowait(None)
         except asyncio.QueueFull:
@@ -203,13 +235,16 @@ class ActivePeerSession:
         self._on_closed(self)
 
     async def _send_raw(self, payload: dict[str, Any]) -> None:
-        await write_frame(self.writer, payload, max_frame_bytes=self.config.max_frame_bytes)
+        await asyncio.wait_for(
+            write_frame(self.writer, payload, max_frame_bytes=self.config.max_frame_bytes),
+            timeout=5.0,
+        )
 
     async def _write_loop(self) -> None:
         try:
             while not self._closed:
                 try:
-                    item = await asyncio.wait_for(
+                    queued = await asyncio.wait_for(
                         self._outbound_queue.get(),
                         timeout=self.config.heartbeat_interval_seconds,
                     )
@@ -225,8 +260,21 @@ class ActivePeerSession:
                     await self._send_raw({"type": "ping", "ts": int(time.time() * 1000)})
                     continue
 
-                if item is None:
+                if queued is None:
                     break
+
+                enqueued_mono, item = queued
+                queue_age = time.monotonic() - enqueued_mono
+                max_age = self.config.max_outbound_queue_age_seconds
+                if queue_age > max_age or self._closed or not self.peer.allow_send:
+                    self.logger.debug(
+                        "Dropped stale/ineligible outbound event=%s (age=%.2fs) for %s",
+                        item.event_id[:8],
+                        queue_age,
+                        self.peer.short_id,
+                        extra={"stage": "transport"},
+                    )
+                    continue
 
                 if len(self._pending_sent_times) >= 256:
                     cutoff = time.perf_counter() - 120.0
@@ -576,6 +624,8 @@ class PeerTransportManager:
 
     def set_sync_paused(self, paused: bool) -> None:
         self._sync_paused = bool(paused)
+        if self._sync_paused:
+            self.purge_all_outbound_queues()
         for peer in self._trust_store.list_peers():
             if peer.device_id in self._paused_peers:
                 continue
@@ -586,6 +636,26 @@ class PeerTransportManager:
             else:
                 self._state_tracker.transition(peer.device_id, PeerConnectionState.DISCONNECTED)
         self._notify_peers_changed()
+
+    def purge_all_outbound_queues(self) -> int:
+        """Clear all unsent outbound events across currently open sessions."""
+        total = 0
+        for session in list(self._sessions.values()):
+            total += session.purge_outbound_queue()
+        return total
+
+    def eligible_connected_peer_count(self) -> int:
+        """Return count of active authenticated sessions allowed to receive local copies right now."""
+        if not self._running or self._sync_paused or self._suspended:
+            return 0
+        count = 0
+        for device_id, session in list(self._sessions.items()):
+            if session._closed or device_id in self._paused_peers:
+                continue
+            peer = self._trust_store.get(device_id)
+            if peer is not None and peer.allow_send:
+                count += 1
+        return count
 
     def temporarily_disconnected_peers(self) -> frozenset[str]:
         return frozenset(self._paused_peers)
@@ -704,6 +774,8 @@ class PeerTransportManager:
 
     def broadcast_event(self, event: ClipboardEvent) -> int:
         """Send `event` to all connected paired peers allowed to receive from us."""
+        if not self._running or self._sync_paused or self._suspended:
+            return 0
         sent_count = 0
         for device_id, session in list(self._sessions.items()):
             if device_id in self._paused_peers:
@@ -770,6 +842,7 @@ class PeerTransportManager:
     async def suspend_connections_for_sleep(self) -> None:
         """Pause outbound reconnection and close live TCP sockets prior to OS sleep."""
         self._suspended = True
+        self.purge_all_outbound_queues()
         for task in list(self._reconnect_tasks.values()):
             task.cancel()
         self._reconnect_tasks.clear()

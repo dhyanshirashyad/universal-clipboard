@@ -104,7 +104,7 @@ class UniversalClipboardGUI:
         if not self._enable_tray or self._tray is not None:
             return
         snap = self.controller.snapshot()
-        self._tray = WindowsSystemTray(
+        tray = WindowsSystemTray(
             build_tray_status_model(snap),
             data_dir=self.controller.config.data_dir,
             on_open=lambda: self._dispatch_tk(self.show_from_tray),
@@ -112,7 +112,12 @@ class UniversalClipboardGUI:
             on_open_settings=lambda: self._dispatch_tk(self._open_settings_from_tray),
             on_exit=lambda: self._dispatch_tk(self.exit_application),
         )
-        self._tray.start()
+        tray_hwnd = tray.start()
+        if tray_hwnd == 0:
+            tray.stop()
+            self._tray = None
+            return
+        self._tray = tray
         self.controller.set_notification_callback(self._on_controller_notification)
 
     def _dispatch_tk(self, fn) -> None:
@@ -144,7 +149,11 @@ class UniversalClipboardGUI:
         self.open_settings()
 
     def _on_window_close_requested(self) -> None:
-        if self.controller.config.hide_to_tray_on_close and self._tray is not None:
+        if (
+            self.controller.config.hide_to_tray_on_close
+            and self._tray is not None
+            and self._tray.hwnd != 0
+        ):
             self.hide_to_tray()
             return
         self.exit_application()
@@ -503,7 +512,7 @@ class UniversalClipboardGUI:
         if hasattr(self, "lbl_close_hint"):
             hint = (
                 "Closing window (X) hides to system tray · Sync stays active"
-                if (snap.hide_to_tray_on_close and self._enable_tray)
+                if (snap.hide_to_tray_on_close and self._enable_tray and self._tray is not None and self._tray.hwnd != 0)
                 else "Closing window (X) exits Universal Clipboard"
             )
             self.lbl_close_hint.config(text=hint)
@@ -712,6 +721,44 @@ class UniversalClipboardGUI:
                 fg=status_color,
                 bg=p.card_alt_bg,
             ).pack(anchor=tk.W)
+
+            btn_col = tk.Frame(row, bg=p.card_alt_bg)
+            btn_col.pack(side=tk.RIGHT, padx=(8, 0))
+            make_flat_button(
+                btn_col,
+                text="Revoke Trust",
+                command=lambda did=peer.device_id, nm=peer.device_name: self._confirm_revoke_peer(did, nm),
+                palette=p,
+                danger=True,
+                font=FONT_SMALL,
+                padx=8,
+                pady=3,
+            ).pack(side=tk.RIGHT)
+            make_flat_button(
+                btn_col,
+                text="Reconnect" if temp_disconnected else "Disconnect",
+                command=lambda did=peer.device_id, off=temp_disconnected: self._toggle_disconnect_peer(did, off),
+                palette=p,
+                font=FONT_SMALL,
+                padx=8,
+                pady=3,
+            ).pack(side=tk.RIGHT, padx=(0, 6))
+
+    def _toggle_disconnect_peer(self, device_id: str, currently_disconnected: bool) -> None:
+        if currently_disconnected:
+            self.controller.reconnect_peer_sync(device_id)
+        else:
+            self.controller.disconnect_peer_sync(device_id)
+        self.refresh()
+
+    def _confirm_revoke_peer(self, device_id: str, device_name: str) -> None:
+        if messagebox.askyesno(
+            "Revoke Device Trust",
+            f"Permanently revoke trust for '{device_name}'?\n\nThis closes the encrypted session immediately and blocks future connections until you pair again.",
+            parent=self.root,
+        ):
+            self.controller.revoke_peer_sync(device_id)
+            self.refresh()
 
     def _refresh_inbox(self, snap: AppStatusSnapshot) -> None:
         p = self.palette
