@@ -37,24 +37,19 @@ This threat model applies the privacy and security principles from **Part II.5**
 
 ## 3. Summary of Explicit Security Caveats for Users
 
-- **Version 0.2.0 (building on v0.1.0/v0.1.1) has not undergone an external third-party security audit.**
+- **Version 0.2.1 (see [SECURITY_AUDIT_V021.md](SECURITY_AUDIT_V021.md) & [SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md)) has not undergone an external third-party security audit.**
 - **Local-user compromise**: Any process executing as your own Windows user account has OS permissions to read your clipboard directly (`MITRE ATT&CK T1115 [S6]`) and invoke DPAPI as your user.
-- **Plaintext in memory & Inbox**: Received clipboard items held in the in-memory `Inbox` reside in process RAM until evicted (`max 25` items) or process exit.
-- **Plaintext temp key flash**: Python's stdlib `ssl.SSLContext.load_cert_chain` requires a file path on disk; `identity.py` creates, loads, zero-fills, and deletes a temporary file within milliseconds at startup. On NTFS/SSD wear-leveling, zero-overwrite cannot guarantee physical flash erasure. (Future versions using `pyOpenSSL`/Rust `rustls` can load keys strictly in memory.)
+- **Plaintext in memory & Inbox**: Received clipboard items held in the in-memory `Inbox` reside in process RAM until evicted (`max 25` items), cleared via **Remove Peer** (purges that peer's queued items), or cleared on exit (`stop_async`).
+- **Plaintext temp key flash**: Python's stdlib `ssl.SSLContext.load_cert_chain` requires a file path on disk; `identity.py` creates a `0o600` temp file, loads, overwrites with zeros in a scrubbed `bytearray` `finally` block, and deletes it within milliseconds at startup. On NTFS/SSD wear-leveling, zero-overwrite cannot guarantee physical flash erasure. (Future versions using `pyOpenSSL`/Rust `rustls` can load keys strictly in memory.)
 
 ---
 
-## 4. V0.2.0 Packaging, Firewall & Networking Security Review
+## 4. V0.2.0 & V0.2.1 Packaging, Firewall & Hardening Review
 
-A targeted code-level security review for Windows packaging and multi-machine LAN operation verified the following controls and remaining boundaries:
+A comprehensive audit ([SECURITY_AUDIT_V021.md](SECURITY_AUDIT_V021.md)) verified the following controls and remaining boundaries:
 
-1. **Pairing Window Enforcement Hardened (`transport.py`)**: Fixed responder pre-allocation in `_handle_incoming_pairing` so inbound `pair_request` connections now fail immediately **before** allocating an ephemeral X25519 keypair or sending `pair_challenge` unless a PIN challenge is actively open.
-2. **Packaging & Credential Hygiene (`build_windows.ps1`, `SettingsStore`)**:
-   - Separate `SettingsStore` (`%LOCALAPPDATA%\UniversalClipboard\default\settings.json`) persists non-secret booleans and UI theme only — never private keys, peer secrets, PINs, or clipboard text.
-   - Build pipeline explicitly excludes `.uclip-data/`, `*.dpapi`, `*.pem`, and `trusted_peers*` and fails the build if any match inside `packaging/`, `build/`, or `dist/`.
-   - First boot on each computer independently generates a fresh Ed25519 keypair under Windows DPAPI.
-3. **Firewall & Network Exposure (`0.0.0.0:47831`)**:
-   - Listening on all interfaces exposes TCP port `47831` on every local subnet (Wi-Fi, Ethernet, VPN, WSL). Any peer failing pinned TLS fingerprint + `Ed25519` signature + `sync_ready` is rejected cleanly (`unpaired_or_untrusted_device`).
-   - Still, **no OS firewall modification is performed automatically**, and unauthenticated TLS handshake floods against `47831` are bounded only by `connect_timeout_seconds = 5.0` and frame ceilings (`2 MiB`), without per-IP rate limiting in v0.2.
-   - **Operational rule**: Always choose **Private networks** (never *Public*) when allowing `UniversalClipboard.exe` in Windows Defender Firewall.
-4. **Unsigned Binary / SmartScreen Trade-off**: Because the V0.2 portable `.exe` is unsigned, users must verify binary provenance locally (e.g., SHA-256 hash or local build) rather than bypassing SmartScreen blindly on arbitrary downloads.
+1. **Pairing Window & Concurrency Enforcement (`transport.py`, `pairing.py`)**: Inbound `pair_request` connections fail immediately before key allocation when no PIN challenge is active, and `_pairing_lock` prevents concurrent pairing race conditions. Both Initiator and Responder screens now display identical SAS + pinned SHA-256 fingerprint prefixes.
+2. **Fail-Closed Identity & Trust Integrity (`identity.py`, `trust_store.py`)**: Refuses silently regenerating a new `device_id` when existing certs/trust stores remain without a private key, verifies `SHA-256(ed25519_pub) == device_id` and 32-byte key material on every store load/save, and blocks silent certificate replacement (`TrustStoreError`).
+3. **Pre-Auth DoS & Flood Limits (`config.py`, `transport.py`)**: Restricts pre-authentication reads to `16 KiB` (`max_handshake_frame_bytes`), caps concurrent inbound sockets (`32`), and enforces sliding-window per-IP throttling after `12` failed/malformed attempts in `30s`.
+4. **Packaging & Credential Hygiene (`build_windows.ps1`, `SettingsStore`)**: Non-secret preferences live cleanly in `settings.json`; PyInstaller builds are audited for 0 leaked `.dpapi`/`.pem`/secret files. See [SECURITY_AUDIT_V021.md](SECURITY_AUDIT_V021.md) for the `Get-AuthenticodeSignature Status: NotSigned` Windows SmartScreen root-cause analysis.
+5. **Firewall & Network Exposure (`0.0.0.0:47831`)**: Listening on all interfaces exposes TCP port `47831` on local subnets; unpaired `sync_hello` frames fail closed (`unpaired_or_untrusted_device`). Users should allow access **only on Private networks** in Windows Defender Firewall.

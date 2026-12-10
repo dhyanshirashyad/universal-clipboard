@@ -1,14 +1,15 @@
-# Universal Clipboard — Windows Prototype (v0.2.0)
+# Universal Clipboard — Windows Prototype (v0.2.1)
 
 An educational, security-first, modular prototype for Windows-to-Windows local-network plain-text clipboard synchronization, grounded directly in the project's foundational research (*Clipboard Project — Foundational Research and Technical Education*, Dec 8, 2026).
 
-> **Verified Platform Scope (v0.2.0)**: Native clipboard monitoring, Windows DPAPI key protection, TLS 1.3 + ChaCha20-Poly1305 sync, multi-NIC mDNS discovery, multi-process IPC, simplified Light/Dark Tkinter frontend, and standalone PyInstaller executable (`dist/UniversalClipboard.exe`) are **tested and verified on Windows 11 (`x86_64`)**. Physical two-computer cross-machine sync on two separate Windows PCs awaits execution on a second PC using [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](docs/PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md). Secondary prototype skeletons for Linux/macOS and mobile compatibility notes remain documented but **untested**.
+> **Verified Platform Scope (v0.2.1)**: Native clipboard monitoring, Windows DPAPI key protection, hardened TLS 1.3 + ChaCha20-Poly1305 sync, multi-NIC mDNS discovery, multi-process IPC, simplified Light/Dark Tkinter frontend, comprehensive V0.2.1 security audit controls, and standalone PyInstaller executable (`dist/UniversalClipboard.exe`) are **tested and verified on Windows 11 (`x86_64`)**. Prior V0.2 physical two-laptop synchronization succeeded as reported by the user; V0.2.1 physical re-validation awaits execution on both laptops using [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](docs/PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md). Secondary prototype skeletons for Linux/macOS and mobile compatibility notes remain **untested**.
 
 ---
 
-## Key Capabilities (v0.2.0)
+## Key Capabilities (v0.2.1)
 
-- **Standalone Windows Executable (`UniversalClipboard.exe`)**: Packaged cleanly with custom app icon (`packaging/assets/uclip.ico`), zero external runtime dependencies, zero embedded keys/credentials, automatic `%LOCALAPPDATA%\UniversalClipboard\default` storage, and persistent `settings.json` preferences.
+- **Hardened Security Architecture (New in v0.2.1)**: Fail-closed Ed25519/DPAPI identity & trust store validation preventing silent replacement, strict **16 KiB** pre-auth handshake ceiling (`OP_NO_COMPRESSION`, TLS 1.3-only), concurrent socket cap (`32`), per-IP auth failure throttling, serialized pairing handshake lock, mutual **Responder + Initiator 6-digit SAS** & certificate SHA-256 verification, Inbox purge on peer removal, and **Temporary Disconnect** vs. **Pause Sync** vs. **Permanent Remove** controls.
+- **Standalone Windows Executable (`UniversalClipboard.exe`)**: Packaged cleanly with custom app icon (`packaging/assets/uclip.ico`), honest PE VersionInfo metadata, zero external runtime dependencies, zero embedded keys/credentials, automatic `%LOCALAPPDATA%\UniversalClipboard\default` storage, and persistent `settings.json` preferences.
 - **Reliable Physical Two-PC Networking**:
   - `ifaddr`-powered LAN IPv4 ranking (`discovery/network_info.py`) that skips APIPA (`169.254.*`) links, prioritizes same-subnet Wi-Fi/Ethernet IPs over WSL/Hyper-V/VPN adapters, and adds read-only Windows Defender Firewall profile inspection (*Public* vs. *Private*).
   - Fixed default listen port **`47831`** with automatic ephemeral fallback if busy locally, plus `TCP_NODELAY`, `SO_KEEPALIVE`, background wake/IP-change detection, and **Network & Firewall Help** dialog.
@@ -39,7 +40,7 @@ powershell -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1
 ```
 Output artifacts (ignored by Git, audited for zero bundled secrets):
 - `dist\UniversalClipboard.exe` (`--onefile --windowed`, launches GUI cleanly on double-click)
-- `dist\UniversalClipboard-v0.2.0-win64-portable.zip` (`.exe` + installation & pairing guides)
+- `dist\UniversalClipboard-v0.2.1-win64-portable.zip` (`.exe` + installation, pairing & security architecture guides)
 
 ---
 
@@ -59,7 +60,7 @@ $env:PYTHONPATH = "$PWD\src"
 ```powershell
 .\.venv\Scripts\pytest.exe tests -v -s -rs
 ```
-Expected result in a standard Windows desktop session: **`22 passed`**. *(Inside restricted sandboxes, `test_windows_win32_clipboard_adapter_live` skips cleanly with `winerror=5`.)*
+Expected result in a standard Windows desktop session: **`27 passed`**. *(Inside restricted sandboxes, `test_windows_win32_clipboard_adapter_live` skips cleanly with `winerror=5`.)*
 
 ### 3. Run the Self-Contained Dual-Instance Loopback Demo
 ```powershell
@@ -109,11 +110,13 @@ Type `help` in the daemon console for commands (`pair`, `peers`, `inbox`, `apply
   - `network/` — `framing.py`, `transport.py`
   - `app/` — `controller.py`, `cli.py`, `gui.py`, `theme.py`, `pairing_dialog.py`, `settings_dialog.py`, `developer_window.py`, `network_help_dialog.py`
 - **Windows Packaging (`packaging/`)**:
-  - `make_icon.py`, `win_entry.py`, `universal_clipboard.spec`, `build_windows.ps1`, `assets/uclip.ico`
+  - `make_icon.py`, `win_entry.py`, `universal_clipboard.spec`, `file_version_info.txt`, `build_windows.ps1`, `assets/uclip.ico`
 - **Automated Tests (`tests/`)**:
-  - `test_crypto_and_storage.py`, `test_sync_engine.py`, `test_network_and_e2e.py`, `test_multiprocess_ipc.py`, `test_gui_v011.py`, `test_v02_networking_and_packaging.py`
+  - `test_crypto_and_storage.py`, `test_sync_engine.py`, `test_network_and_e2e.py`, `test_multiprocess_ipc.py`, `test_gui_v011.py`, `test_v02_networking_and_packaging.py`, `test_security_audit_v021.py`
 - **Deliverable Documentation (`docs/`)**:
-  - [WINDOWS_INSTALLATION_GUIDE.md](docs/WINDOWS_INSTALLATION_GUIDE.md) — Non-technical installation, first-run firewall, AppData layout & removal
+  - [SECURITY_ARCHITECTURE.md](docs/SECURITY_ARCHITECTURE.md) — Complete educational security guide + Mermaid diagrams for trust, pairing, TLS 1.3 + AEAD & revocation
+  - [SECURITY_AUDIT_V021.md](docs/SECURITY_AUDIT_V021.md) — Severity-rated findings, dependency OSV audit, SmartScreen investigation & V0.2 vs. V0.2.1 metrics
+  - [WINDOWS_INSTALLATION_GUIDE.md](docs/WINDOWS_INSTALLATION_GUIDE.md) — Non-technical installation, first-run firewall, upgrade & removal
   - [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](docs/PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md) — Two-PC pairing walkthrough, troubleshooting & printable physical test checklist
   - [DEPENDENCIES_AND_TECH.md](docs/DEPENDENCIES_AND_TECH.md) — Runtime, libraries, licenses, OS APIs, and protocols
   - [ARCHITECTURE.md](docs/ARCHITECTURE.md) — System & Three-Gate Mermaid architecture diagrams + concurrency model

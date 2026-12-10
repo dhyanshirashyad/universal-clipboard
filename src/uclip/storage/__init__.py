@@ -8,7 +8,7 @@ from uclip.storage.secret_store import (
     create_secret_store,
 )
 from uclip.storage.settings_store import SettingsStore
-from uclip.storage.trust_store import PairedPeer, TrustedPeerStore
+from uclip.storage.trust_store import PairedPeer, TrustStoreError, TrustedPeerStore
 
 __all__ = [
     "PairedPeer",
@@ -16,6 +16,7 @@ __all__ = [
     "SecretStore",
     "SecretStoreError",
     "SettingsStore",
+    "TrustStoreError",
     "TrustedPeerStore",
     "WindowsDpapiSecretStore",
     "create_secret_store",

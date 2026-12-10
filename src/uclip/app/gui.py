@@ -62,7 +62,7 @@ class UniversalClipboardGUI:
 
         self._dev_window: DeveloperModeWindow | None = None
         self._inbox_render_sig: tuple[tuple[str, str, bool], ...] | None = None
-        self._devices_render_sig: tuple[tuple[str, bool, bool, bool, bool], ...] | None = None
+        self._devices_render_sig: tuple[tuple[str, bool, bool, bool, bool, bool], ...] | None = None
 
         self._build_ui()
         self.controller.add_ui_listener(self._schedule_refresh)
@@ -409,8 +409,16 @@ class UniversalClipboardGUI:
     def _refresh_devices(self, snap: AppStatusSnapshot) -> None:
         p = self.palette
         session_ids = {s.device_id for s in snap.active_sessions}
+        paused_ids = snap.temporarily_disconnected_peer_ids
         sig = tuple(
-            (peer.device_id, peer.device_id in session_ids, peer.allow_send, peer.allow_receive, peer.is_simulated)
+            (
+                peer.device_id,
+                peer.device_id in session_ids,
+                peer.device_id in paused_ids,
+                peer.allow_send,
+                peer.allow_receive,
+                peer.is_simulated,
+            )
             for peer in snap.paired_peers
         )
         if sig == self._devices_render_sig:
@@ -433,6 +441,7 @@ class UniversalClipboardGUI:
 
         for peer in snap.paired_peers:
             online = peer.device_id in session_ids
+            temp_disconnected = peer.device_id in paused_ids
             row = tk.Frame(
                 self.devices_container,
                 bg=p.card_alt_bg,
@@ -471,8 +480,15 @@ class UniversalClipboardGUI:
                     pady=0,
                 ).pack(side=tk.LEFT, padx=(6, 0))
 
-            status_dot = "● Connected" if online else "○ Offline"
-            status_color = p.success if online else p.muted
+            if online:
+                status_dot = "● Connected"
+                status_color = p.success
+            elif temp_disconnected:
+                status_dot = "⏸ Disconnected (Temporary)"
+                status_color = p.warning
+            else:
+                status_dot = "○ Offline"
+                status_color = p.muted
             perms = []
             if not peer.allow_send:
                 perms.append("send off")

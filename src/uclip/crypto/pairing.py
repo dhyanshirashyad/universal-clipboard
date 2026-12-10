@@ -184,6 +184,7 @@ class PairingManager:
         self._max_attempts = max_attempts
         self._lock = threading.Lock()
         self._active_challenge: PairingChallenge | None = None
+        self._last_completed_sas_by_peer: dict[str, tuple[str, str]] = {}
 
     def start_challenge(self, custom_pin: str | None = None) -> PairingChallenge:
         """Create a fresh one-time 6-digit pairing challenge."""
@@ -200,7 +201,13 @@ class PairingManager:
         )
         with self._lock:
             self._active_challenge = challenge
+            self._last_completed_sas_by_peer.clear()
         return challenge
+
+    def last_sas_info(self, peer_device_id: str) -> tuple[str, str] | None:
+        """Return `(sas_code, cert_fingerprint_prefix)` for recently completed pairing."""
+        with self._lock:
+            return self._last_completed_sas_by_peer.get(peer_device_id)
 
     def cancel_challenge(self) -> None:
         with self._lock:
@@ -349,6 +356,10 @@ class PairingManager:
             # Single-use challenge consumed immediately on success.
             challenge.consumed = True
             self._active_challenge = None
+            self._last_completed_sas_by_peer[peer_id] = (
+                transcript.sas_code,
+                peer_cert_fp.lower()[:16],
+            )
 
         paired = PairedPeer.create(
             device_id=peer_id,

@@ -1,4 +1,4 @@
-# Physical Device Pairing, Sync, and Troubleshooting Guide (v0.2.0)
+# Physical Device Pairing, Sync, and Troubleshooting Guide (v0.2.1)
 
 This beginner-friendly guide walks through connecting **two separate Windows computers** on the same Wi-Fi or home Ethernet network using **Universal Clipboard**.
 
@@ -84,11 +84,12 @@ Use this checklist when validating `UniversalClipboard.exe` across your own two 
 | :-: | :--- | :--- | :-: |
 | **1. Clean Launch** | Launch `UniversalClipboard.exe` on PC #1 and PC #2 (no Python/Git installed on PC #2). | Both windows open without error and display distinct device names. | [ ] |
 | **2. Discovery** | On PC #1 click `+ Add Device -> Generate 6-Digit PIN`. On PC #2 click `+ Add Device -> Find Nearby Devices ->`. | PC #1 appears in PC #2's *Nearby Devices* list with `[Physical]` label (or connects via Manual IP:Port). | [ ] |
-| **3. Secure Pairing** | Enter wrong PIN once -> verify rejection; enter correct 6-digit PIN. | Wrong PIN decrements attempts; valid PIN completes with matching SAS & green `End-to-End Encrypted` banner. | [ ] |
+| **3. Secure Pairing & SAS** | Enter wrong PIN once -> verify rejection; enter correct 6-digit PIN; check **both** confirmation screens. | Wrong PIN decrements attempts; valid PIN completes with **identical 6-digit SAS + matching Cert SHA-256 prefix on both PCs** and green `End-to-End Encrypted` banner. | [ ] |
 | **4. Sync PC #1 -> PC #2** | Press `Ctrl+C` on synthetic text (`Test PC1 -> PC2 café ✓`) on PC #1; press `Ctrl+V` on PC #2. | Pastes exact Unicode text within ~10–100 ms; no infinite ping-pong loop. | [ ] |
 | **5. Sync PC #2 -> PC #1** | Press `Ctrl+C` on synthetic multiline text on PC #2; press `Ctrl+V` on PC #1. | Pastes exact multiline text on PC #1 automatically. | [ ] |
 | **6. Conflict / Inbox** | Enable *Inbox manual mode* (or copy within 1s on both PCs). | Remote item waits safely in **Clipboard Inbox**; clicking **Apply to Clipboard** applies without echoing back. | [ ] |
 | **7. Restart Persistence** | Close and reopen `UniversalClipboard.exe` on PC #2. | PC #2 retains paired status & theme, reconnects automatically on port `47831`, and first copy syncs (not marked stale). | [ ] |
 | **8. Sleep / Wake** | Put PC #2 to Sleep for 20s, wake it, wait ~10s (or click *Refresh & Retry*), then copy text. | Connection recovers automatically and clipboard sync resumes. | [ ] |
 | **9. Pause & Privacy** | Click `Pause Sync` on PC #1 and copy `"PAUSE_TEST"`; resume and copy `"-----BEGIN PRIVATE KEY-----..."`. | Neither item is transmitted to PC #2 while paused or caught by sensitive filter. | [ ] |
-| **10. Revocation** | Open `⚙ Settings -> Remove` on PC #1 for PC #2. | Active session closes immediately and PC #2 cannot reconnect without re-pairing. | [ ] |
+| **10. Temp Disconnect vs. Revoke** | In `⚙ Settings`, click **Disconnect** for PC #2 -> verify sync stops while PC #2 stays paired -> click **Reconnect** -> hold an item in Inbox -> click **Remove**. | **Disconnect/Reconnect** resumes without re-pairing; **Remove** closes session immediately, wipes held Inbox items from PC #2, and requires a brand-new PIN to re-pair. | [ ] |
+| **11. V0.2 -> V0.2.1 Upgrade** | Close V0.2.0 `.exe`, replace with V0.2.1 `.exe` on both PCs, and relaunch. | Both PCs retain existing identities/pairings cleanly without needing to re-pair. | [ ] |

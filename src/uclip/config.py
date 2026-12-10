@@ -44,8 +44,13 @@ class AppConfig:
     enable_mdns: bool = True
 
     # Protocol and payload bounds (prevents memory exhaustion / oversized sync)
-    max_text_bytes: int = 1_048_576  # 1 MiB UTF-8 plain text cap for v0.1
-    max_frame_bytes: int = 2_097_152  # 2 MiB outer TLS frame limit
+    max_text_bytes: int = 1_048_576  # 1 MiB UTF-8 plain text cap for v0.2
+    max_frame_bytes: int = 2_097_152  # 2 MiB outer TLS frame limit for authenticated sync
+    max_handshake_frame_bytes: int = 16_384  # 16 KiB strict ceiling before authentication
+    max_concurrent_inbound_connections: int = 32
+    auth_failure_limit_per_ip: int = 12
+    auth_failure_window_seconds: float = 30.0
+    auth_block_duration_seconds: float = 30.0
 
     # Ephemeral lifetime & clock bounds
     default_ttl_seconds: int = 120

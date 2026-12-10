@@ -11,10 +11,15 @@ from __future__ import annotations
 import base64
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import hashlib
 import json
 import threading
 
 from uclip.storage.secret_store import SecretStore
+
+
+class TrustStoreError(RuntimeError):
+    """Raised when the persisted trusted-peer store is corrupted or invalid."""
 
 
 @dataclass(slots=True)
@@ -87,11 +92,26 @@ class TrustedPeerStore:
 
     def _load(self) -> None:
         raw = self._store.load_secret(self._SECRET_NAME)
-        if not raw:
+        if raw is None:
             return
-        payload = json.loads(raw.decode("utf-8"))
-        for item in payload.get("peers", []):
-            peer = PairedPeer(**item)
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise TrustStoreError(f"Trusted peer store contains malformed JSON: {exc}") from exc
+        if not isinstance(payload, dict) or not isinstance(payload.get("peers"), list):
+            raise TrustStoreError("Trusted peer store schema is invalid")
+
+        for item in payload["peers"]:
+            try:
+                peer = PairedPeer(**item)
+                raw_pub = peer.ed25519_public_bytes()
+                raw_secret = peer.pair_root_secret_bytes()
+            except Exception as exc:
+                raise TrustStoreError(f"Malformed peer entry in trusted store: {exc}") from exc
+            if len(raw_pub) != 32 or len(raw_secret) != 32:
+                raise TrustStoreError("Corrupted cryptographic material in trusted peer entry")
+            if hashlib.sha256(raw_pub).hexdigest() != peer.device_id:
+                raise TrustStoreError("Trusted peer device_id does not match Ed25519 public key")
             self._peers[peer.device_id] = peer
 
     def _save(self) -> None:
@@ -117,10 +137,35 @@ class TrustedPeerStore:
                 return False
             return peer.cert_fingerprint_sha256 == cert_fingerprint_sha256.lower()
 
-    def upsert(self, peer: PairedPeer) -> None:
+    def upsert(self, peer: PairedPeer, *, allow_identity_change: bool = False) -> bool:
+        """Persist a newly verified peer, refusing silent cryptographic identity replacement.
+
+        Returns True if an existing trusted record was refreshed with matching
+        cryptographic identity, or False if this was a brand-new peer.
+        """
         with self._lock:
-            self._peers[peer.device_id] = PairedPeer(**asdict(peer))
+            raw_pub = peer.ed25519_public_bytes()
+            raw_secret = peer.pair_root_secret_bytes()
+            if len(raw_pub) != 32 or len(raw_secret) != 32 or hashlib.sha256(raw_pub).hexdigest() != peer.device_id:
+                raise TrustStoreError("Refusing to store peer whose device_id does not match Ed25519 key")
+            existing = self._peers.get(peer.device_id)
+            record = PairedPeer(**asdict(peer))
+            refreshed = existing is not None
+            if existing is not None:
+                same_identity = (
+                    existing.cert_fingerprint_sha256.lower() == record.cert_fingerprint_sha256.lower()
+                    and existing.ed25519_public_b64 == record.ed25519_public_b64
+                )
+                if not same_identity and not allow_identity_change:
+                    raise TrustStoreError(
+                        f"Refusing silent replacement of trusted certificate/key for peer {peer.short_id}"
+                    )
+                # Preserve explicit user restrictions when re-pairing the same physical device.
+                record.allow_send = existing.allow_send
+                record.allow_receive = existing.allow_receive
+            self._peers[peer.device_id] = record
             self._save()
+            return refreshed
 
     def update_endpoint(self, device_id: str, host: str, port: int) -> None:
         with self._lock:

@@ -31,6 +31,10 @@ from cryptography.x509.oid import NameOID
 from uclip.storage.secret_store import SecretStore
 
 
+class IdentityError(RuntimeError):
+    """Raised when persistent identity keys/certificates are missing or corrupted."""
+
+
 def compute_device_id(public_key: Ed25519PublicKey) -> str:
     """Derive stable device_id = SHA-256(raw 32-byte Ed25519 public key)."""
     raw = public_key.public_bytes(
@@ -100,28 +104,67 @@ class DeviceIdentity:
 
     @classmethod
     def load_or_create(cls, data_dir: Path, secret_store: SecretStore) -> "DeviceIdentity":
-        """Load existing identity from `secret_store` or generate and persist one."""
+        """Load existing identity from `secret_store` or generate one cleanly.
+
+        Security invariant (Section 7): Never silently regenerate a brand-new
+        private identity when existing certificates, trusted-peer records, or a
+        corrupted DPAPI key file already exist — fail closed instead.
+        """
         data_dir = Path(data_dir)
         data_dir.mkdir(parents=True, exist_ok=True)
         cert_path = data_dir / cls._CERT_FILE_NAME
+        trusted_peers_dpapi = data_dir / "secrets" / "trusted_peers.dpapi"
+        trusted_peers_posix = data_dir / "secrets" / "trusted_peers.secret"
 
         raw_key_pem = secret_store.load_secret(cls._KEY_SECRET_NAME)
-        if raw_key_pem is not None and cert_path.exists():
-            loaded_key = serialization.load_pem_private_key(raw_key_pem, password=None)
+        if raw_key_pem is not None:
+            try:
+                loaded_key = serialization.load_pem_private_key(raw_key_pem, password=None)
+            except Exception as exc:
+                raise IdentityError(f"Stored device private key could not be parsed: {exc}") from exc
             if not isinstance(loaded_key, Ed25519PrivateKey):
-                raise ValueError("Stored device private key is not Ed25519")
-            cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
-            # Validate cert matches private key and is not near expiry.
-            derived_id, raw_pub, _ = extract_ed25519_pub_from_cert_der(
-                cert.public_bytes(serialization.Encoding.DER)
-            )
+                raise IdentityError("Stored device private key is not Ed25519")
+
+            expected_id = compute_device_id(loaded_key.public_key())
             expected_pub = loaded_key.public_key().public_bytes(
                 serialization.Encoding.Raw, serialization.PublicFormat.Raw
             )
-            if raw_pub == expected_pub and derived_id == compute_device_id(loaded_key.public_key()):
+
+            if cert_path.exists():
+                try:
+                    cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+                    derived_id, raw_pub, _ = extract_ed25519_pub_from_cert_der(
+                        cert.public_bytes(serialization.Encoding.DER)
+                    )
+                except Exception as exc:
+                    # Only re-issue cert from the SAME private key if the cert expired,
+                    # not if the cert belongs to a completely mismatched public key.
+                    if "expired" in str(exc).lower():
+                        cert = cls._build_self_signed_cert(loaded_key)
+                        cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+                        return cls(loaded_key, cert, cert_path)
+                    raise IdentityError(f"Existing device certificate is invalid/corrupted: {exc}") from exc
+
+                if raw_pub != expected_pub or derived_id != expected_id:
+                    raise IdentityError(
+                        "Device certificate does not match stored private key; refusing silent identity reset"
+                    )
                 return cls(loaded_key, cert, cert_path)
 
-        # Generate fresh Ed25519 keypair and X.509 self-signed certificate.
+            # Private key exists cleanly while public cert was deleted: reconstruct cert
+            # deterministically from the SAME key so device_id never silently changes.
+            cert = cls._build_self_signed_cert(loaded_key)
+            cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+            return cls(loaded_key, cert, cert_path)
+
+        # Fail closed if peer trust records or a certificate exist without the private key.
+        if cert_path.exists() or trusted_peers_dpapi.exists() or trusted_peers_posix.exists():
+            raise IdentityError(
+                "Private identity key is missing while existing certificate or trusted peers exist; "
+                "refusing to silently regenerate identity"
+            )
+
+        # Fresh installation: generate independent Ed25519 keypair and X.509 certificate.
         private_key = Ed25519PrivateKey.generate()
         key_pem = private_key.private_bytes(
             encoding=serialization.Encoding.PEM,
@@ -142,7 +185,7 @@ class DeviceIdentity:
         subject = issuer = x509.Name(
             [
                 x509.NameAttribute(NameOID.COMMON_NAME, device_id),
-                x509.NameAttribute(NameOID.ORGANIZATION_NAME, "UniversalClipboard-v0.1"),
+                x509.NameAttribute(NameOID.ORGANIZATION_NAME, "UniversalClipboard-v0.2"),
             ]
         )
         return (
@@ -207,6 +250,8 @@ class DeviceIdentity:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER if is_server else ssl.PROTOCOL_TLS_CLIENT)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_3
         ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+        if hasattr(ssl, "OP_NO_COMPRESSION"):
+            ctx.options |= ssl.OP_NO_COMPRESSION
 
         # We use TLS 1.3 for transport secrecy and verify peer identity explicitly
         # via pinned Ed25519 X.509 SHA-256 fingerprints (`tls-server-end-point`
@@ -217,10 +262,12 @@ class DeviceIdentity:
         ctx.verify_mode = ssl.CERT_NONE
         _ = purpose
 
-        key_pem = self._private_key.private_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PrivateFormat.PKCS8,
-            encryption_algorithm=serialization.NoEncryption(),
+        key_pem = bytearray(
+            self._private_key.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.PKCS8,
+                encryption_algorithm=serialization.NoEncryption(),
+            )
         )
         tmp_path: str | None = None
         try:
@@ -229,15 +276,24 @@ class DeviceIdentity:
                 suffix=".pem",
                 dir=str(self._cert_pem_path.parent),
             )
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
             with os.fdopen(fd, "wb") as f:
                 f.write(key_pem)
+                f.flush()
             ctx.load_cert_chain(certfile=str(self._cert_pem_path), keyfile=tmp_path)
         finally:
-            # Best-effort scrub & removal of ephemeral key material.
+            # Best-effort scrub & removal of ephemeral key material (RAM + temp file).
+            key_len = len(key_pem)
+            for idx in range(key_len):
+                key_pem[idx] = 0
             if tmp_path and os.path.exists(tmp_path):
                 try:
                     with open(tmp_path, "wb") as wipe:
-                        wipe.write(b"\x00" * len(key_pem))
+                        wipe.write(b"\x00" * key_len)
+                        wipe.flush()
                 except OSError:
                     pass
                 try:

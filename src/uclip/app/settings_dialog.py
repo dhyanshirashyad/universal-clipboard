@@ -161,7 +161,16 @@ class SettingsDialog:
             ).pack(side=tk.LEFT, padx=(14, 0))
 
         # Section 4: Device Permissions & Removal
-        dev_card = self._make_card(wrap, "Device Permissions & Removal", expand=False)
+        dev_card = self._make_card(wrap, "Device Permissions, Disconnect & Revocation", expand=False)
+        tk.Label(
+            dev_card,
+            text="Pause Sync stops all clipboard sharing temporarily. Disconnect closes one device's connection while keeping trust keys. Remove permanently revokes trust until re-paired.",
+            font=FONT_SMALL,
+            fg=p.muted,
+            bg=p.card_bg,
+            wraplength=470,
+            justify=tk.LEFT,
+        ).pack(anchor=tk.W, pady=(0, 8))
         self.devices_frame = tk.Frame(dev_card, bg=p.card_bg)
         self.devices_frame.pack(fill=tk.X)
         self._render_devices()
@@ -213,7 +222,9 @@ class SettingsDialog:
         for child in self.devices_frame.winfo_children():
             child.destroy()
 
-        peers = self.controller.trust_store.list_peers()
+        snap = self.controller.snapshot()
+        peers = snap.paired_peers
+        disconnected_ids = snap.temporarily_disconnected_peer_ids
         if not peers:
             tk.Label(
                 self.devices_frame,
@@ -235,9 +246,10 @@ class SettingsDialog:
             )
             row.pack(fill=tk.X, pady=3)
             kind = "Simulated" if peer.is_simulated else "Physical"
+            is_temp_off = peer.device_id in disconnected_ids
             tk.Label(
                 row,
-                text=f"{peer.device_name} ({kind})",
+                text=f"{peer.device_name} ({kind} · {peer.short_id})",
                 font=FONT_BODY_BOLD,
                 fg=p.text,
                 bg=p.card_alt_bg,
@@ -262,6 +274,15 @@ class SettingsDialog:
                 padx=8,
                 pady=3,
             ).pack(side=tk.RIGHT)
+            make_flat_button(
+                row,
+                text="Reconnect" if is_temp_off else "Disconnect",
+                command=lambda did=peer.device_id, off=is_temp_off: self._toggle_disconnect_peer(did, off),
+                palette=p,
+                font=FONT_SMALL,
+                padx=8,
+                pady=3,
+            ).pack(side=tk.RIGHT, padx=(0, 6))
             tk.Checkbutton(
                 row,
                 text="Receive",
@@ -284,6 +305,15 @@ class SettingsDialog:
                 activebackground=p.card_alt_bg,
                 font=FONT_SMALL,
             ).pack(side=tk.RIGHT, padx=(4, 4))
+
+    def _toggle_disconnect_peer(self, device_id: str, currently_disconnected: bool) -> None:
+        if currently_disconnected:
+            self.controller.reconnect_peer_sync(device_id)
+        else:
+            self.controller.disconnect_peer_sync(device_id)
+        self._render_devices()
+        if self.on_changed is not None:
+            self.on_changed()
 
     def _remove_peer(self, device_id: str, device_name: str) -> None:
         if messagebox.askyesno(

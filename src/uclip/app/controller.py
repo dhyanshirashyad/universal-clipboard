@@ -54,6 +54,7 @@ class AppStatusSnapshot:
     discovered_peers: list[DiscoveredPeer]
     paired_peers: list[PairedPeer]
     active_sessions: list[PeerSessionInfo]
+    temporarily_disconnected_peer_ids: frozenset[str]
     inbox: list[InboxItem]
     stats: SyncStats
     sync_enabled: bool
@@ -121,6 +122,7 @@ class ApplicationController:
             on_remote_event=self._handle_remote_event,
             on_receipt=self._handle_receipt,
             on_peers_changed=self._notify_ui,
+            on_peer_revoked=self.sync_engine.purge_peer_state,
             get_lamport_clock=lambda: self.sync_engine.lamport_clock,
             on_peer_sync_ready=self._on_peer_sync_ready,
             local_is_simulated=local_is_sim,
@@ -285,6 +287,7 @@ class ApplicationController:
         self.clipboard.stop()
         await self.discovery.stop()
         await self.transport.stop()
+        self.sync_engine.clear_inbox()
         self._notify_ui()
 
     async def _network_watch_loop(self) -> None:
@@ -411,8 +414,24 @@ class ApplicationController:
         return fut.result(timeout=timeout)
 
     def revoke_peer_sync(self, device_id: str, timeout: float = 5.0) -> bool:
+        self.sync_engine.purge_peer_state(device_id)
         fut = self.submit_coro(self.transport.revoke_peer(device_id))
         return bool(fut.result(timeout=timeout))
+
+    def disconnect_peer_sync(self, device_id: str, timeout: float = 5.0) -> bool:
+        """Temporarily disconnect a paired peer while keeping its trust credentials intact."""
+        fut = self.submit_coro(self.transport.disconnect_peer(device_id))
+        return bool(fut.result(timeout=timeout))
+
+    def reconnect_peer_sync(self, device_id: str) -> bool:
+        """Reconnect a temporarily disconnected peer without re-pairing."""
+        if self._loop is not None and self._loop.is_running():
+            self._loop.call_soon_threadsafe(self.transport.reconnect_peer, device_id)
+            return True
+        return self.transport.reconnect_peer(device_id)
+
+    def clear_inbox(self) -> int:
+        return self.sync_engine.clear_inbox()
 
     def connect_peer_sync(self, host: str, port: int, device_id: str) -> None:
         if self._loop is not None:
@@ -503,6 +522,7 @@ class ApplicationController:
             discovered_peers=self.discovery.discovered_peers(),
             paired_peers=self.trust_store.list_peers(),
             active_sessions=self.transport.active_sessions(),
+            temporarily_disconnected_peer_ids=self.transport.temporarily_disconnected_peers(),
             inbox=self.sync_engine.list_inbox(),
             stats=self.sync_engine.stats,
             sync_enabled=self.config.sync_enabled,

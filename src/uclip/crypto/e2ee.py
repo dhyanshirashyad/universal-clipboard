@@ -253,8 +253,8 @@ class SessionCipher:
         try:
             nonce = base64.b64decode(envelope.nonce_b64.encode("ascii"), validate=True)
             ciphertext = base64.b64decode(envelope.ciphertext_b64.encode("ascii"), validate=True)
-        except Exception as exc:
-            raise CipherError("Malformed base64 in encrypted envelope") from exc
+        except Exception:
+            raise CipherError("Malformed base64 in encrypted envelope") from None
 
         if len(nonce) != 12:
             raise CipherError("Invalid AEAD nonce length")
@@ -262,15 +262,18 @@ class SessionCipher:
             raise CipherError("Nonce counter suffix does not match msg_counter")
 
         try:
-            plaintext = self._recv_aead.decrypt(nonce, ciphertext, envelope.aad_bytes())
-        except InvalidTag as exc:
-            raise CipherError("AEAD authentication tag verification failed") from exc
+            plaintext = bytearray(self._recv_aead.decrypt(nonce, ciphertext, envelope.aad_bytes()))
+        except InvalidTag:
+            raise CipherError("AEAD authentication tag verification failed") from None
 
         self._highest_recv_counter = envelope.msg_counter
         try:
-            decoded = json.loads(plaintext.decode("utf-8"))
-        except Exception as exc:
-            raise CipherError("Decrypted payload is not valid UTF-8 JSON") from exc
+            decoded = json.loads(bytes(plaintext).decode("utf-8"))
+        except Exception:
+            raise CipherError("Decrypted payload is not valid UTF-8 JSON") from None
+        finally:
+            for idx in range(len(plaintext)):
+                plaintext[idx] = 0
         if not isinstance(decoded, dict):
             raise CipherError("Decrypted payload must be a JSON object")
         return decoded

@@ -436,6 +436,28 @@ class SyncEngine:
             self._notify_state_change()
         return removed
 
+    def purge_peer_state(self, peer_device_id: str) -> int:
+        """Remove held Inbox items and session cursors for a revoked/removed peer."""
+        removed_count = 0
+        with self._lock:
+            self._last_remote_order_by_origin.pop(peer_device_id, None)
+            kept = [item for item in self._inbox if item.event.origin_device_id != peer_device_id]
+            removed_count = len(self._inbox) - len(kept)
+            self._inbox.clear()
+            self._inbox.extend(kept)
+        if removed_count:
+            self._notify_state_change()
+        return removed_count
+
+    def clear_inbox(self) -> int:
+        """Clear all items from the in-memory Inbox (minimizes retained clipboard text)."""
+        with self._lock:
+            count = len(self._inbox)
+            self._inbox.clear()
+        if count:
+            self._notify_state_change()
+        return count
+
     def _apply_with_loop_guard(self, text: str, content_sha256: str) -> tuple[bool, str]:
         self.loop_guard.begin_own_write(content_sha256)
         seq_after: int | None = None

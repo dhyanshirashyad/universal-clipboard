@@ -6,7 +6,7 @@ from uclip.crypto.e2ee import (
     ReplayError,
     SessionCipher,
 )
-from uclip.crypto.identity import DeviceIdentity, extract_ed25519_pub_from_cert_der
+from uclip.crypto.identity import DeviceIdentity, IdentityError, extract_ed25519_pub_from_cert_der
 from uclip.crypto.pairing import (
     PairingChallenge,
     PairingError,
@@ -18,6 +18,7 @@ __all__ = [
     "CipherError",
     "DeviceIdentity",
     "EncryptedEnvelope",
+    "IdentityError",
     "PairingChallenge",
     "PairingError",
     "PairingManager",

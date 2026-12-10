@@ -192,6 +192,9 @@ class GuidedPairingDialog:
         self._clear()
         p = self.palette
         self._initial_peer_ids = {peer.device_id for peer in self.controller.trust_store.list_peers()}
+        self._initial_paired_times = {
+            peer.device_id: peer.paired_at_iso for peer in self.controller.trust_store.list_peers()
+        }
         ch = self.controller.start_pairing()
         snap = self.controller.snapshot()
 
@@ -269,13 +272,20 @@ class GuidedPairingDialog:
 
         def poll_wait() -> None:
             current_peers = self.controller.trust_store.list_peers()
-            new_peers = [pr for pr in current_peers if pr.device_id not in self._initial_peer_ids]
-            if new_peers:
-                newest = new_peers[-1]
+            new_or_refreshed = [
+                pr
+                for pr in current_peers
+                if pr.device_id not in self._initial_peer_ids
+                or self._initial_paired_times.get(pr.device_id) != pr.paired_at_iso
+            ]
+            if new_or_refreshed:
+                newest = new_or_refreshed[-1]
+                sas_info = self.controller.pairing_manager.last_sas_info(newest.device_id)
                 self._show_step_confirmed(
                     peer_name=newest.device_name,
                     is_simulated=newest.is_simulated,
-                    sas_code=None,
+                    sas_code=sas_info[0] if sas_info else None,
+                    cert_fp_short=(sas_info[1] if sas_info else newest.cert_fingerprint_sha256[:16]),
                 )
                 return
             active = self.controller.pairing_manager.active_challenge()
@@ -513,6 +523,7 @@ class GuidedPairingDialog:
                             peer_name=peer.device_name,
                             is_simulated=peer.is_simulated,
                             sas_code=sas,
+                            cert_fp_short=peer.cert_fingerprint_sha256[:16],
                         ),
                     )
                 except Exception as exc:
@@ -538,7 +549,14 @@ class GuidedPairingDialog:
         btn_pair.pack(side=tk.RIGHT)
         entry_pin.bind("<Return>", lambda _e: submit_pin())
 
-    def _show_step_confirmed(self, *, peer_name: str, is_simulated: bool, sas_code: str | None) -> None:
+    def _show_step_confirmed(
+        self,
+        *,
+        peer_name: str,
+        is_simulated: bool,
+        sas_code: str | None,
+        cert_fp_short: str = "",
+    ) -> None:
         self._clear()
         p = self.palette
         self._pairing_in_flight = False
@@ -577,13 +595,21 @@ class GuidedPairingDialog:
                 fg=p.accent,
                 bg=p.card_bg,
             ).pack(pady=(12, 2))
+            if cert_fp_short:
+                tk.Label(
+                    card,
+                    text=f"Pinned Peer Fingerprint: {cert_fp_short}...",
+                    font=FONT_MONO,
+                    fg=p.muted,
+                    bg=p.card_bg,
+                ).pack(pady=(0, 4))
             tk.Label(
                 card,
-                text="Optional check: confirm this 6-digit code matches the pairing log on the other device.",
+                text="Verify this 6-digit code matches the other computer to confirm no intermediary intercepted pairing.",
                 font=FONT_SMALL,
                 fg=p.muted,
                 bg=p.card_bg,
-                wraplength=390,
+                wraplength=410,
             ).pack()
 
         footer = tk.Frame(self.container, bg=p.bg)

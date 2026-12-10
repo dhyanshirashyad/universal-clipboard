@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sys
 
 import pytest
@@ -58,10 +59,12 @@ def test_device_identity_persists_and_signs(tmp_path):
 def test_trusted_peer_store_crud_and_revocation(tmp_path):
     store = create_secret_store(tmp_path / "secrets")
     ts = TrustedPeerStore(store)
+    pub_bytes = b"\x01" * 32
+    peer_id = hashlib.sha256(pub_bytes).hexdigest()
     peer = PairedPeer.create(
-        device_id="a" * 64,
+        device_id=peer_id,
         device_name="PeerA",
-        ed25519_public_bytes=b"\x01" * 32,
+        ed25519_public_bytes=pub_bytes,
         cert_fingerprint_sha256="b" * 64,
         pair_root_secret=b"\x02" * 32,
         last_host="127.0.0.1",
@@ -70,17 +73,17 @@ def test_trusted_peer_store_crud_and_revocation(tmp_path):
     ts.upsert(peer)
 
     reloaded = TrustedPeerStore(store)
-    loaded = reloaded.get("a" * 64)
+    loaded = reloaded.get(peer_id)
     assert loaded is not None
     assert loaded.device_name == "PeerA"
-    assert reloaded.is_trusted_cert("a" * 64, "B" * 64)
-    assert not reloaded.is_trusted_cert("a" * 64, "c" * 64)
+    assert reloaded.is_trusted_cert(peer_id, "B" * 64)
+    assert not reloaded.is_trusted_cert(peer_id, "c" * 64)
 
-    assert reloaded.set_permissions("a" * 64, allow_send=False)
-    assert reloaded.get("a" * 64).allow_send is False
+    assert reloaded.set_permissions(peer_id, allow_send=False)
+    assert reloaded.get(peer_id).allow_send is False
 
-    assert reloaded.revoke("a" * 64)
-    assert reloaded.get("a" * 64) is None
+    assert reloaded.revoke(peer_id)
+    assert reloaded.get(peer_id) is None
 
 
 def test_session_cipher_aead_tamper_and_replay():

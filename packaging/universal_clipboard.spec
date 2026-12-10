@@ -53,4 +53,5 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=str(ICON_PATH),
+    version=str(ROOT / "packaging" / "file_version_info.txt"),
 )

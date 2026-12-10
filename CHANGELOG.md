@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.1] - 2026-12-09
+
+### Security Hardening & Fixes
+- **Fail-Closed Identity & Trust Store Integrity (`src/uclip/crypto/identity.py`, `src/uclip/storage/trust_store.py`)**: Refused silently regenerating a fresh Ed25519 identity when existing certs or trusted peers exist without a private key (`IdentityError`), deterministically rebuilt `device_cert.pem` from existing valid private keys if missing, enforced `SHA-256(ed25519_pub) == device_id` and 32-byte key validation on every store load/upsert (`TrustStoreError`), blocked silent certificate fingerprint replacement, and preserved `allow_send`/`allow_receive` flags during authorized re-pairing.
+- **Network Pre-Auth Bounds, Concurrency Caps & Rate Limiting (`src/uclip/config.py`, `src/uclip/network/transport.py`)**: Enforced `max_handshake_frame_bytes = 16_384` on unauthenticated handshakes (`128x` lower than the `2 MiB` sync frame cap), capped inbound connections (`max_concurrent_inbound_connections = 32`), added sliding-window per-IP failure throttling (`auth_failure_limit_per_ip = 12` per `30s`), serialized responder pairing via `_pairing_lock` to reject concurrent pairing races cleanly, enabled `ssl.OP_NO_COMPRESSION`, and pruned stale `_pending_sent_times` entries.
+- **Mutual SAS + Fingerprint Display & Temporary Disconnect Controls (`src/uclip/crypto/pairing.py`, `src/uclip/app/{pairing_dialog,settings_dialog,gui,controller}.py`)**: Displayed identical 6-digit SAS and 16-char SHA-256 peer cert fingerprint prefixes on both Initiator and Responder confirmation screens; added explicit temporary `Disconnect` / `Reconnect` per-device controls alongside global `Pause Sync` and permanent `Remove` (with automatic Inbox purge of revoked peer items via `purge_peer_state`).
+- **Privacy & Cryptographic Hygiene (`src/uclip/crypto/e2ee.py`, `src/uclip/sync/policy.py`, `src/uclip/app/controller.py`)**: Suppressed chained JSON/tag decode tracebacks (`from None`), zero-scrubbed temporary `bytearray` buffers in `finally`, cleared in-memory `Inbox` on clean exit (`stop_async`), expanded token heuristics (`sk-proj-`, `sk-ant-`, `xox*`, `ASIA*`), and added Windows PE VersionInfo (`packaging/file_version_info.txt`).
+
+### Added
+- **Security Test Suite (`tests/test_security_audit_v021.py`)**: Added 5 automated adversarial/regression tests (TLS 1.2 downgrade block, 16 KiB pre-auth ceiling, impersonation/concurrent pairing race, IP failure rate-limiting, fail-closed storage/anti-replacement, and Temp Disconnect vs. Pause vs. Revoke + Inbox purge).
+- **Security Architecture & Audit Deliverables (`docs/SECURITY_ARCHITECTURE.md`, `docs/SECURITY_AUDIT_V021.md`)**: Documented trust boundaries, protocol sequence diagrams, OSV.dev 19-package audit (`0` advisories), static AST audit (`0` hits), `Get-AuthenticodeSignature` SmartScreen root-cause analysis, and V0.2.0 vs. V0.2.1 benchmark comparison.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added

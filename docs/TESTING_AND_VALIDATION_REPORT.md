@@ -1,4 +1,4 @@
-# Testing and Validation Report (Versions 0.1.0, 0.1.1 & 0.2.0)
+# Testing and Validation Report (Versions 0.1.0 – 0.2.1)
 
 This report records actual test executions observed on **Windows 11 (`win32`, Python `3.13.17`, OpenSSL `3.5.9`)** after the final code edit. Every test used **synthetic clipboard strings only** (no personal clipboard contents or credentials were accessed or transmitted).
 
@@ -14,16 +14,17 @@ This report records actual test executions observed on **Windows 11 (`win32`, Py
 
 ---
 
-## 2. Suite Summary (Observed After Final v0.2.0 Edit)
+## 2. Suite Summary (Observed After Final v0.2.1 Edit)
 
-- **Host Windows Session (`.\.venv\Scripts\pytest.exe tests -v -s -rs`)**: Executed across all **22** automated test items (`tests/test_crypto_and_storage.py`, `test_sync_engine.py`, `test_network_and_e2e.py`, `test_multiprocess_ipc.py`, `test_gui_v011.py`, and `test_v02_networking_and_packaging.py`).
-- **Packaged Windows Executable Verification (`dist/UniversalClipboard.exe`)**:
-  - Verified clean rebuild (`16.74 MB`) via `packaging/build_windows.ps1` with **0** credential/secret files bundled in `packaging/`, `build/`, or `dist/`.
-  - Executed isolated zero-argument GUI boot outside workspace with clean `%LOCALAPPDATA%` (`PYTHONPATH` / `VIRTUAL_ENV` stripped): verified independent Ed25519 certificate + DPAPI secret store generation, TLS 1.3 listener bound on TCP port **`47831`**, and clean rejection of unpaired `sync_hello` (`unpaired_or_untrusted_device`).
-  - Executed simultaneous second `UniversalClipboard.exe` instance: verified automatic port collision fallback when `47831` is already bound and creation of an independent Ed25519 identity.
-- **Two Physical Windows PC Cross-Machine Execution**: **NOT EXECUTED HERE** (only one physical Windows host available in this workspace environment). Printable verification steps and checklist are documented in [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md).
-- **Previous Milestones**: v0.1.1 (`18 passed in 12.92s`), v0.1.0 (`17 passed in 5.22s`).
-- **Visual Screenshot Verification (v0.2.0)**: Captured all 6 UI windows (`01_main_light.png`–`06_network_help.png` in `docs/screenshots/`) and verified rendering, custom taskbar icon, LAN IP diagnostics, and scrollbars visually.
+- **Host Windows Session (`.\.venv\Scripts\pytest.exe tests -v -s -rs`)**: Executed across all **27** automated test items (`tests/test_crypto_and_storage.py`, `test_sync_engine.py`, `test_network_and_e2e.py`, `test_multiprocess_ipc.py`, `test_gui_v011.py`, `test_v02_networking_and_packaging.py`, and `test_security_audit_v021.py`): **`27 passed in 17.85s`** (`0 failed`, `0 skipped`).
+  - Observed benchmark metric during run: **`[METRIC] Loopback TLS1.3+E2EE 20-item latency: p50=31.15ms p95=32.12ms`**.
+- **V0.2.1 Resource & Dependency Audit (`audit_and_baseline.py`)**:
+  - Live OSV.dev vulnerability query across all **19** installed Python packages: **`0` known advisories**.
+  - Static AST + literal secret scan (`src/uclip`, `packaging`): **`0` findings**.
+  - Two-node probe: startup **`100.22 ms`**, pairing **`29.51 ms`**, idle RAM **`51.92 MiB RSS` (`30.57 MiB Private`, `+0.43 MiB` net above runtime base)**, idle CPU **`0.00 ms`**.
+- **Two Physical Windows PC Cross-Machine Execution**: **NOT EXECUTED HERE** (user confirmed prior V0.2 two-laptop sync worked; V0.2.1 physical re-validation awaits user execution via [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md)).
+- **Previous Checkpoints**: v0.2.0 (`22 passed`), v0.1.1 (`18 passed in 12.92s`), v0.1.0 (`17 passed in 5.22s`).
+- **Visual Screenshot Verification**: All 6 UI windows (`01_main_light.png`–`06_network_help.png` in `docs/screenshots/`) visually verified cleanly.
 
 ---
 
@@ -143,3 +144,10 @@ This report records actual test executions observed on **Windows 11 (`win32`, Py
 - **Expected Result**: Pre-pairing copies (`L=4..6`) and restarts do not trigger `stale_relative_to_newer_clipboard`; `169.254.*` & `WSL`/`Tailscale` IPs rank below same-subnet Wi-Fi IPs; `settings.json` persists toggles without secrets; `UniversalClipboard.exe` binds TLS 1.3 `:47831` cleanly, rejects unpaired peers, and generates independent DPAPI keys per profile.
 - **Actual Result**: Automated tests and isolated EXE launch checks passed cleanly. Actual two-PC cross-machine transfer remains **PENDING USER VALIDATION** on a second physical Windows machine per the checklist in [PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md](PHYSICAL_DEVICE_PAIRING_AND_TROUBLESHOOTING.md).
 - **Status**: **PASS (Single-Host + Packaged EXE) / PENDING (Two Physical PCs)**
+
+### TC-16: v0.2.1 Adversarial Security Audit Suite (`tests/test_security_audit_v021.py`)
+- **Objective**: Verify TLS 1.2 downgrade rejection, 16 KiB pre-auth frame cap, inactive/impersonated/concurrent pairing rejection, Responder+Initiator matching SAS, sliding-window IP rate-limiting after repeated auth failures, fail-closed identity & DPAPI trust store checks against silent replacement/corruption, temporary `Disconnect` vs. permanent `Remove` (with Inbox purge), and zero plaintext log leakage.
+- **Procedure**: Execute `pytest tests/test_security_audit_v021.py` (`5` tests) inside full 27-test suite.
+- **Expected Result**: Every adversarial attack/fuzz fails closed safely while legitimate pairing, reconnection, and revocation workflows pass cleanly.
+- **Actual Result**: All 5 adversarial tests passed (`27 passed in 17.85s` full suite); also uncovered and resolved an event-loop reentrancy edge case on synchronous controller revocation (`on_peer_revoked` wired to `SyncEngine.purge_peer_state`).
+- **Status**: **PASS**

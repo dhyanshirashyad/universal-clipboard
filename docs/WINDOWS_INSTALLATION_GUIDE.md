@@ -1,4 +1,4 @@
-# Windows Installation, Transfer, and Removal Guide (v0.2.0)
+# Windows Installation, Transfer, and Removal Guide (v0.2.1)
 
 This guide explains how to run **Universal Clipboard** on two physical Windows 10 or Windows 11 computers **without installing Python, Git, or developer tools**.
 
@@ -8,7 +8,7 @@ This guide explains how to run **Universal Clipboard** on two physical Windows 1
 
 1. Download or locate either:
    - **`UniversalClipboard.exe`** (standalone single-file application), or
-   - **`UniversalClipboard-v0.2.0-win64-portable.zip`** (contains `UniversalClipboard.exe` + user guides).
+   - **`UniversalClipboard-v0.2.1-win64-portable.zip`** (contains `UniversalClipboard.exe` + user & security guides).
 2. Extract the `.zip` file if you downloaded the archive, then copy **`UniversalClipboard.exe`** to both of your Windows computers (for example via a USB flash drive, OneDrive, or local shared folder).
 3. Recommended folder on each PC:
    - Create a simple folder such as `C:\Users\<YourName>\Apps\UniversalClipboard\` (or keep `UniversalClipboard.exe` on your Desktop or Downloads folder).
@@ -56,11 +56,22 @@ Developers who want to rebuild `UniversalClipboard.exe` cleanly from source:
 powershell -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1
 ```
 
-This script generates `packaging/assets/uclip.ico`, compiles `dist/UniversalClipboard.exe` with PyInstaller, verifies zero secret files exist in `build/` or `dist/`, and builds `dist/UniversalClipboard-v0.2.0-win64-portable.zip`.
+This script generates `packaging/assets/uclip.ico`, compiles `dist/UniversalClipboard.exe` with PyInstaller, verifies zero secret files exist in `build/` or `dist/`, and builds `dist/UniversalClipboard-v0.2.1-win64-portable.zip`.
 
 ---
 
-## 5. Clean Removal / Uninstallation
+## 5. Updating Both Physical PCs from V0.2.0 to V0.2.1 & Compatibility
+
+- **Backward Compatibility with Existing Pairings**: V0.2.1 preserves all real V0.2.0 Ed25519 identities and `trusted_peers.dpapi` pairing records seamlessly because real pairings already satisfy `device_id == SHA-256(ed25519_public_bytes)`. No re-pairing is required unless DPAPI data was corrupted or cleared.
+- **How to Update Safely**:
+  1. Close Universal Clipboard on **Computer A** and **Computer B**.
+  2. Replace the old `UniversalClipboard.exe` with the new V0.2.1 `UniversalClipboard.exe` on both machines.
+  3. Optionally verify the file hash before launching: `(Get-FileHash .\UniversalClipboard.exe -Algorithm SHA256).Hash`.
+  4. Re-open both instances — previously paired devices, saved settings, and permissions load automatically.
+
+---
+
+## 6. Clean Removal / Uninstallation
 
 Universal Clipboard makes no registry modifications and runs no hidden background Windows service:
 

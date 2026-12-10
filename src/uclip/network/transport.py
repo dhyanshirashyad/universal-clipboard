@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import deque
 from dataclasses import dataclass, field
 import hashlib
 import hmac
@@ -25,7 +26,7 @@ from uclip.crypto.e2ee import CipherError, EncryptedEnvelope, SessionCipher
 from uclip.crypto.identity import DeviceIdentity, extract_ed25519_pub_from_cert_der
 from uclip.crypto.pairing import PairingError, PairingManager
 from uclip.network.framing import FrameError, read_frame, write_frame
-from uclip.storage.trust_store import PairedPeer, TrustedPeerStore
+from uclip.storage.trust_store import PairedPeer, TrustStoreError, TrustedPeerStore
 from uclip.sync.models import ClipboardEvent, EventOutcome, SyncReceipt
 
 
@@ -205,6 +206,14 @@ class ActivePeerSession:
                 if item is None:
                     break
 
+                if len(self._pending_sent_times) >= 256:
+                    cutoff = time.perf_counter() - 120.0
+                    stale_ids = [eid for eid, ts in self._pending_sent_times.items() if ts < cutoff]
+                    for eid in stale_ids:
+                        self._pending_sent_times.pop(eid, None)
+                    while len(self._pending_sent_times) >= 256:
+                        oldest = next(iter(self._pending_sent_times))
+                        self._pending_sent_times.pop(oldest, None)
                 self._pending_sent_times[item.event_id] = time.perf_counter()
                 envelope = self.cipher.encrypt_json(
                     msg_type="clipboard_event",
@@ -352,6 +361,7 @@ class PeerTransportManager:
         on_remote_event: Callable[[ClipboardEvent, PairedPeer], Awaitable[SyncReceipt]],
         on_receipt: Callable[[SyncReceipt, str, float | None], None],
         on_peers_changed: Callable[[], None] | None = None,
+        on_peer_revoked: Callable[[str], None] | None = None,
         get_lamport_clock: Callable[[], int] | None = None,
         on_peer_sync_ready: Callable[[str, int], None] | None = None,
         local_is_simulated: bool = False,
@@ -365,6 +375,7 @@ class PeerTransportManager:
         self._on_remote_event = on_remote_event
         self._on_receipt = on_receipt
         self._on_peers_changed = on_peers_changed
+        self._on_peer_revoked = on_peer_revoked
         self._get_lamport_clock = get_lamport_clock
         self._on_peer_sync_ready = on_peer_sync_ready
         self._local_is_simulated = local_is_simulated
@@ -377,7 +388,51 @@ class PeerTransportManager:
 
         self._sessions: dict[str, ActivePeerSession] = {}
         self._reconnect_tasks: dict[str, asyncio.Task[None]] = {}
+        self._paused_peers: set[str] = set()
+        self._pairing_lock = asyncio.Lock()
+        self._active_inbound_count = 0
+        self._auth_failures_by_ip: dict[str, deque[float]] = {}
+        self._blocked_ips_until: dict[str, float] = {}
         self._running = False
+
+    def temporarily_disconnected_peers(self) -> frozenset[str]:
+        return frozenset(self._paused_peers)
+
+    def _is_ip_blocked(self, host: str) -> bool:
+        now = time.monotonic()
+        until = self._blocked_ips_until.get(host)
+        if until is None:
+            return False
+        if now >= until:
+            self._blocked_ips_until.pop(host, None)
+            self._auth_failures_by_ip.pop(host, None)
+            return False
+        return True
+
+    def _record_ip_failure(self, host: str) -> bool:
+        if host == "unknown":
+            return False
+        now = time.monotonic()
+        window = self._config.auth_failure_window_seconds
+        dq = self._auth_failures_by_ip.setdefault(host, deque(maxlen=64))
+        dq.append(now)
+        while dq and (now - dq[0]) > window:
+            dq.popleft()
+        if len(dq) >= self._config.auth_failure_limit_per_ip:
+            self._blocked_ips_until[host] = now + self._config.auth_block_duration_seconds
+            self._logger.warning(
+                "Rate-limited host %s for %.0fs after %d failed/malformed attempts",
+                host,
+                self._config.auth_block_duration_seconds,
+                len(dq),
+                extra={"stage": "security"},
+            )
+            return True
+        return False
+
+    def _clear_ip_failures(self, host: str) -> None:
+        self._auth_failures_by_ip.pop(host, None)
+        self._blocked_ips_until.pop(host, None)
 
     def active_sessions(self) -> list[PeerSessionInfo]:
         return [s.info() for s in self._sessions.values()]
@@ -456,6 +511,8 @@ class PeerTransportManager:
         """Send `event` to all connected paired peers allowed to receive from us."""
         sent_count = 0
         for device_id, session in list(self._sessions.items()):
+            if device_id in self._paused_peers:
+                continue
             peer = self._trust_store.get(device_id)
             if peer is None or not peer.allow_send:
                 continue
@@ -465,6 +522,7 @@ class PeerTransportManager:
 
     async def revoke_peer(self, device_id: str) -> bool:
         """Unpair `device_id`, terminate active session, and cancel reconnection."""
+        self._paused_peers.discard(device_id)
         task = self._reconnect_tasks.pop(device_id, None)
         if task is not None:
             task.cancel()
@@ -472,8 +530,43 @@ class PeerTransportManager:
         if session is not None:
             await session.close("peer_revoked")
         removed = self._trust_store.revoke(device_id)
+        if self._on_peer_revoked is not None:
+            try:
+                self._on_peer_revoked(device_id)
+            except Exception:
+                pass
         self._notify_peers_changed()
         return removed
+
+    async def disconnect_peer(self, device_id: str) -> bool:
+        """Temporarily disconnect a trusted peer without revoking its pairing keys."""
+        if self._trust_store.get(device_id) is None:
+            return False
+        self._paused_peers.add(device_id)
+        task = self._reconnect_tasks.pop(device_id, None)
+        if task is not None:
+            task.cancel()
+        session = self._sessions.pop(device_id, None)
+        if session is not None:
+            await session.close("user_temporarily_disconnected")
+        self._logger.info(
+            "Temporarily disconnected peer %s (pairing preserved)",
+            device_id[:12],
+            extra={"stage": "transport"},
+        )
+        self._notify_peers_changed()
+        return True
+
+    def reconnect_peer(self, device_id: str) -> bool:
+        """Clear temporary disconnect state and resume connection to a trusted peer."""
+        peer = self._trust_store.get(device_id)
+        if peer is None:
+            return False
+        self._paused_peers.discard(device_id)
+        if peer.last_host and peer.last_port:
+            self.ensure_peer_connection(device_id, peer.last_host, peer.last_port, force_retry=True)
+        self._notify_peers_changed()
+        return True
 
     def ensure_peer_connection(
         self,
@@ -491,6 +584,8 @@ class PeerTransportManager:
             return
         endpoint_changed = (existing_peer.last_host != host) or (existing_peer.last_port != port)
         self._trust_store.update_endpoint(device_id, host, port)
+        if device_id in self._paused_peers:
+            return
         if device_id in self._sessions:
             return
         existing_task = self._reconnect_tasks.get(device_id)
@@ -561,12 +656,32 @@ class PeerTransportManager:
     ) -> None:
         peer_addr = writer.get_extra_info("peername")
         remote_host = str(peer_addr[0]) if isinstance(peer_addr, tuple) and peer_addr else "unknown"
+        if self._is_ip_blocked(remote_host):
+            try:
+                writer.close()
+            except Exception:
+                pass
+            return
+        if self._active_inbound_count >= self._config.max_concurrent_inbound_connections:
+            self._logger.warning(
+                "Rejected connection from %s: max_concurrent_inbound_connections (%d) reached",
+                remote_host,
+                self._config.max_concurrent_inbound_connections,
+                extra={"stage": "security"},
+            )
+            try:
+                writer.close()
+            except Exception:
+                pass
+            return
+
         _configure_tcp_socket(writer)
+        self._active_inbound_count += 1
         keep_open = False
         try:
             mode_msg = await read_frame(
                 reader,
-                max_frame_bytes=self._config.max_frame_bytes,
+                max_frame_bytes=self._config.max_handshake_frame_bytes,
                 timeout=self._config.connect_timeout_seconds,
             )
             mtype = mode_msg.get("type")
@@ -576,12 +691,15 @@ class PeerTransportManager:
             if mtype == "sync_hello":
                 keep_open = await self._handle_incoming_sync(reader, writer, remote_host, mode_msg)
                 return
+            self._record_ip_failure(remote_host)
             await write_frame(
                 writer,
                 {"type": "error", "reason": f"unexpected_initial_message:{mtype}"},
-                max_frame_bytes=self._config.max_frame_bytes,
+                max_frame_bytes=self._config.max_handshake_frame_bytes,
             )
-        except (EOFError, FrameError, TransportAuthError, PairingError, asyncio.TimeoutError, OSError) as exc:
+        except (EOFError, FrameError, TransportAuthError, PairingError, TrustStoreError, asyncio.TimeoutError, OSError) as exc:
+            if "temporarily_disconnected" not in str(exc):
+                self._record_ip_failure(remote_host)
             self._logger.warning(
                 "Inbound connection from %s rejected/closed: %s",
                 remote_host,
@@ -589,6 +707,7 @@ class PeerTransportManager:
                 extra={"stage": "security"},
             )
         finally:
+            self._active_inbound_count = max(0, self._active_inbound_count - 1)
             if not keep_open:
                 try:
                     writer.close()
@@ -607,101 +726,119 @@ class PeerTransportManager:
             await write_frame(
                 writer,
                 {"type": "pair_error", "reason": "No active pairing session on this device (open Add Device -> PIN first)"},
-                max_frame_bytes=self._config.max_frame_bytes,
+                max_frame_bytes=self._config.max_handshake_frame_bytes,
             )
             raise PairingError("Rejected pairing attempt while no PIN session is active")
-        raw_cert_b64 = first_msg.get("cert_der_b64")
-        if not isinstance(raw_cert_b64, str):
-            raise PairingError("Missing client cert_der_b64 in pair_request")
-        try:
-            peer_cert_der = base64.b64decode(raw_cert_b64.encode("ascii"), validate=True)
-        except Exception as exc:
-            raise PairingError("Malformed client cert_der_b64") from exc
-
-        hello = first_msg.get("hello")
-        if not isinstance(hello, dict):
-            raise PairingError("Missing pairing hello payload")
-
-        v_id, v_name, v_ed25519, v_fp, v_x25519, v_nonce = self._pairing.verify_peer_hello(
-            peer_role="initiator",
-            hello=hello,
-            peer_cert_der=peer_cert_der,
-        )
-        listen_port = first_msg.get("listen_port")
-        peer_port = int(listen_port) if isinstance(listen_port, int) and 0 < listen_port < 65536 else None
-        peer_is_simulated = bool(first_msg.get("is_simulated", False))
-        peer_platform_family = str(first_msg.get("platform_family", "unknown"))[:24]
-
-        priv, pub_bytes, nonce = self._pairing.create_ephemeral_keypair()
-        resp_hello = self._pairing.build_hello_message(
-            role="responder",
-            peer_device_id=v_id,
-            peer_cert_fp=v_fp,
-            x25519_pub=pub_bytes,
-            nonce=nonce,
-        )
-        await write_frame(
-            writer,
-            {
-                "type": "pair_challenge",
-                "hello": resp_hello,
-                "listen_port": self.bound_port,
-                "is_simulated": self._local_is_simulated,
-                "platform_family": self._local_platform_family,
-            },
-            max_frame_bytes=self._config.max_frame_bytes,
-        )
-
-        verify_msg = await read_frame(
-            reader,
-            max_frame_bytes=self._config.max_frame_bytes,
-            timeout=15.0,
-        )
-        if verify_msg.get("type") != "pair_verify" or not isinstance(verify_msg.get("proof_b64"), str):
-            raise PairingError("Expected pair_verify message")
-
-        try:
-            paired_peer, transcript = self._pairing.complete_responder_verification(
-                self_x25519_priv=priv,
-                self_x25519_pub=pub_bytes,
-                self_nonce=nonce,
-                peer_id=v_id,
-                peer_name=v_name,
-                peer_ed25519_pub=v_ed25519,
-                peer_cert_fp=v_fp,
-                peer_x25519_pub=v_x25519,
-                peer_nonce=v_nonce,
-                initiator_proof_b64=verify_msg["proof_b64"],
-                peer_host=remote_host,
-                peer_port=peer_port,
-                peer_is_simulated=peer_is_simulated,
-                peer_platform_family=peer_platform_family,
-            )
-        except PairingError as exc:
+        if self._pairing_lock.locked():
             await write_frame(
                 writer,
-                {"type": "pair_error", "reason": str(exc)},
-                max_frame_bytes=self._config.max_frame_bytes,
+                {"type": "pair_error", "reason": "Another pairing handshake is already in progress"},
+                max_frame_bytes=self._config.max_handshake_frame_bytes,
             )
-            raise
+            raise PairingError("Rejected concurrent pairing request while another handshake is active")
 
-        self._trust_store.upsert(paired_peer)
-        await write_frame(
-            writer,
-            {
-                "type": "pair_confirm",
-                "proof_b64": base64.b64encode(transcript.responder_proof()).decode("ascii"),
-            },
-            max_frame_bytes=self._config.max_frame_bytes,
-        )
-        self._logger.info(
-            "Pairing accepted peer %s (%s) SAS=%s",
-            paired_peer.device_name,
-            paired_peer.short_id,
-            transcript.sas_code,
-            extra={"stage": "pairing"},
-        )
-        self._notify_peers_changed()
+        async with self._pairing_lock:
+            raw_cert_b64 = first_msg.get("cert_der_b64")
+            if not isinstance(raw_cert_b64, str):
+                raise PairingError("Missing client cert_der_b64 in pair_request")
+            try:
+                peer_cert_der = base64.b64decode(raw_cert_b64.encode("ascii"), validate=True)
+            except Exception as exc:
+                raise PairingError("Malformed client cert_der_b64") from exc
+
+            hello = first_msg.get("hello")
+            if not isinstance(hello, dict):
+                raise PairingError("Missing pairing hello payload")
+
+            v_id, v_name, v_ed25519, v_fp, v_x25519, v_nonce = self._pairing.verify_peer_hello(
+                peer_role="initiator",
+                hello=hello,
+                peer_cert_der=peer_cert_der,
+            )
+            listen_port = first_msg.get("listen_port")
+            peer_port = int(listen_port) if isinstance(listen_port, int) and 0 < listen_port < 65536 else None
+            peer_is_simulated = bool(first_msg.get("is_simulated", False))
+            peer_platform_family = str(first_msg.get("platform_family", "unknown"))[:24]
+
+            priv, pub_bytes, nonce = self._pairing.create_ephemeral_keypair()
+            resp_hello = self._pairing.build_hello_message(
+                role="responder",
+                peer_device_id=v_id,
+                peer_cert_fp=v_fp,
+                x25519_pub=pub_bytes,
+                nonce=nonce,
+            )
+            await write_frame(
+                writer,
+                {
+                    "type": "pair_challenge",
+                    "hello": resp_hello,
+                    "listen_port": self.bound_port,
+                    "is_simulated": self._local_is_simulated,
+                    "platform_family": self._local_platform_family,
+                },
+                max_frame_bytes=self._config.max_handshake_frame_bytes,
+            )
+
+            verify_msg = await read_frame(
+                reader,
+                max_frame_bytes=self._config.max_handshake_frame_bytes,
+                timeout=15.0,
+            )
+            if verify_msg.get("type") != "pair_verify" or not isinstance(verify_msg.get("proof_b64"), str):
+                raise PairingError("Expected pair_verify message")
+
+            try:
+                paired_peer, transcript = self._pairing.complete_responder_verification(
+                    self_x25519_priv=priv,
+                    self_x25519_pub=pub_bytes,
+                    self_nonce=nonce,
+                    peer_id=v_id,
+                    peer_name=v_name,
+                    peer_ed25519_pub=v_ed25519,
+                    peer_cert_fp=v_fp,
+                    peer_x25519_pub=v_x25519,
+                    peer_nonce=v_nonce,
+                    initiator_proof_b64=verify_msg["proof_b64"],
+                    peer_host=remote_host,
+                    peer_port=peer_port,
+                    peer_is_simulated=peer_is_simulated,
+                    peer_platform_family=peer_platform_family,
+                )
+                refreshed = self._trust_store.upsert(paired_peer)
+            except (PairingError, TrustStoreError) as exc:
+                await write_frame(
+                    writer,
+                    {"type": "pair_error", "reason": str(exc)},
+                    max_frame_bytes=self._config.max_handshake_frame_bytes,
+                )
+                raise
+
+            if refreshed:
+                self._logger.warning(
+                    "Security audit: refreshed pairing secret for existing device %s (%s) after PIN authorization",
+                    paired_peer.device_name,
+                    paired_peer.short_id,
+                    extra={"stage": "security"},
+                )
+            self._paused_peers.discard(paired_peer.device_id)
+            self._clear_ip_failures(remote_host)
+            await write_frame(
+                writer,
+                {
+                    "type": "pair_confirm",
+                    "proof_b64": base64.b64encode(transcript.responder_proof()).decode("ascii"),
+                },
+                max_frame_bytes=self._config.max_handshake_frame_bytes,
+            )
+            self._logger.info(
+                "Pairing accepted peer %s (%s) SAS=%s",
+                paired_peer.device_name,
+                paired_peer.short_id,
+                transcript.sas_code,
+                extra={"stage": "pairing"},
+            )
+            self._notify_peers_changed()
 
     async def pair_with_peer(self, host: str, port: int, pin: str) -> tuple[PairedPeer, str]:
         """Actively pair with a remote instance listening at `(host, port)` using one-time `pin`."""
@@ -733,12 +870,12 @@ class PeerTransportManager:
                     "is_simulated": self._local_is_simulated,
                     "platform_family": self._local_platform_family,
                 },
-                max_frame_bytes=self._config.max_frame_bytes,
+                max_frame_bytes=self._config.max_handshake_frame_bytes,
             )
 
             resp = await read_frame(
                 reader,
-                max_frame_bytes=self._config.max_frame_bytes,
+                max_frame_bytes=self._config.max_handshake_frame_bytes,
                 timeout=15.0,
             )
             if resp.get("type") == "pair_error":
@@ -771,12 +908,12 @@ class PeerTransportManager:
                     "type": "pair_verify",
                     "proof_b64": base64.b64encode(transcript.initiator_proof()).decode("ascii"),
                 },
-                max_frame_bytes=self._config.max_frame_bytes,
+                max_frame_bytes=self._config.max_handshake_frame_bytes,
             )
 
             confirm = await read_frame(
                 reader,
-                max_frame_bytes=self._config.max_frame_bytes,
+                max_frame_bytes=self._config.max_handshake_frame_bytes,
                 timeout=15.0,
             )
             if confirm.get("type") == "pair_error":
@@ -800,6 +937,7 @@ class PeerTransportManager:
                 platform_family=peer_platform_family,
             )
             self._trust_store.upsert(paired_peer)
+            self._paused_peers.discard(paired_peer.device_id)
             self._logger.info(
                 "Paired with %s (%s) SAS=%s",
                 paired_peer.device_name,
@@ -852,14 +990,14 @@ class PeerTransportManager:
             "signature_b64": base64.b64encode(self._identity.sign(sig_payload)).decode("ascii"),
         }
         if role == "responder":
-            await write_frame(writer, my_auth, max_frame_bytes=self._config.max_frame_bytes)
+            await write_frame(writer, my_auth, max_frame_bytes=self._config.max_handshake_frame_bytes)
             other_msg = peer_hello
             peer_role = "initiator"
         else:
-            await write_frame(writer, my_auth, max_frame_bytes=self._config.max_frame_bytes)
+            await write_frame(writer, my_auth, max_frame_bytes=self._config.max_handshake_frame_bytes)
             other_msg = await read_frame(
                 reader,
-                max_frame_bytes=self._config.max_frame_bytes,
+                max_frame_bytes=self._config.max_handshake_frame_bytes,
                 timeout=self._config.connect_timeout_seconds,
             )
             if other_msg.get("type") == "sync_rejected":
@@ -926,11 +1064,11 @@ class PeerTransportManager:
         await write_frame(
             writer,
             {"type": "sync_ready", "envelope": ready_env.to_dict()},
-            max_frame_bytes=self._config.max_frame_bytes,
+            max_frame_bytes=self._config.max_handshake_frame_bytes,
         )
         peer_ready_msg = await read_frame(
             reader,
-            max_frame_bytes=self._config.max_frame_bytes,
+            max_frame_bytes=self._config.max_handshake_frame_bytes,
             timeout=self._config.connect_timeout_seconds,
         )
         if peer_ready_msg.get("type") != "sync_ready" or not isinstance(peer_ready_msg.get("envelope"), dict):
@@ -1003,9 +1141,16 @@ class PeerTransportManager:
             await write_frame(
                 writer,
                 {"type": "sync_rejected", "reason": "unpaired_or_untrusted_device"},
-                max_frame_bytes=self._config.max_frame_bytes,
+                max_frame_bytes=self._config.max_handshake_frame_bytes,
             )
             raise TransportAuthError(f"Rejected unpaired peer {peer_id[:12]}")
+        if peer_id in self._paused_peers:
+            await write_frame(
+                writer,
+                {"type": "sync_rejected", "reason": "peer_temporarily_disconnected"},
+                max_frame_bytes=self._config.max_handshake_frame_bytes,
+            )
+            raise TransportAuthError(f"Peer {peer_id[:12]} is temporarily_disconnected by user")
 
         raw_port = first_msg.get("listen_port")
         peer_port = int(raw_port) if isinstance(raw_port, int) and 0 < raw_port < 65536 else peer.last_port
@@ -1019,6 +1164,7 @@ class PeerTransportManager:
             peer=peer,
             peer_hello=first_msg,
         )
+        self._clear_ip_failures(remote_host)
         session = ActivePeerSession(
             peer=peer,
             cipher=cipher,
