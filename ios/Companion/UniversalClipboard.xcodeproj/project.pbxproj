@@ -1,0 +1,156 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 60;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		210000000000000000000001 /* CompanionApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 220000000000000000000001; };
+		210000000000000000000002 /* CompanionModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 220000000000000000000002; };
+		210000000000000000000003 /* KeychainVault.swift in Sources */ = {isa = PBXBuildFile; fileRef = 220000000000000000000003; };
+		210000000000000000000004 /* PeerDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 220000000000000000000004; };
+		210000000000000000000005 /* ClipboardCore in Frameworks */ = {isa = PBXBuildFile; productRef = 230000000000000000000001; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		220000000000000000000001 /* CompanionApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanionApp.swift; sourceTree = "<group>"; };
+		220000000000000000000002 /* CompanionModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanionModel.swift; sourceTree = "<group>"; };
+		220000000000000000000003 /* KeychainVault.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainVault.swift; sourceTree = "<group>"; };
+		220000000000000000000004 /* PeerDiscovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeerDiscovery.swift; sourceTree = "<group>"; };
+		220000000000000000000005 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		220000000000000000000006 /* UniversalClipboard.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = UniversalClipboard.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		240000000000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (210000000000000000000005, );
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		250000000000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				220000000000000000000001,
+				220000000000000000000002,
+				220000000000000000000003,
+				220000000000000000000004,
+				220000000000000000000005,
+				250000000000000000000002,
+			);
+			sourceTree = "<group>";
+		};
+		250000000000000000000002 /* Products */ = {
+			isa = PBXGroup;
+			children = (220000000000000000000006, );
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		260000000000000000000001 /* UniversalClipboard */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 270000000000000000000002;
+			buildPhases = (280000000000000000000001, 240000000000000000000001, );
+			buildRules = ();
+			dependencies = ();
+			name = UniversalClipboard;
+			packageProductDependencies = (230000000000000000000001, );
+			productName = UniversalClipboard;
+			productReference = 220000000000000000000006;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		200000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {LastUpgradeCheck = 2660; };
+			buildConfigurationList = 270000000000000000000001;
+			compatibilityVersion = "Xcode 15.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en, Base, );
+			mainGroup = 250000000000000000000001;
+			packageReferences = (290000000000000000000001, );
+			productRefGroup = 250000000000000000000002;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (260000000000000000000001, );
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		280000000000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (210000000000000000000001, 210000000000000000000002, 210000000000000000000003, 210000000000000000000004, );
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		2A0000000000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MARKETING_VERSION = 0.11.0;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		2A0000000000000000000002 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				INFOPLIST_FILE = Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = org.uclip.companion;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		270000000000000000000001 /* Project configuration list */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (2A0000000000000000000001, );
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		270000000000000000000002 /* App configuration list */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (2A0000000000000000000002, );
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		290000000000000000000001 /* ClipboardCore */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = "../ClipboardCore";
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		230000000000000000000001 /* ClipboardCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 290000000000000000000001;
+			productName = ClipboardCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 200000000000000000000001 /* Project object */;
+}
