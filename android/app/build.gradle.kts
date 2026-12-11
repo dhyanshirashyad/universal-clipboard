@@ -23,6 +23,8 @@ android {
 
     packaging {
         resources.excludes += setOf("META-INF/versions/**", "META-INF/DEPENDENCIES")
+        // The four Bouncy Castle dependencies contain the same license text.
+        resources.pickFirsts += "META-INF/LICENSE.md"
     }
     sourceSets.getByName("test").resources.srcDir("../../protocol")
 }
