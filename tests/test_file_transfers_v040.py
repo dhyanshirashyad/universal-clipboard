@@ -738,7 +738,7 @@ def test_gui_file_transfers_card_and_settings_persistence(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Requires packaged Windows executable")
-def test_packaged_executable_file_transfer(tmp_path):
+def test_packaged_executable_file_transfer(tmp_path, stop_packaged_process):
     """Exercise real `dist/UniversalClipboard.exe` receiving streamed file + Win32 CF_HDROP publishing."""
     exe_path = ROOT / "dist" / "UniversalClipboard.exe"
     if not exe_path.exists():
@@ -865,8 +865,7 @@ def test_packaged_executable_file_transfer(tmp_path):
         assert (staged / "hello_exe 🚀.txt").read_text(encoding="utf-8") == "exe-stream-verified"
         assert (staged / "empty_folder").is_dir()
     finally:
-        proc_a.kill()
-        proc_a.wait(timeout=3)
+        stop_packaged_process(proc_a)
         try:
             ctrl_b.stop_background_thread()
         except Exception:

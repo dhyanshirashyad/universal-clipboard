@@ -1033,22 +1033,21 @@ class ApplicationController:
         result: dict[str, object] = {}
 
         def runner() -> None:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            self._loop = loop
-            try:
-                port = loop.run_until_complete(self.start_async())
-                result["port"] = port
-            except Exception as exc:
-                result["error"] = exc
+            # Runner cancels and drains any remaining peer tasks before closing the loop.
+            with asyncio.Runner() as owner:
+                loop = owner.get_loop()
+                self._loop = loop
+                try:
+                    result["port"] = owner.run(self.start_async())
+                except Exception as exc:
+                    result["error"] = exc
+                    ready.set()
+                    return
                 ready.set()
-                return
-            ready.set()
-            try:
-                loop.run_forever()
-            finally:
-                loop.run_until_complete(self.stop_async())
-                loop.close()
+                try:
+                    loop.run_forever()
+                finally:
+                    owner.run(self.stop_async())
 
         self._bg_thread = threading.Thread(target=runner, name="uclip-asyncio", daemon=True)
         self._bg_thread.start()

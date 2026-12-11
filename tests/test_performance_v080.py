@@ -346,13 +346,16 @@ async def test_small_file_batch_staging_cache_and_batch_security(tmp_path):
 
 
 def test_history_10k_scalability_index_and_stats_cache_invalidation(tmp_path):
-    """Verify V0.8 schema v2 index speed at 10,000 items and exact cache invalidation on writes."""
+    """Verify the history stats index, 10,000-item performance, and cache invalidation."""
     sec = create_secret_store(tmp_path / "sec")
     store = HistoryStore(history_dir=tmp_path / "hist", secret_store=sec, encrypt_at_rest=True)
     try:
         assert store.verify_integrity() == (True, "ok")
         row_ver = store._conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()
-        assert int(row_ver[0]) == SCHEMA_VERSION == 2
+        assert int(row_ver[0]) == SCHEMA_VERSION
+        assert "idx_items_stats_cover" in {
+            row[1] for row in store._conn.execute("PRAGMA index_list('items')")
+        }
 
         now_ms = int(time.time() * 1000)
         batch = []

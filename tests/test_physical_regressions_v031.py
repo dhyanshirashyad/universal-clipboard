@@ -450,7 +450,7 @@ def test_gui_main_window_and_settings_revoke_trust_e2e(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows packaged EXE verification requires win32")
-def test_packaged_executable_wm_close_sync_and_no_offline_replay(tmp_path):
+def test_packaged_executable_wm_close_sync_and_no_offline_replay(tmp_path, stop_packaged_process):
     """End-to-end verification of packaged UniversalClipboard.exe with native Win32 & default settings."""
     exe_path = ROOT / "dist" / "UniversalClipboard.exe"
     if not exe_path.exists():
@@ -581,8 +581,7 @@ def test_packaged_executable_wm_close_sync_and_no_offline_replay(tmp_path):
         finally:
             ctrl_b2.stop_background_thread()
     finally:
-        proc_a.kill()
-        proc_a.wait(timeout=3)
+        stop_packaged_process(proc_a)
         try:
             ctrl_b.stop_background_thread()
         except Exception:

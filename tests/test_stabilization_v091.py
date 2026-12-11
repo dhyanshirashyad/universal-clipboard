@@ -195,6 +195,35 @@ def test_history_delete_before_item_survives_restart_with_minimal_fields(tmp_pat
     store.close()
 
 
+def test_upgrade_from_v2_minimizes_legacy_tombstones_and_keeps_live_history(tmp_path):
+    controller, _ = make_controller(tmp_path)
+    live = controller.create_history_snippet("Keep", "Unchanged synthetic content")
+    store = controller.history_store
+    conn = store._conn
+    conn.execute("UPDATE schema_meta SET value='2' WHERE key='schema_version'")
+    conn.executemany(
+        """INSERT INTO items (
+            item_id, content_sha256, content_type, availability, sync_state, created_at_ms,
+            updated_at_ms, byte_length, origin_device_id, meta_clock, deleted, payload_enc
+        ) VALUES (?, 'old-digest', 'plain_text', 'available', ?, 10, 99, 17, 'old-origin', 5, 1, ?)""",
+        [("legacy-shared", "local_only", b""), ("legacy-private", "private", b"")],
+    )
+    conn.commit()
+    store.close()
+
+    reopened, _ = make_controller(tmp_path)
+    upgraded = reopened.history_store
+    try:
+        assert upgraded.verify_integrity() == (True, "ok")
+        assert reopened.extract_history_plain_text(live.item_id) == "Unchanged synthetic content"
+        assert upgraded.deletion_version("legacy-shared") == (5, 99)
+        assert upgraded.deletion_version("legacy-private") is None
+        row = upgraded._conn.execute("SELECT * FROM items WHERE item_id='legacy-shared'").fetchone()
+        assert (row["content_sha256"], row["origin_device_id"], row["byte_length"]) == ("", "", 0)
+    finally:
+        upgraded.close()
+
+
 def test_capture_queue_bounds_followup_and_reports_dropped_items(tmp_path, monkeypatch):
     controller, _ = make_controller(tmp_path)
     manager = controller.history_manager
