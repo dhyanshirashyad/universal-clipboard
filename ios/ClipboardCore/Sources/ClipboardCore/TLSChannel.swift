@@ -129,7 +129,7 @@ final class TLSChannel {
         let bootstrap = NIOTSConnectionBootstrap(group: Self.group)
             .connectTimeout(.seconds(10))
             .channelInitializer { channel in
-                do {
+                channel.eventLoop.submit {
                     let tls = try NIOSSLClientHandler(context: context, serverHostname: nil, customVerificationCallback: { chain, promise in
                         let result = Result {
                             guard chain.count == 1, let leaf = chain.first else {
@@ -144,11 +144,8 @@ final class TLSChannel {
                             promise.succeed(.failed)
                         }
                     })
-                    return channel.pipeline.addHandler(tls).flatMap {
-                        channel.pipeline.addHandler(inbound)
-                    }
-                } catch {
-                    return channel.eventLoop.makeFailedFuture(error)
+                    try channel.pipeline.syncOperations.addHandler(tls)
+                    try channel.pipeline.syncOperations.addHandler(inbound)
                 }
             }
         let channel = try await bootstrap.connect(endpoint: endpoint).get()

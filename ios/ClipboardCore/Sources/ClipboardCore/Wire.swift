@@ -1,5 +1,5 @@
 import CoreFoundation
-import CryptoKit
+import Crypto
 import Foundation
 
 public struct WireFailure: Error, Equatable {

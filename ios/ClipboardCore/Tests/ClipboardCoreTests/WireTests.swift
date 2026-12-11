@@ -129,6 +129,25 @@ final class WireTests: XCTestCase {
         XCTAssertTrue(try provenance.maySend("new text", changeCount: 4))
     }
 
+    func testDuplicateReceiptRetainsWindowsOriginalWriteState() throws {
+        let header = Header(type: "clipboard_receipt", eventID: String(repeating: "1", count: 32),
+                            origin: String(repeating: "a", count: 64), target: String(repeating: "b", count: 64),
+                            clock: 5, sequence: 0, issued: 1_800_000_000_000, ttl: 60, session: "", counter: 7)
+        var payload: WireObject = [
+            "event_id": header.eventID, "responder_device_id": header.origin, "responder_lamport_clock": header.clock,
+            "outcome": "already_processed", "applied_to_os": true,
+        ]
+        XCTAssertEqual(try TextReceipt(header: header, payload: payload).outcome, .duplicate)
+        payload["applied_to_os"] = false
+        XCTAssertEqual(try TextReceipt(header: header, payload: payload).outcome, .duplicate)
+        payload["outcome"] = "applied_to_os"
+        XCTAssertThrowsError(try TextReceipt(header: header, payload: payload))
+        payload["applied_to_os"] = true
+        XCTAssertEqual(try TextReceipt(header: header, payload: payload).outcome, .applied)
+        payload["responder_device_id"] = header.target
+        XCTAssertThrowsError(try TextReceipt(header: header, payload: payload))
+    }
+
     private func unhex(_ text: String) throws -> Data {
         let digits = Array(text.utf8)
         return try Data(stride(from: 0, to: digits.count, by: 2).map { offset in

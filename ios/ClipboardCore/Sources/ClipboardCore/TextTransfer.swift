@@ -12,6 +12,20 @@ public enum ReceiptOutcome: String {
 public struct TextReceipt {
     public let eventID: String
     public let outcome: ReceiptOutcome
+
+    init(header: Header, payload: WireObject) throws {
+        guard try payload.string("event_id") == header.eventID,
+              try payload.string("responder_device_id") == header.origin,
+              try payload.integer("responder_lamport_clock") == header.clock,
+              let outcome = try ReceiptOutcome(rawValue: payload.string("outcome")) else {
+            throw WireFailure("invalid_receipt")
+        }
+        let applied = try payload.boolean("applied_to_os")
+        // Windows echoes the original write state for an already-processed event.
+        try require(outcome == .duplicate || applied == (outcome == .applied), "invalid_receipt")
+        eventID = header.eventID
+        self.outcome = outcome
+    }
 }
 
 public struct IncomingText {
@@ -112,15 +126,9 @@ public final class ConnectedPeer {
                 return .text(text)
             case "clipboard_receipt":
                 let (header, payload) = try cipher.open(frame, type: "clipboard_receipt")
-                guard try payload.string("event_id") == header.eventID,
-                      try payload.string("responder_device_id") == cipher.remote,
-                      try payload.integer("responder_lamport_clock") == header.clock,
-                      let outcome = try ReceiptOutcome(rawValue: payload.string("outcome")),
-                      try payload.boolean("applied_to_os") == (outcome == .applied) else {
-                    throw WireFailure("invalid_receipt")
-                }
+                let receipt = try TextReceipt(header: header, payload: payload)
                 clock = max(clock, header.clock)
-                return .receipt(TextReceipt(eventID: header.eventID, outcome: outcome))
+                return .receipt(receipt)
             default:
                 throw WireFailure("invalid_frame_type")
             }
