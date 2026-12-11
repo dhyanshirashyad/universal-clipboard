@@ -4,7 +4,8 @@
 param(
     [string]$PythonPath,
     [string]$WorkDirectory,
-    [string]$OutputDirectory
+    [string]$OutputDirectory,
+    [string]$SourceCommit
 )
 
 $ErrorActionPreference = 'Stop'
@@ -40,8 +41,17 @@ if (-not (Test-Path $ExePath)) {
     throw "Expected output executable missing: $ExePath"
 }
 
+if (-not $SourceCommit) {
+    $SourceCommit = (& git rev-parse HEAD).Trim()
+    if ($LASTEXITCODE -ne 0) { throw "Unable to identify source commit" }
+    if (@(& git status --porcelain --untracked-files=no).Count) { $SourceCommit += "-dirty" }
+}
+& $VenvPy (Join-Path $RepoRoot "packaging\build_inventory.py") $InventoryPath $ExePath $SourceCommit
+if ($LASTEXITCODE -ne 0) { throw "Unable to inventory the packaged runtime" }
+$NoticesPath = Join-Path $DistDir "third-party-notices.zip"
+
 Write-Host "[4/5] Running credential-hygiene audit on build inputs & dist..."
-$ForbiddenPatterns = @("*.dpapi*", "*.secret*", "*.pem", "*.key", "trusted_peers*", "settings.json", "*.part", "history.db*", "*.uclipenc*", "*.uclipbak*")
+$ForbiddenPatterns = @("*.dpapi*", "*.secret*", "*.pem", "*.key", "trusted_peers*", "settings*.json*", "*.part", "history.db*", "*.uclipenc*", "*.uclipbak*")
 $LeakHits = @()
 foreach ($dir in @((Join-Path $RepoRoot "packaging"), $DistDir, (Join-Path $BuildDir "universal_clipboard"))) {
     if (Test-Path $dir) {
@@ -65,6 +75,7 @@ New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
 Copy-Item $ExePath (Join-Path $StageDir "UniversalClipboard.exe")
 Copy-Item $InventoryPath (Join-Path $StageDir "windows-build-sbom.json")
+Copy-Item $NoticesPath (Join-Path $StageDir "third-party-notices.zip")
 foreach ($doc in @(
     "README.md",
     "docs\WINDOWS_INSTALLATION_GUIDE.md",
@@ -76,7 +87,8 @@ foreach ($doc in @(
     "docs\CLIPBOARD_HISTORY_USER_GUIDE.md",
     "docs\DESIGN_SYSTEM.md",
     "docs\PERFORMANCE_ENGINEERING.md",
-    "docs\PRIVACY_AND_SECURITY_V090.md"
+    "docs\PRIVACY_AND_SECURITY_V090.md",
+    "docs\STABILIZATION_V091.md"
 )) {
     $srcDoc = Join-Path $RepoRoot $doc
     if (Test-Path $srcDoc) {
@@ -84,7 +96,7 @@ foreach ($doc in @(
     }
 }
 Compress-Archive -LiteralPath @((Get-ChildItem -LiteralPath $StageDir -File).FullName) -DestinationPath $ZipPath -CompressionLevel Optimal -Force
-$ArtifactHashes = foreach ($Artifact in @($ExePath, $ZipPath, $InventoryPath)) {
+$ArtifactHashes = foreach ($Artifact in @($ExePath, $ZipPath, $InventoryPath, $NoticesPath)) {
     $Hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Artifact).Hash.ToLowerInvariant()
     "$Hash  $(Split-Path -Leaf $Artifact)"
 }

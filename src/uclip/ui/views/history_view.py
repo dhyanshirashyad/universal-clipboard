@@ -551,6 +551,7 @@ class HistoryView(QWidget):
         self._set_inspector_enabled(False)
 
     def set_privacy_locked(self, locked: bool) -> None:
+        changed = self._privacy_locked != bool(locked)
         self._privacy_locked = bool(locked)
         self._lock_card.setVisible(self._privacy_locked)
         self._filter_card.setVisible(not self._privacy_locked)
@@ -558,9 +559,14 @@ class HistoryView(QWidget):
         self.btn_export_bak.setEnabled(not self._privacy_locked)
         self.btn_restore_bak.setEnabled(not self._privacy_locked)
         self.btn_new_snippet.setEnabled(not self._privacy_locked)
-        if self._privacy_locked:
+        if self._privacy_locked and changed:
             self.list_model.set_items([])
             self._entries_by_id.clear()
+            self._selected_item_id = ""
+            self.inp_search.clear()
+            self._set_inspector_enabled(False)
+            self.lbl_thumb.clear()
+            self.inp_tags.clear()
 
     def focus_search(self) -> None:
         self.inp_search.setFocus()

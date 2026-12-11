@@ -17,6 +17,7 @@ import threading
 import time
 import uuid
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -74,7 +75,7 @@ class PrivacyLogStore:
         try:
             blob = self.log_path.read_bytes()
             if len(blob) < 4 + 12 + 16 or blob[:4] != _MAGIC:
-                return
+                raise ValueError("Unrecognized privacy log header")
             plain = self._aead.decrypt(blob[4:16], blob[16:], b"uclip-privacy-log-v1")
             data = json.loads(plain.decode("utf-8"))
             if isinstance(data, list):
@@ -93,8 +94,16 @@ class PrivacyLogStore:
                             )
                         )
                 self._events = loaded
-        except Exception:
-            self._events = []
+            else:
+                raise ValueError("Unrecognized privacy log contents")
+        except (ValueError, InvalidTag, TypeError, OSError):
+            quarantine = self.log_path.with_name(f"{self.log_path.name}.unreadable.{uuid.uuid4().hex}")
+            os.replace(self.log_path, quarantine)
+            self.record(
+                category="recovery",
+                summary="The previous privacy activity log could not be read. The original was preserved.",
+                severity="warning",
+            )
 
     def _persist(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)

@@ -12,6 +12,7 @@ Security design:
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -45,6 +46,16 @@ def _derive_backup_key(passphrase: str, salt: bytes) -> bytes:
     return kdf.derive(passphrase.encode("utf-8"))
 
 
+def _verified_blob(raw: bytes | None, digest: str) -> bytes:
+    if raw is None or hashlib.sha256(raw).hexdigest() != digest:
+        raise HistoryCryptoError("History backup contains a missing or damaged representation or thumbnail")
+    return raw
+
+
+def _decode_verified_blob(blobs: dict[str, str], digest: str) -> bytes:
+    return _verified_blob(base64.b64decode(blobs[digest], validate=True) if digest in blobs else None, digest)
+
+
 def export_encrypted_history_backup(
     store: HistoryStore,
     dest_path: Path,
@@ -65,59 +76,58 @@ def export_encrypted_history_backup(
             raise HistoryCryptoError("History exceeds the backup item limit")
         entries = [store._row_to_entry(r, check_files=False) for r in rows]
 
-    rep_blobs_b64: dict[str, str] = {}
-    thumb_blobs_b64: dict[str, str] = {}
-    exported_items: list[dict[str, Any]] = []
-    encoded_blobs_size = 0
-    for e in entries:
-        reps_order: list[dict[str, str]] = []
-        for ref in e.blob_refs:
-            if ref.blob_sha256 not in rep_blobs_b64:
-                with store._lock:
-                    raw = store._read_cas_blob(ref.blob_sha256, kind="rep")
-                if raw is not None:
+        rep_blobs_b64: dict[str, str] = {}
+        thumb_blobs_b64: dict[str, str] = {}
+        exported_items: list[dict[str, Any]] = []
+        encoded_blobs_size = 0
+        for e in entries:
+            reps_order: list[dict[str, str]] = []
+            for ref in e.blob_refs:
+                if ref.blob_sha256 not in rep_blobs_b64:
+                    raw = _verified_blob(store._read_cas_blob(ref.blob_sha256, kind="rep"), ref.blob_sha256)
                     rep_blobs_b64[ref.blob_sha256] = base64.b64encode(raw).decode("ascii")
                     encoded_blobs_size += len(rep_blobs_b64[ref.blob_sha256])
-            reps_order.append({"format_id": ref.format_id, "blob_sha256": ref.blob_sha256})
-        if e.thumbnail_sha256 and e.thumbnail_sha256 not in thumb_blobs_b64:
-            raw_t = store.read_thumbnail_bytes(e.thumbnail_sha256)
-            if raw_t is not None:
+                reps_order.append({"format_id": ref.format_id, "blob_sha256": ref.blob_sha256})
+            if e.thumbnail_sha256 and e.thumbnail_sha256 not in thumb_blobs_b64:
+                raw_t = _verified_blob(store.read_thumbnail_bytes(e.thumbnail_sha256), e.thumbnail_sha256)
                 thumb_blobs_b64[e.thumbnail_sha256] = base64.b64encode(raw_t).decode("ascii")
                 encoded_blobs_size += len(thumb_blobs_b64[e.thumbnail_sha256])
-        if encoded_blobs_size >= _MAX_BACKUP_BYTES:
-            raise HistoryCryptoError("History exceeds the 256 MiB encrypted backup limit")
-        exported_items.append(
-            {
-                "item_id": e.item_id,
-                "content_sha256": e.content_sha256,
-                "content_type": e.content_type.value,
-                "availability": e.availability.value,
-                "sync_state": e.sync_state.value,
-                "created_at_ms": e.created_at_ms,
-                "updated_at_ms": e.updated_at_ms,
-                "byte_length": e.byte_length,
-                "origin_device_id": e.origin_device_id,
-                "origin_device_name": e.origin_device_name,
-                "source_app": e.source_app,
-                "custom_title": e.custom_title,
-                "preview_text": e.preview_text,
-                "domain": e.domain,
-                "format_ids": list(e.format_ids),
-                "reps": reps_order,
-                "thumbnail_sha256": e.thumbnail_sha256,
-                "image_width": e.image_width,
-                "image_height": e.image_height,
-                "file_paths": list(e.file_paths),
-                "file_names": list(e.file_names),
-                "is_pinned": e.is_pinned,
-                "is_favorite": e.is_favorite,
-                "is_snippet": e.is_snippet,
-                "tags": list(e.tags),
-                "collection_id": e.collection_id,
-                "use_count": e.use_count,
-                "expires_at_ms": e.expires_at_ms,
-            }
-        )
+            if encoded_blobs_size >= _MAX_BACKUP_BYTES:
+                raise HistoryCryptoError("History exceeds the 256 MiB encrypted backup limit")
+            exported_items.append(
+                {
+                    "item_id": e.item_id,
+                    "content_sha256": e.content_sha256,
+                    "content_type": e.content_type.value,
+                    "availability": e.availability.value,
+                    "sync_state": e.sync_state.value,
+                    "created_at_ms": e.created_at_ms,
+                    "updated_at_ms": e.updated_at_ms,
+                    "byte_length": e.byte_length,
+                    "origin_device_id": e.origin_device_id,
+                    "origin_device_name": e.origin_device_name,
+                    "source_app": e.source_app,
+                    "custom_title": e.custom_title,
+                    "preview_text": e.preview_text,
+                    "domain": e.domain,
+                    "format_ids": list(e.format_ids),
+                    "reps": reps_order,
+                    "thumbnail_sha256": e.thumbnail_sha256,
+                    "image_width": e.image_width,
+                    "image_height": e.image_height,
+                    "file_paths": list(e.file_paths),
+                    "file_names": list(e.file_names),
+                    "is_pinned": e.is_pinned,
+                    "is_favorite": e.is_favorite,
+                    "is_snippet": e.is_snippet,
+                    "tags": list(e.tags),
+                    "collection_id": e.collection_id,
+                    "use_count": e.use_count,
+                    "expires_at_ms": e.expires_at_ms,
+                    "meta_clock": e.meta_clock,
+                    "transfer_state": e.transfer_state,
+                }
+            )
 
     doc = {
         "version": 1,
@@ -200,6 +210,20 @@ def restore_encrypted_history_backup(
     ):
         raise HistoryCryptoError("Invalid history backup structure")
 
+    try:
+        with store.backup_restore_transaction():
+            return _restore_items(store, collections, items, rep_map, thumb_map)
+    except (TypeError, ValueError, KeyError, OverflowError) as exc:
+        raise HistoryCryptoError("Invalid history backup content. No items were imported.") from exc
+
+
+def _restore_items(
+    store: HistoryStore,
+    collections: list[dict[str, Any]],
+    items: list[dict[str, Any]],
+    rep_map: dict[str, str],
+    thumb_map: dict[str, str],
+) -> dict[str, int]:
     existing_colls = {c.name.lower(): c.collection_id for c in store.list_collections()}
     old_to_new_coll: dict[str, str] = {}
     for c in collections:
@@ -223,23 +247,24 @@ def restore_encrypted_history_backup(
             continue
         blobs_by_fmt: dict[str, bytes] = {}
         for ref in item.get("reps") or []:
-            if isinstance(ref, dict):
-                sha = str(ref.get("blob_sha256", ""))
-                fmt = str(ref.get("format_id", ""))
-                if sha in rep_map and fmt:
-                    blobs_by_fmt[fmt] = base64.b64decode(str(rep_map[sha]), validate=True)
+            sha = str(ref["blob_sha256"])
+            fmt = str(ref["format_id"])
+            if not fmt or fmt in blobs_by_fmt:
+                raise HistoryCryptoError("Invalid or duplicate clipboard format in backup")
+            blobs_by_fmt[fmt] = _decode_verified_blob(rep_map, sha)
         thumb_sha = str(item.get("thumbnail_sha256", ""))
-        thumb_bytes = (
-            base64.b64decode(str(thumb_map[thumb_sha]), validate=True)
-            if thumb_sha and thumb_sha in thumb_map
-            else None
-        )
-        try:
-            ctype = HistoryContentType(str(item.get("content_type", "plain_text")))
-            avail = HistoryAvailability(str(item.get("availability", "available")))
-            sstate = HistorySyncState(str(item.get("sync_state", "local_only")))
-        except ValueError:
-            ctype, avail, sstate = HistoryContentType.PLAIN_TEXT, HistoryAvailability.AVAILABLE, HistorySyncState.LOCAL_ONLY
+        thumb_bytes = _decode_verified_blob(thumb_map, thumb_sha) if thumb_sha else None
+        ctype = HistoryContentType(item.get("content_type", "plain_text"))
+        avail = HistoryAvailability(item.get("availability", "available"))
+        sstate = HistorySyncState(item.get("sync_state", "local_only"))
+        if not item.get("item_id") or len(str(item["item_id"])) > 64:
+            raise HistoryCryptoError("Invalid history item identifier in backup")
+        if ctype not in (HistoryContentType.FILE, HistoryContentType.FILES, HistoryContentType.FOLDER):
+            if avail == HistoryAvailability.AVAILABLE and not blobs_by_fmt:
+                if sstate != HistorySyncState.REMOTE:
+                    raise HistoryCryptoError("A backup item marked available has no clipboard representations")
+                # V0.9 marked some intentionally metadata-only remote rows as available.
+                avail = HistoryAvailability.METADATA_ONLY
 
         entry = HistoryEntry(
             item_id=str(item.get("item_id", "")),
@@ -265,6 +290,8 @@ def restore_encrypted_history_backup(
             tags=tuple(str(x) for x in (item.get("tags") or ())),
             collection_id=old_to_new_coll.get(str(item.get("collection_id", "")), ""),
             use_count=int(item.get("use_count", 0)),
+            meta_clock=int(item.get("meta_clock", 0)),
+            transfer_state=str(item.get("transfer_state", "")),
             expires_at_ms=int(item["expires_at_ms"]) if item.get("expires_at_ms") is not None else None,
         )
         with store._lock:

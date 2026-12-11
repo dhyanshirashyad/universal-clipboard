@@ -41,7 +41,9 @@ def _run_gui(args: argparse.Namespace) -> int:
         return 0
 
     from uclip.app.controller import ApplicationController
-    from uclip.app.gui import UniversalClipboardGUI
+    from uclip.app.gui import UniversalClipboardGUI, _ensure_qt_application
+    from uclip.history.store import HistoryStoreError
+    from uclip.storage.settings_store import SettingsRecoveryError
 
     try:
         controller = ApplicationController(cfg, log_level=logging.INFO)
@@ -57,6 +59,12 @@ def _run_gui(args: argparse.Namespace) -> int:
         )
         gui.run()
         return 0
+    except (SettingsRecoveryError, HistoryStoreError) as exc:
+        from PySide6.QtWidgets import QMessageBox
+
+        app = _ensure_qt_application()
+        QMessageBox.critical(None, app.applicationName() or "Universal Clipboard", str(exc))
+        return 1
     finally:
         guard.release()
 
@@ -79,8 +87,16 @@ async def _run_daemon_async(args: argparse.Namespace) -> int:
 
     from uclip.app.controller import ApplicationController
 
-    controller = ApplicationController(cfg, log_level=logging.INFO)
-    port = await controller.start_async()
+    from uclip.history.store import HistoryStoreError
+    from uclip.storage.settings_store import SettingsRecoveryError
+
+    try:
+        controller = ApplicationController(cfg, log_level=logging.INFO)
+        port = await controller.start_async()
+    except (SettingsRecoveryError, HistoryStoreError) as exc:
+        guard.release()
+        print(str(exc), file=sys.stderr)
+        return 1
 
     print(f"Universal Clipboard v{__version__} daemon ready")
     print(f"  Device:    {controller.config.device_name} ({controller.identity.short_id})")

@@ -1,5 +1,14 @@
 # Changelog
 
+## V0.9.1 — Audit Remediation and Stabilization
+
+- Stop startup when saved preferences cannot be verified and preserve recovery copies.
+- Require complete backup representations, roll back failed restores and preserve corrupt database files with their encrypted vault.
+- Hide clipboard previews across protected views, retain minimal deletion records and bound history captures.
+- Preserve unreadable privacy logs and include a redacted recovery event.
+- Record build provenance, native inventory and third-party license files.
+
+
 ## [0.9.0] - Advanced Privacy and Security
 
 - Added tray and hotkey controls for private copying, per-application sharing rules, and local sensitive-content detection with optional approval.
