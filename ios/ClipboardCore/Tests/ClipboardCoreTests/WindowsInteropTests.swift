@@ -97,6 +97,7 @@ private final class WindowsFixture {
         process.currentDirectoryURL = root
         process.environment = ProcessInfo.processInfo.environment.merging([
             "PYTHONPATH": root.appendingPathComponent("src").path, "PYTHONUTF8": "1",
+            "PYTHONASYNCIODEBUG": "1",
         ]) { _, value in value }
         process.standardInput = stdin
         process.standardOutput = stdout

@@ -10,16 +10,20 @@ private final class PeerVerification: @unchecked Sendable {
         lock.withLock { self.result = result }
     }
 
-    func certificate() throws -> DeviceCertificate {
-        try lock.withLock {
-            guard let result else { throw WireFailure("network_unavailable") }
-            return try result.get()
-        }
+    func certificate() throws -> DeviceCertificate? {
+        try lock.withLock { try result?.get() }
     }
 }
 
 @MainActor
 final class TLSChannel {
+    private enum OpenState: Sendable {
+        case ready
+        case waiting(NWError)
+        case failed(NWError)
+        case closed
+    }
+
     private let connection: NWConnection
     private let verification: PeerVerification
     private let queue: DispatchQueue
@@ -57,14 +61,19 @@ final class TLSChannel {
     }
 
     func open() async throws -> DeviceCertificate {
-        let (states, continuation) = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let (states, continuation) = AsyncStream<OpenState>.makeStream(bufferingPolicy: .bufferingNewest(4))
         connection.stateUpdateHandler = { state in
             switch state {
             case .ready:
-                continuation.yield(true)
+                continuation.yield(.ready)
                 continuation.finish()
-            case .failed, .cancelled:
-                continuation.yield(false)
+            case .waiting(let error):
+                continuation.yield(.waiting(error))
+            case .failed(let error):
+                continuation.yield(.failed(error))
+                continuation.finish()
+            case .cancelled:
+                continuation.yield(.closed)
                 continuation.finish()
             default:
                 break
@@ -73,12 +82,25 @@ final class TLSChannel {
         let timer = disconnectAfter(10_000_000_000)
         defer { timer.cancel() }
         connection.start(queue: queue)
-        var iterator = states.makeAsyncIterator()
-        let ready = await iterator.next()
+        var failure: NWError?
+        for await state in states {
+            switch state {
+            case .ready:
+                try Task.checkCancellation()
+                guard let certificate = try verification.certificate() else {
+                    throw WireFailure("missing_certificate")
+                }
+                return certificate
+            case .waiting(let error), .failed(let error):
+                failure = error
+            case .closed:
+                break
+            }
+        }
         try Task.checkCancellation()
-        let certificate = try verification.certificate()
-        try require(ready == true, "network_unavailable")
-        return certificate
+        _ = try verification.certificate()
+        if let failure { throw failure }
+        throw WireFailure("network_unavailable")
     }
 
     func finishHandshake() { readTimeout = 20_000_000_000 }
