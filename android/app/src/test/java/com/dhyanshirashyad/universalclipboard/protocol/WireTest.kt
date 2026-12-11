@@ -16,6 +16,7 @@ import java.io.File
 import java.io.IOException
 import java.net.Socket
 import java.nio.ByteBuffer
+import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 
 class WireTest {
@@ -79,8 +80,10 @@ class WireTest {
         val root = generateSequence(File(".").canonicalFile) { it.parentFile }.first {
             File(it, "scripts/serve_android_interop_fixture.py").isFile
         }
+        val startupLog = Files.createTempFile("uclip-interop-stderr-", ".log").toFile()
+        startupLog.deleteOnExit()
         val server = ProcessBuilder(python, "-u", File(root, "scripts/serve_android_interop_fixture.py").path)
-            .directory(root).redirectError(ProcessBuilder.Redirect.INHERIT).apply {
+            .directory(root).redirectError(startupLog).apply {
                 environment()["PYTHONPATH"] = File(root, "src").path
                 environment()["PYTHONUTF8"] = "1"
             }.start()
@@ -100,7 +103,10 @@ class WireTest {
             throw AssertionError("Windows did not register the authenticated link")
         }
         try {
-            val token = source.readLine() ?: error("Windows fixture did not start")
+            val token = source.readLine() ?: error(
+                "Windows fixture did not start. " +
+                    startupLog.useLines { it.lastOrNull { line -> line.isNotBlank() } }.orEmpty().take(240),
+            )
             val rows = JSONArray(request("qr"))
             val matrix = BitMatrix(rows.length())
             for (y in 0 until rows.length()) {
@@ -133,7 +139,7 @@ class WireTest {
                 val received = connection.decodeEvent(nextFrame(connection, "clipboard_event"))
                 val decodedText = validatedText(received)
                 val copyMs = elapsedMillis(copyStarted)
-                assertEquals("Windows fixture: café e\u0301 日本語 🚀\r\nsecond line\n".repeat(1600), decodedText)
+                assertTrue("Windows fixture round-trip mismatch", "Windows fixture: café e\u0301 日本語 🚀\r\nsecond line\n".repeat(1600) == decodedText)
                 connection.acknowledge(received.header, "held_in_inbox")
                 val outgoing = TextEvent.create("Android fixture: café e\u0301 日本語 🪐\nsecond line", received.header.clock + 1, 1)
                 val sendStarted = System.nanoTime()
@@ -164,6 +170,7 @@ class WireTest {
         } finally {
             command.close()
             if (!server.waitFor(8, TimeUnit.SECONDS)) server.destroyForcibly()
+            startupLog.delete()
         }
     }
 

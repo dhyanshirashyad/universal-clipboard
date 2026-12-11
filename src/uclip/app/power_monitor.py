@@ -35,12 +35,12 @@ _NOTIFY_FOR_THIS_SESSION = 0
 
 _WS_EX_TOOLWINDOW = 0x00000080
 
-_WNDPROC = ctypes.WINFUNCTYPE(
-    ctypes.c_ssize_t,
-    wintypes.HWND,
-    wintypes.UINT,
-    wintypes.WPARAM,
-    wintypes.LPARAM,
+# The monitor is inert outside Windows. Keep its declarations importable
+# so the controller and virtual clipboard can exercise the common transport.
+_WNDPROC = (
+    ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+    if sys.platform == "win32"
+    else ctypes.c_void_p
 )
 
 
