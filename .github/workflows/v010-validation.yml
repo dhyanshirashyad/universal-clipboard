@@ -121,9 +121,9 @@ jobs:
         run: |
           set -euo pipefail
           test -x "$JAVA_HOME/bin/java"
-          python -m pip install --disable-pip-version-check +            PySide6==6.12.1 cryptography==51.0.1 zeroconf==0.154.1
+          python -m pip install --disable-pip-version-check PySide6==6.12.1 cryptography==51.0.1 zeroconf==0.154.1
           echo "UCLIP_TEST_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
-          sdkmanager --install "platforms;android-37.0" "build-tools;36.0.0" platform-tools emulator +            "system-images;android-35;google_apis;x86_64"
+          sdkmanager --install "platforms;android-37.0" "build-tools;36.0.0" platform-tools emulator "system-images;android-35;google_apis;x86_64"
       - name: Assemble and verify the test-signed APK
         id: package
         shell: bash
@@ -145,7 +145,7 @@ jobs:
           set -euo pipefail
           sudo chown "$USER" /dev/kvm
           echo no | avdmanager create avd --force --name uclip-ci --package "system-images;android-35;google_apis;x86_64"
-          "$ANDROID_HOME/emulator/emulator" -avd uclip-ci -no-window -no-audio -no-boot-anim +            -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/uclip-emulator.log" 2>&1 &
+          "$ANDROID_HOME/emulator/emulator" -avd uclip-ci -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/uclip-emulator.log" 2>&1 &
           trap 'adb emu kill || true' EXIT
           timeout 180 adb wait-for-device
           timeout 240 bash -c 'until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" == "1" ]]; do sleep 3; done'
