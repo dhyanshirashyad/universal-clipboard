@@ -41,6 +41,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Block non-loopback egress for build and test executables
+        id: isolate
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -75,7 +76,7 @@ jobs:
             throw 'ZIP and standalone executable differ'
           }
       - name: Run the complete Windows regression suite
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.isolate.outcome == 'success' }}
         shell: pwsh
         run: |
           $testRoot = Join-Path $env:RUNNER_TEMP 'uc-v091'
