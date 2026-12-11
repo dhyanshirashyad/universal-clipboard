@@ -109,10 +109,13 @@ class HistoryManager:
         self._on_sync_publish = on_sync_publish
 
         self._lock = threading.Lock()
-        self._queue: queue.SimpleQueue[tuple[str, tuple[Any, ...]] | None] = queue.SimpleQueue()
+        self._queue: queue.SimpleQueue[tuple[str, tuple[Any, ...], int] | None] = queue.SimpleQueue()
         self._worker: threading.Thread | None = None
         self._started = False
         self._retention_counter = 0
+        self._capture_count = 0
+        self._capture_bytes = 0
+        self.dropped_capture_count = 0
 
         # Suppresses duplicate history capture right after recalling an entry to OS clipboard
         self._recall_suppress_sha: dict[str, float] = {}
@@ -134,7 +137,7 @@ class HistoryManager:
 
     def start(self) -> None:
         with self._lock:
-            if self._started:
+            if self._started or (self._worker is not None and self._worker.is_alive()):
                 return
             self._started = True
             self._worker = threading.Thread(
@@ -150,24 +153,36 @@ class HistoryManager:
                 return
             self._started = False
             worker = self._worker
-            self._worker = None
-        self._queue.put(None)
+            self._queue.put(None)
         if worker is not None and worker.is_alive():
             worker.join(timeout=3.0)
 
     def flush(self, timeout: float = 5.0) -> None:
-        """Synchronously wait until all currently queued history writes finish."""
+        """Wait for capture work already queued by the worker."""
         done = threading.Event()
-        self._queue.put(("__flush__", (done,)))
-        if self._worker is None or not self._worker.is_alive():
-            # Drain inline if manager wasn't started with background thread
-            while not self._queue.empty():
-                item = self._queue.get_nowait()
-                if item is None:
-                    continue
-                self._process_task(item[0], item[1])
-            return
+        with self._lock:
+            worker = self._worker
+            if self._started and worker is not None and worker.is_alive():
+                self._queue.put(("__flush__", (done,), 0))
+            else:
+                return
         done.wait(timeout=timeout)
+
+    def _record_capture(self, command: str, payload: tuple[Any, ...], payload_bytes: int) -> None:
+        with self._lock:
+            if self._worker is not None and self._worker.is_alive():
+                if not self._started:
+                    return
+                if self._capture_count >= 128 or self._capture_bytes + payload_bytes > 64 * 1024 * 1024:
+                    self.dropped_capture_count += 1
+                    if self.dropped_capture_count & (self.dropped_capture_count - 1) == 0:
+                        self.logger.warning("History capture queue full; dropped %d captures", self.dropped_capture_count)
+                    return
+                self._capture_count += 1
+                self._capture_bytes += payload_bytes
+                self._queue.put((command, payload, payload_bytes))
+                return
+        self._process_task(command, payload)
 
     def _notify(self) -> None:
         cb = self._on_change
@@ -241,10 +256,7 @@ class HistoryManager:
             int(time.time() * 1000),
             local_only,
         )
-        if self._started and self._worker is not None and self._worker.is_alive():
-            self._queue.put(("record_bundle", payload))
-        else:
-            self._process_task("record_bundle", payload)
+        self._record_capture("record_bundle", payload, total_bytes)
 
     def record_file_selection_async(
         self,
@@ -271,17 +283,15 @@ class HistoryManager:
             int(time.time() * 1000),
             local_only,
         )
-        if self._started and self._worker is not None and self._worker.is_alive():
-            self._queue.put(("record_files", payload))
-        else:
-            self._process_task("record_files", payload)
+        path_bytes = sum(len(path.encode("utf-8", errors="surrogatepass")) for path in payload[0])
+        self._record_capture("record_files", payload, path_bytes)
 
     def _worker_loop(self) -> None:
         while True:
             item = self._queue.get()
             if item is None:
                 return
-            cmd, args = item
+            cmd, args, payload_bytes = item
             try:
                 self._process_task(cmd, args)
             except Exception as exc:
@@ -291,6 +301,12 @@ class HistoryManager:
                     exc,
                     extra={"stage": "storage"},
                 )
+
+            finally:
+                if cmd != "__flush__":
+                    with self._lock:
+                        self._capture_count -= 1
+                        self._capture_bytes -= payload_bytes
 
     def _process_task(self, cmd: str, args: tuple[Any, ...]) -> None:
         if cmd == "__flush__":
@@ -609,13 +625,16 @@ class HistoryManager:
         count = self.store.delete_items(item_ids, keep_tombstone=True)
         if count:
             if shareable_entries and self._on_sync_publish is not None:
-                now_ms = int(time.time() * 1000)
                 for entry in shareable_entries:
+                    version = self.store.deletion_version(entry.item_id)
+                    if version is None:
+                        continue
+                    clock, now_ms = version
                     self._on_sync_publish(
                         "hist_delete",
                         {
                             "item_id": entry.item_id, "updated_at_ms": now_ms, "deleted": True,
-                            "meta_clock": entry.meta_clock + 1,
+                            "meta_clock": clock,
                         },
                     )
             self._notify()

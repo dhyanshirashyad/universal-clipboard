@@ -1589,6 +1589,8 @@ class ApplicationController:
             self.sync_engine.emit_manual_text(text)
 
     def apply_inbox_item(self, event_id: str) -> bool:
+        if self._is_history_locked():
+            return False
         return not self._network_privacy_paused() and self.sync_engine.apply_inbox_item(event_id)
 
     def dismiss_inbox_item(self, event_id: str) -> bool:
@@ -1813,7 +1815,7 @@ class ApplicationController:
             active_sessions=self.transport.active_sessions(),
             temporarily_disconnected_peer_ids=self.transport.temporarily_disconnected_peers(),
             peer_states=self.transport.peer_states(),
-            inbox=self.sync_engine.list_inbox(),
+            inbox=[] if self._is_history_locked() else self.sync_engine.list_inbox(),
             stats=self.sync_engine.stats,
             sync_enabled=self.config.sync_enabled,
             send_enabled=self.config.send_enabled,
@@ -1859,7 +1861,7 @@ class ApplicationController:
             history_hotkey=self.config.history_hotkey,
             history_direct_paste=self.config.history_direct_paste,
             history_stats=self.history_manager.stats(),
-            history_collections=self.history_manager.list_collections(),
+            history_collections=self.list_history_collections(),
             private_mode_active=self.sync_engine.is_private_mode(),
             private_mode_expires_at_ms=self._private_mode_expires_at_ms,
             private_next_copy_armed=self.sync_engine.is_next_copy_private(),

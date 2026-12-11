@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import logging
@@ -30,7 +31,15 @@ from uclip.history.models import (
 )
 from uclip.storage.secret_store import SecretStore
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+
+
+_TOMBSTONE_FIELDS = """
+    content_sha256='', content_type='', availability='', sync_state='',
+    created_at_ms=0, byte_length=0, origin_device_id='', is_pinned=0,
+    is_favorite=0, is_snippet=0, collection_id='', use_count=0,
+    expires_at_ms=NULL, payload_enc=?
+"""
 
 
 class HistoryStoreError(RuntimeError):
@@ -53,8 +62,8 @@ class HistoryStore:
         self.blobs_dir = self.history_dir / "blobs"
         self.thumbs_dir = self.history_dir / "thumbs"
         self.history_dir.mkdir(parents=True, exist_ok=True)
-        self.blobs_dir.mkdir(parents=True, exist_ok=True)
-        self.thumbs_dir.mkdir(parents=True, exist_ok=True)
+        if (self.history_dir / "recovery-in-progress").exists():
+            raise HistoryStoreError(f"History recovery was interrupted. Preserve and inspect {self.history_dir} before restarting.")
 
         self.logger = logger or logging.getLogger("uclip.history")
         self.encrypt_at_rest = encrypt_at_rest
@@ -65,8 +74,32 @@ class HistoryStore:
         self.recovered_from_corruption = False
 
         self._conn = self._open_and_init_db()
+        self.blobs_dir.mkdir(exist_ok=True)
+        self.thumbs_dir.mkdir(exist_ok=True)
         self._cached_stats: HistoryStats | None = None
+        self._restore_files: list[Path] | None = None
         self.cleanup_orphan_temp_files()
+
+    @contextmanager
+    def backup_restore_transaction(self):
+        """Commit restored entries and collections together, or roll back the import."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._restore_files = []
+            try:
+                yield
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                for path in reversed(self._restore_files):
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        self.logger.warning("A restore staging file will be cleaned up on restart")
+                raise
+            finally:
+                self._restore_files = None
+                self._invalidate_stats_cache()
 
     def _invalidate_stats_cache(self) -> None:
         self._cached_stats = None
@@ -91,39 +124,63 @@ class HistoryStore:
             raise
 
     def _open_and_init_db(self) -> sqlite3.Connection:
+        conn = None
         try:
             conn = self._connect()
             chk = conn.execute("PRAGMA quick_check(1)").fetchone()
             if not chk or str(chk[0]).lower() != "ok":
-                raise sqlite3.DatabaseError("SQLite quick_check failed")
+                raise HistoryStoreError("History integrity check failed. Preserve the profile before recovery.")
+        except sqlite3.DatabaseError as exc:
+            if conn is not None:
+                conn.close()
+            code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+            if code not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+                raise HistoryStoreError(
+                    "History could not be opened. Check storage access and close other instances before retrying."
+                ) from exc
+            self._quarantine_corrupt_database()
+            self.recovered_from_corruption = True
+            conn = self._connect()
+        except BaseException:
+            if conn is not None:
+                conn.close()
+            raise
+        try:
+            # Migration failures are operational errors, even if SQLite reports corruption.
             self._apply_migrations(conn)
             return conn
         except sqlite3.DatabaseError as exc:
-            self.logger.warning(
-                "Detected corrupted history database (%s); quarantining and rebuilding clean store",
-                exc,
-                extra={"stage": "storage"},
-            )
-            try:
-                conn.close()  # type: ignore[possibly-undefined]
-            except Exception:
-                pass
-            ts = int(time.time())
-            for ext in ("", "-wal", "-shm"):
-                p = Path(f"{self.db_path}{ext}")
-                if p.exists():
-                    quarantine = Path(f"{self.db_path}.corrupt.{ts}{ext}")
-                    try:
-                        os.replace(p, quarantine)
-                    except OSError:
-                        try:
-                            p.unlink()
-                        except OSError:
-                            pass
-            self.recovered_from_corruption = True
-            conn = self._connect()
-            self._apply_migrations(conn)
-            return conn
+            conn.close()
+            raise HistoryStoreError("History migration failed. Preserve the profile and retry after resolving the storage error.") from exc
+        except BaseException:
+            conn.close()
+            raise
+
+    def _quarantine_corrupt_database(self) -> None:
+        # Preserve the CAS vault together with the database it belongs to.
+        quarantine = self.history_dir / f"history.db.corrupt.{uuid.uuid4().hex}"
+        marker = self.history_dir / "recovery-in-progress"
+        moved: list[tuple[Path, Path]] = []
+        try:
+            marker.write_text(quarantine.name, encoding="utf-8")
+            quarantine.mkdir()
+            sources = [
+                self.db_path.with_name(self.db_path.name + suffix)
+                for suffix in ("-wal", "-shm", "")
+            ]
+            for source in (*sources, self.blobs_dir, self.thumbs_dir):
+                if source.exists():
+                    destination = quarantine / source.name
+                    os.replace(source, destination)
+                    moved.append((source, destination))
+            marker.unlink()
+        except OSError as exc:
+            for source, destination in reversed(moved):
+                try:
+                    os.replace(destination, source)
+                except OSError:
+                    self.logger.error("History recovery requires manual restoration of preserved database files")
+            raise HistoryStoreError(f"History files could not be quarantined safely. Inspect {quarantine} before retrying.") from exc
 
     def _apply_migrations(self, conn: sqlite3.Connection) -> None:
         conn.execute(
@@ -210,6 +267,12 @@ class HistoryStore:
                     ON items(deleted, content_type, byte_length, is_pinned, is_favorite, is_snippet);
                 """
             )
+        if current_ver < 3:
+            conn.execute("DELETE FROM items WHERE deleted=1 AND sync_state=?", (HistorySyncState.PRIVATE.value,))
+            conn.execute(
+                f"UPDATE items SET {_TOMBSTONE_FIELDS} WHERE deleted=1",
+                (b"",),
+            )
             conn.execute(
                 "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
@@ -259,6 +322,10 @@ class HistoryStore:
             self.vault.encrypt_blob(raw, sha256_hex=sha, kind=kind) if self.encrypt_at_rest else raw
         )
         tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex[:6]}.tmp")
+        if self._restore_files is not None:
+            self._restore_files.append(tmp)
+            if not dest.exists():
+                self._restore_files.append(dest)
         tmp.write_bytes(data_to_write)
         os.replace(tmp, dest)
         enc_len = len(data_to_write)
@@ -461,7 +528,8 @@ class HistoryStore:
                     )
                     self._replace_item_tokens(self._conn, int(existing["item_rowid"]), cur)
                     self._invalidate_stats_cache()
-                    self._conn.commit()
+                    if self._restore_files is None:
+                        self._conn.commit()
                     return cur
 
             stored_refs: list[HistoryBlobRef] = []
@@ -546,7 +614,8 @@ class HistoryStore:
             rowid = int(cur_sql.lastrowid)
             self._replace_item_tokens(self._conn, rowid, stored)
             self._invalidate_stats_cache()
-            self._conn.commit()
+            if self._restore_files is None:
+                self._conn.commit()
             return stored
 
     def add_items_bulk(self, entries: Iterable[HistoryEntry]) -> int:
@@ -831,7 +900,7 @@ class HistoryStore:
             self._conn.commit()
             return entry
 
-    def _purge_row_internal(self, row: sqlite3.Row, *, keep_tombstone: bool = True) -> None:
+    def _purge_row_internal(self, row: sqlite3.Row, *, keep_tombstone: bool = True, version: tuple[int, int] | None = None) -> None:
         item_id = str(row["item_id"])
         rowid = int(row["item_rowid"])
         try:
@@ -844,19 +913,21 @@ class HistoryStore:
         if meta.get("thumbnail_sha256"):
             self._decrement_cas_ref(self._conn, str(meta["thumbnail_sha256"]), kind="thumb")
         self._conn.execute("DELETE FROM item_tokens WHERE item_rowid=?", (rowid,))
-        if keep_tombstone:
-            now_ms = int(time.time() * 1000)
+        if keep_tombstone and row["sync_state"] != HistorySyncState.PRIVATE.value:
+            version = version or (int(row["meta_clock"]) + 1, int(time.time() * 1000))
             self._conn.execute(
-                """
-                UPDATE items
-                SET deleted=1, updated_at_ms=?, meta_clock=meta_clock + 1,
-                    is_pinned=0, is_favorite=0, is_snippet=0, payload_enc=?
-                WHERE item_rowid=?
-                """,
-                (now_ms, b"", rowid),
+                f"UPDATE items SET deleted=1, meta_clock=?, updated_at_ms=?, {_TOMBSTONE_FIELDS} WHERE item_rowid=?",
+                (*version, b"", rowid),
             )
         else:
             self._conn.execute("DELETE FROM items WHERE item_rowid=?", (rowid,))
+
+    def deletion_version(self, item_id: str) -> tuple[int, int] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT meta_clock, updated_at_ms FROM items WHERE item_id=? AND deleted=1", (item_id,)
+            ).fetchone()
+            return (int(row[0]), int(row[1])) if row else None
 
     def delete_items(self, item_ids: Iterable[str], *, keep_tombstone: bool = True) -> int:
         ids = [str(x) for x in item_ids if x]
@@ -923,7 +994,8 @@ class HistoryStore:
                 (cid, now_ms, payload),
             )
             self._invalidate_stats_cache()
-            self._conn.commit()
+            if self._restore_files is None:
+                self._conn.commit()
         return HistoryCollection(
             collection_id=cid,
             name=clean_name,
@@ -1152,34 +1224,46 @@ class HistoryStore:
         remote_upd = int(sync_dict.get("updated_at_ms", int(time.time() * 1000)))
         remote_meta_clock = int(sync_dict.get("meta_clock", 0))
 
+        version = (remote_meta_clock, remote_upd)
         with self._lock:
             existing_row = self._conn.execute("SELECT * FROM items WHERE item_id=?", (iid,)).fetchone()
             if existing_row is not None:
                 if existing_row["sync_state"] == HistorySyncState.PRIVATE.value:
                     return None
-                local_upd = int(existing_row["updated_at_ms"])
-                local_clock = int(existing_row["meta_clock"])
-                if (remote_meta_clock, remote_upd) <= (local_clock, local_upd):
+                local_version = (int(existing_row["meta_clock"]), int(existing_row["updated_at_ms"]))
+                if version < local_version or (version == local_version and (not deleted or existing_row["deleted"])):
                     return None
                 if deleted:
-                    if not existing_row["deleted"]:
-                        self._purge_row_internal(existing_row, keep_tombstone=True)
-                        self._invalidate_stats_cache()
-                        self._conn.commit()
+                    self._purge_row_internal(existing_row, version=version)
+                    self._invalidate_stats_cache()
+                    self._conn.commit()
                     return None
-                return self.update_metadata(
-                    iid,
-                    custom_title=str(sync_dict.get("custom_title", "")),
-                    is_pinned=bool(sync_dict.get("is_pinned", False)),
-                    is_favorite=bool(sync_dict.get("is_favorite", False)),
-                    is_snippet=bool(sync_dict.get("is_snippet", False)),
-                    tags=tuple(str(x) for x in sync_dict.get("tags", ())),
-                    collection_id=str(sync_dict.get("collection_id", "")),
-                    bump_updated_at_ms=remote_upd,
-                    remote_meta_clock=remote_meta_clock,
+                if not existing_row["deleted"]:
+                    return self.update_metadata(
+                        iid,
+                        custom_title=str(sync_dict.get("custom_title", "")),
+                        is_pinned=bool(sync_dict.get("is_pinned", False)),
+                        is_favorite=bool(sync_dict.get("is_favorite", False)),
+                        is_snippet=bool(sync_dict.get("is_snippet", False)),
+                        tags=tuple(str(x) for x in sync_dict.get("tags", ())),
+                        collection_id=str(sync_dict.get("collection_id", "")),
+                        bump_updated_at_ms=remote_upd,
+                        remote_meta_clock=remote_meta_clock,
+                    )
+                # Metadata messages cannot recreate a deleted entry. A newer full
+                # item can only recreate it if it includes its content identity.
+                if not sync_dict.get("content_sha256"):
+                    return None
+                self._conn.execute("DELETE FROM items WHERE item_id=?", (iid,))
+            elif deleted:
+                self._conn.execute(
+                    """INSERT INTO items(
+                        item_id, content_sha256, content_type, availability, sync_state, created_at_ms,
+                        updated_at_ms, byte_length, origin_device_id, meta_clock, deleted, payload_enc
+                    ) VALUES (?, '', '', '', '', 0, ?, 0, '', ?, 1, ?)""",
+                    (iid, remote_upd, remote_meta_clock, b""),
                 )
-
-            if deleted:
+                self._conn.commit()
                 return None
 
             raw_ctype = str(sync_dict.get("content_type", "plain_text"))
@@ -1190,7 +1274,7 @@ class HistoryStore:
             has_blobs = bool(blobs_by_format)
             avail = (
                 HistoryAvailability.AVAILABLE
-                if has_blobs or ctype not in (HistoryContentType.IMAGE, HistoryContentType.FILE, HistoryContentType.FILES, HistoryContentType.FOLDER)
+                if has_blobs
                 else HistoryAvailability.METADATA_ONLY
             )
             entry = HistoryEntry(

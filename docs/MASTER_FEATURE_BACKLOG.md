@@ -1,6 +1,6 @@
 # Universal Clipboard — Persistent Master Feature Backlog
 
-**Last Updated:** 2026-12-10 (V0.8.0 Comprehensive Performance Engineering Release)  
+**Last updated:** V0.9.1 stabilization
 **Product Vision:** A lightweight, zero-trust, encrypted, local-first flagship clipboard management and device continuity platform—starting with rock-solid Windows reliability before expanding cleanly across desktop and mobile operating systems.
 
 > **Governance Rule:** No planned feature is silently abandoned. Technically challenging features (including rich formatting, mobile OS background constraints, and resumable transfers) remain tracked here with explicit research notes, OS boundaries, and acceptance criteria.
@@ -15,6 +15,8 @@
 ---
 
 ## Master Backlog by Functional Area
+
+Historical target entries reflect earlier estimates. Follow the current owner-approved [roadmap](ROADMAP.md) when scheduling work. Professional Distribution owns installer, signing, signed updates and release automation. Developer Platform owns the local API and extension architecture. Every item below remains tracked.
 
 | Area | Feature / Capability | Target Stage | Dependencies | Status | Technical Constraints & OS Boundaries | Acceptance Criteria |
 |---|---|---|---|---|---|---|

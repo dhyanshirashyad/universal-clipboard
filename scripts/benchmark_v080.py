@@ -351,6 +351,9 @@ def bench_clipboard_sync(tmp_root: Path) -> dict[str, object]:
     text_sorted = sorted(text_lats)
     return {
         "text_p50_ms": round(statistics.median(text_sorted), 2),
+        "text_samples_ms": [round(sample, 4) for sample in text_lats],
+        "rich_samples_ms": [round(sample, 4) for sample in rich_lats],
+        "png_samples_ms": [round(sample, 4) for sample in img_lats],
         "text_p95_ms": round(text_sorted[int(len(text_sorted) * 0.95)], 2),
         "text_avg_ms": round(statistics.mean(text_sorted), 2),
         "rich_avg_ms": round(statistics.mean(rich_lats), 2),
@@ -591,6 +594,7 @@ def bench_multidevice_up_to_20(tmp_root: Path) -> list[dict[str, object]]:
                 "links": (count * (count - 1)) // 2,
                 "connect_ms": round(conn_ms, 1),
                 "fanout_p50_ms": round(statistics.median(fan_lats), 2),
+                "fanout_samples_ms": [round(sample, 4) for sample in fan_lats],
                 "fanout_max_ms": round(max(fan_lats), 2),
                 "wire_cache_saves": saves,
                 "rss_delta_mb": round(ws1 - ws0, 2),
@@ -615,12 +619,13 @@ def bench_idle_and_startup(tmp_root: Path) -> dict[str, object]:
         await asyncio.sleep(0.3)
         ws0, priv0, cpu0 = _proc_metrics()
         t0 = time.perf_counter()
-        await asyncio.sleep(3.0)
+        await asyncio.sleep(15.0)
         t1 = time.perf_counter()
         ws1, priv1, cpu1 = _proc_metrics()
         await c.stop_async()
         wall = max(0.001, t1 - t0)
         return {
+            "controller_idle_sample_seconds": round(wall, 2),
             "controller_idle_cpu_pct": round(((cpu1 - cpu0) / wall) * 100.0, 3),
             "controller_idle_ws_mb": round(ws1, 2),
             "controller_idle_priv_mb": round(priv1, 2),

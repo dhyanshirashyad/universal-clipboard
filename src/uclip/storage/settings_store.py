@@ -63,6 +63,10 @@ SETTINGS_KEYS: tuple[str, ...] = (
 )
 
 
+class SettingsRecoveryError(RuntimeError):
+    """Saved preferences could not be verified. Sharing must not start."""
+
+
 class SettingsStore:
     """Loads and atomically saves non-secret preferences inside `data_dir`."""
 
@@ -77,14 +81,18 @@ class SettingsStore:
                 tmp.unlink()
             except OSError:
                 pass
-        if not self.path.exists():
-            return {}
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except Exception:
-            return {}
-        if not isinstance(raw, dict):
-            return {}
+        except FileNotFoundError as exc:
+            if not self.recovery_path.exists():
+                return {}
+            raise self._recovery_error() from exc
+        except (OSError, ValueError) as exc:
+            raise self._recovery_error() from exc
+        if not isinstance(raw, dict) or raw.get("version", 2) not in (1, 2):
+            raise self._recovery_error()
+        if not any(key in raw for key in SETTINGS_KEYS) and self.recovery_path.exists():
+            raise self._recovery_error()
         out: dict[str, Any] = {}
         for key in SETTINGS_KEYS:
             if key not in raw:
@@ -121,14 +129,27 @@ class SettingsStore:
                 "history_excluded_apps", "history_excluded_types", "sync_excluded_apps", "sync_app_allowlist",
                 "file_excluded_apps", "file_app_allowlist",
             ):
-                if isinstance(val, (list, tuple)):
+                if isinstance(val, list) and all(isinstance(x, str) for x in val):
                     out[key] = tuple(x.strip() for x in val if isinstance(x, str) and x.strip())[:128]
             elif key in ("history_hotkey", "private_copy_hotkey"):
                 if isinstance(val, str) and len(val.strip()) <= 40:
                     out[key] = val.strip()
             elif isinstance(val, bool):
                 out[key] = val
+            if key != "theme" and key not in out:
+                raise self._recovery_error()
         return out
+
+    @property
+    def recovery_path(self) -> Path:
+        return self.path.with_suffix(".last-good.json")
+
+    def _recovery_error(self) -> SettingsRecoveryError:
+        return SettingsRecoveryError(
+            f"Sharing was stopped because saved settings could not be read. "
+            f"Restore {self.path} from a verified copy and restart. "
+            f"Review {self.recovery_path} before using it, as it may be older."
+        )
 
     def save(self, values: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -139,5 +160,9 @@ class SettingsStore:
                 existing[key] = list(val) if isinstance(val, tuple) else val
         existing["version"] = 2
         tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(existing, indent=2, sort_keys=True), encoding="utf-8")
+        serialized = json.dumps(existing, indent=2, sort_keys=True)
+        tmp.write_text(serialized, encoding="utf-8")
         os.replace(tmp, self.path)
+        backup_tmp = self.recovery_path.with_suffix(".json.tmp")
+        backup_tmp.write_text(serialized, encoding="utf-8")
+        os.replace(backup_tmp, self.recovery_path)

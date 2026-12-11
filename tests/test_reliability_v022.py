@@ -31,6 +31,7 @@ from uclip.network.state_machine import (
     compute_backoff_delay,
 )
 from uclip.storage import SettingsStore
+from uclip.storage.settings_store import SettingsRecoveryError
 from uclip.sync import EventOutcome
 
 
@@ -361,7 +362,8 @@ def test_settings_store_crash_tmp_cleanup_and_corruption_fallback(tmp_path):
     assert not tmp_leftover.exists()
 
     (tmp_path / "settings.json").write_text("{corrupt-json", encoding="utf-8")
-    assert store.load() == {}
+    with pytest.raises(SettingsRecoveryError):
+        store.load()
 
 
 def test_win32_clipboard_adapter_listener_liveness_recovery():

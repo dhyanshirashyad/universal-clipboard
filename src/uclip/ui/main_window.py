@@ -1109,9 +1109,10 @@ class UniversalClipboardWindow(QMainWindow):
         lock_hist = snap.privacy_locked and snap.lock_protects_history
         lock_dev_set = snap.privacy_locked and snap.lock_protects_devices_settings
         if lock_hist:
-            if self._quick_history_dialog is not None and self._quick_history_dialog.isVisible():
+            if self._quick_history_dialog is not None:
                 self._quick_history_dialog.close()
                 self._quick_history_dialog.set_results([])
+                self._quick_history_dialog.inp_search.clear()
             self._last_history_sig = (-1, -1, -1)
         if lock_dev_set and self._active_pairing_dialog is not None:
             self._active_pairing_dialog.close()
