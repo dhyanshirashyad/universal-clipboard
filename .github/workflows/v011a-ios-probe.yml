@@ -1,0 +1,31 @@
+name: V0.11A iOS capability probe
+
+on:
+  push:
+    branches: [v0.11-ios-feasibility]
+    paths:
+      - ios/CapabilityProbe/**
+      - .github/workflows/v011a-ios-probe.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build unsigned iOS app and controls
+        working-directory: ios/CapabilityProbe
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcodebuild -project ClipboardProbe.xcodeproj -scheme ClipboardProbe \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/uclip-ios" CODE_SIGNING_ALLOWED=NO build
+          app="$RUNNER_TEMP/uclip-ios/Build/Products/Debug-iphoneos/ClipboardProbe.app"
+          test -f "$app/ClipboardProbe"
+          test -f "$app/PlugIns/ClipboardControls.appex/ClipboardControls"

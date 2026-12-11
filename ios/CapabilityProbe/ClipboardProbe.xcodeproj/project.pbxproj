@@ -1,0 +1,197 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		110000000000000000000001 /* ProbeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 120000000000000000000001; };
+		110000000000000000000002 /* ProbeSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 120000000000000000000002; };
+		110000000000000000000003 /* ClipboardControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = 120000000000000000000003; };
+		110000000000000000000004 /* ProbeSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 120000000000000000000002; };
+		110000000000000000000005 /* ClipboardControls.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = 120000000000000000000007; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		130000000000000000000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 100000000000000000000001;
+			proxyType = 1;
+			remoteGlobalIDString = 140000000000000000000002;
+			remoteInfo = ClipboardControls;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		150000000000000000000001 /* Embed App Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (110000000000000000000005, );
+			name = "Embed App Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		120000000000000000000001 /* ProbeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProbeApp.swift; sourceTree = "<group>"; };
+		120000000000000000000002 /* ProbeSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProbeSupport.swift; sourceTree = "<group>"; };
+		120000000000000000000003 /* ClipboardControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipboardControls.swift; sourceTree = "<group>"; };
+		120000000000000000000004 /* ProbeApp-Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "ProbeApp-Info.plist"; sourceTree = "<group>"; };
+		120000000000000000000005 /* ClipboardControls-Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "ClipboardControls-Info.plist"; sourceTree = "<group>"; };
+		120000000000000000000006 /* ClipboardProbe.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = ClipboardProbe.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		120000000000000000000007 /* ClipboardControls.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = ClipboardControls.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		160000000000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				120000000000000000000001,
+				120000000000000000000002,
+				120000000000000000000003,
+				120000000000000000000004,
+				120000000000000000000005,
+				160000000000000000000002,
+			);
+			sourceTree = "<group>";
+		};
+		160000000000000000000002 /* Products */ = {
+			isa = PBXGroup;
+			children = (120000000000000000000006, 120000000000000000000007, );
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		140000000000000000000001 /* ClipboardProbe */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 170000000000000000000002;
+			buildPhases = (180000000000000000000001, 150000000000000000000001, );
+			buildRules = ();
+			dependencies = (190000000000000000000001, );
+			name = ClipboardProbe;
+			productName = ClipboardProbe;
+			productReference = 120000000000000000000006;
+			productType = "com.apple.product-type.application";
+		};
+		140000000000000000000002 /* ClipboardControls */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 170000000000000000000003;
+			buildPhases = (180000000000000000000002, );
+			buildRules = ();
+			dependencies = ();
+			name = ClipboardControls;
+			productName = ClipboardControls;
+			productReference = 120000000000000000000007;
+			productType = "com.apple.product-type.app-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		100000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {LastUpgradeCheck = 2660; };
+			buildConfigurationList = 170000000000000000000001;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en, Base, );
+			mainGroup = 160000000000000000000001;
+			productRefGroup = 160000000000000000000002;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (140000000000000000000001, 140000000000000000000002, );
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		180000000000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (110000000000000000000001, 110000000000000000000002, );
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		180000000000000000000002 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (110000000000000000000003, 110000000000000000000004, );
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		190000000000000000000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 140000000000000000000002;
+			targetProxy = 130000000000000000000001;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		1A0000000000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MARKETING_VERSION = 0.11.0;
+				SDKROOT = iphoneos;
+				STRING_CATALOG_GENERATE_SYMBOLS = NO;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				UCLIP_PROBE_BUNDLE_ID = org.uclip.capabilityprobe;
+			};
+			name = Debug;
+		};
+		1A0000000000000000000002 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				INFOPLIST_FILE = "ProbeApp-Info.plist";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(UCLIP_PROBE_BUNDLE_ID)";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		1A0000000000000000000003 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				INFOPLIST_FILE = "ClipboardControls-Info.plist";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(UCLIP_PROBE_BUNDLE_ID).controls";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		170000000000000000000001 /* Project configuration list */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (1A0000000000000000000001, );
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		170000000000000000000002 /* App configuration list */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (1A0000000000000000000002, );
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		170000000000000000000003 /* Controls configuration list */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (1A0000000000000000000003, );
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 100000000000000000000001 /* Project object */;
+}
