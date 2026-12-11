@@ -14,6 +14,7 @@ from uclip.crypto.pairing import (
     PairingManager,
     PairingTranscript,
     build_pairing_uri,
+    build_text_companion_invitation,
     parse_pairing_uri,
 )
 from uclip.crypto.qr_encoder import encode_qr_matrix
@@ -31,6 +32,7 @@ __all__ = [
     "ReplayError",
     "SessionCipher",
     "build_pairing_uri",
+    "build_text_companion_invitation",
     "encode_qr_matrix",
     "extract_ed25519_pub_from_cert_der",
     "parse_pairing_uri",

@@ -62,6 +62,12 @@ def build_pairing_uri(
     return f"uclip-pair://v1?{urlencode(params)}"
 
 
+def build_text_companion_invitation(*, host: str, port: int, pin: str, fingerprint: str) -> str:
+    """Encode the full TLS certificate pin for an out-of-band companion invitation."""
+    encoded_pin = base64.urlsafe_b64encode(bytes.fromhex(fingerprint)).rstrip(b"=").decode("ascii")
+    return f"uclip-pair://v2?{urlencode({'h': host, 'p': port, 'pin': pin, 'fp': encoded_pin})}"
+
+
 def parse_pairing_uri(raw_uri: str) -> dict[str, Any]:
     """Validate and parse an imported `uclip-pair://v1?...` QR/URI string."""
     text = str(raw_uri or "").strip()

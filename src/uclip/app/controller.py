@@ -29,6 +29,7 @@ from uclip.crypto import (
     PairingChallenge,
     PairingManager,
     build_pairing_uri,
+    build_text_companion_invitation,
     parse_pairing_uri,
 )
 from uclip.discovery import (
@@ -1128,7 +1129,7 @@ class ApplicationController:
         self._notify_ui()
         return ch
 
-    def get_active_pairing_uri(self) -> str | None:
+    def get_active_pairing_uri(self, *, text_companion: bool = False) -> str | None:
         if self._is_admin_locked():
             return None
         ch = self.pairing_manager.active_challenge()
@@ -1137,6 +1138,11 @@ class ApplicationController:
         host = self._cached_lan_ips[0] if self._cached_lan_ips else self.config.listen_host
         if host == "0.0.0.0":
             host = "127.0.0.1"
+        if text_companion:
+            return build_text_companion_invitation(
+                host=host, port=self.transport.bound_port, pin=ch.pin,
+                fingerprint=self.identity.cert_fingerprint_sha256,
+            )
         return build_pairing_uri(
             host=host,
             port=self.transport.bound_port,

@@ -1,4 +1,6 @@
-# Universal Clipboard - Windows Prototype
+# Universal Clipboard
+
+V0.10 adds a native Android companion for encrypted text transfer with Windows over the local network. Use Windows **Add Device → Show Android QR** and open the Android app to receive. On Android, tap **Apply received text** to paste elsewhere, or send from the clipboard or Android share sheet. See the [build and install guide](docs/BUILD_AND_INSTALL_V010.md) and the [physical validation checklist](docs/PHYSICAL_VALIDATION_V010.md).
 
 An educational, security-first, modular prototype for Windows-to-Windows local-network encrypted multi-device clipboard synchronization (plain text, HTML/RTF rich text, lossless PNG/DIB images, and streamed files/folders) and **encrypted persistent clipboard history & content management**, grounded directly in the project's foundational research (*Clipboard Project — Foundational Research and Technical Education*, Dec 8, 2026).
 
@@ -93,7 +95,7 @@ powershell -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1
 ```
 Output artifacts (ignored by Git, audited for zero bundled secrets):
 - `dist\UniversalClipboard.exe` (`--onefile --windowed`, launches GUI cleanly on double-click; supports `gui --background` for silent tray start)
-- `dist\UniversalClipboard-v0.9.0-win64-portable.zip` (executable and guides), `SHA256SUMS.txt`, and `windows-build-sbom.json`
+- `dist\UniversalClipboard-v0.10.0-win64-portable.zip` (executable and guides), `SHA256SUMS.txt`, and `windows-build-sbom.json`
 
 ---
 

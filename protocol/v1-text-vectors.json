@@ -1,0 +1,43 @@
+{
+  "pair": {
+    "pin": "001234",
+    "initiator": "1010101010101010101010101010101010101010101010101010101010101010",
+    "responder": "2020202020202020202020202020202020202020202020202020202020202020",
+    "initiator_fp": "abababababababababababababababababababababababababababababababab",
+    "responder_fp": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    "initiator_nonce": "000102030405060708090a0b0c0d0e0f",
+    "responder_nonce": "101112131415161718191a1b1c1d1e1f",
+    "initiator_x25519": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+    "responder_x25519": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+    "shared": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+    "hash": "efb8fb5ffe73012992943db3af955d684f06b63b06e3495ff090f3c440738a12",
+    "root": "1ff3755d12103c6fc600a5c674480d640ac192d25b0351a0b0ab1dcd3e0fe381",
+    "sas": "958195",
+    "initiator_proof": "0a7e7557dd8ce93c010d376c3bd5887a399465329b2843deb6c47e6a515a453a",
+    "responder_proof": "4b35114081a4981de845b9c691ac7b02dcfa5607a94f6a8b3d64afd3fcf8eec3"
+  },
+  "session": {
+    "id": "6525cb51541fadc065fd19a1",
+    "salt": "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd",
+    "shared": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+    "aad": "{\"created_at_ms\":1800000000000,\"event_id\":\"6525cb51541fadc065fd19a1\",\"lamport_clock\":7,\"msg_counter\":1,\"msg_type\":\"sync_ready\",\"origin_device_id\":\"1010101010101010101010101010101010101010101010101010101010101010\",\"origin_seq\":0,\"protocol_version\":1,\"session_id\":\"6525cb51541fadc065fd19a1\",\"target_device_id\":\"2020202020202020202020202020202020202020202020202020202020202020\",\"ttl_seconds\":60}",
+    "frame": {
+      "type": "sync_ready",
+      "envelope": {
+        "protocol_version": 1,
+        "msg_type": "sync_ready",
+        "event_id": "6525cb51541fadc065fd19a1",
+        "origin_device_id": "1010101010101010101010101010101010101010101010101010101010101010",
+        "target_device_id": "2020202020202020202020202020202020202020202020202020202020202020",
+        "lamport_clock": 7,
+        "origin_seq": 0,
+        "created_at_ms": 1800000000000,
+        "ttl_seconds": 60,
+        "session_id": "6525cb51541fadc065fd19a1",
+        "msg_counter": 1,
+        "nonce_b64": "AQIDBAAAAAAAAAAB",
+        "ciphertext_b64": "n78kpWzg5qFGM8in2aHCdnjxAKQzedex7DrZIdnMjv/kGqxRC2Ev8qlKKdA9pmte1uA5mClTekJxhjG77TKwt/FK/ZXPEo2TQhetgS02sJ7pVoyD/jJrb4fSYhpaoJho9mbo01szI9ySWbV5xNbc2weNanwKl+FSsYTWo/Z3V0MMYY4g3YejYI7Sqz5owChK1N3ZI5ZGtvC5bja42H8RFg=="
+      }
+    }
+  }
+}

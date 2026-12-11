@@ -1,5 +1,12 @@
 # Changelog
 
+## V0.10.0 — Cross-platform text sync
+
+- Added Android pairing through a full certificate pin carried in a QR invitation, with manual invitation and IPv4 address entry.
+- Added an authenticated text profile, bidirectional encrypted text, Android Sharesheet support, and an explicit Apply action.
+- Added Android LAN discovery, foreground reconnection, Keystore-protected trust, and pause, disconnect, receive and revoke controls.
+- Windows desktop peers continue to negotiate the existing rich clipboard, history and file-transfer capabilities. Android supports plain text.
+
 ## V0.9.1 — Audit Remediation and Stabilization
 
 - Stop startup when saved preferences cannot be verified and preserve recovery copies.

@@ -88,7 +88,10 @@ foreach ($doc in @(
     "docs\DESIGN_SYSTEM.md",
     "docs\PERFORMANCE_ENGINEERING.md",
     "docs\PRIVACY_AND_SECURITY_V090.md",
-    "docs\STABILIZATION_V091.md"
+    "docs\STABILIZATION_V091.md",
+    "docs\BUILD_AND_INSTALL_V010.md",
+    "docs\PHYSICAL_VALIDATION_V010.md",
+    "docs\PROTOCOL_V1.md"
 )) {
     $srcDoc = Join-Path $RepoRoot $doc
     if (Test-Path $srcDoc) {

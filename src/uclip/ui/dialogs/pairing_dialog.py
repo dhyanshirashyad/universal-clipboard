@@ -226,7 +226,7 @@ class GuidedPairingDialog(QDialog):
 
         t = QLabel("Enter This PIN on Your Other Device")
         t.setProperty("role", "title")
-        s = QLabel("Keep this window open while you select this computer and enter the code on the other PC.")
+        s = QLabel("Keep this window open while you enter the code on the other PC or scan the Android QR code.")
         s.setProperty("role", "muted")
         s.setWordWrap(True)
         lay.addWidget(t)
@@ -267,6 +267,9 @@ class GuidedPairingDialog(QDialog):
         self.btn_copy_addr.clicked.connect(lambda: self._copy_text(getattr(self, "_current_addr_text", "")))
         self.btn_copy_uri = ActionButton("Copy Pairing URI", variant="ghost", icon_name="copy")
         self.btn_copy_uri.clicked.connect(lambda: self._copy_text(getattr(self, "_current_pairing_uri", "")))
+        self.btn_qr_format = ActionButton("Show Android QR", variant="secondary")
+        self.btn_qr_format.clicked.connect(self._toggle_qr_format)
+        card.body_layout.addWidget(self.btn_qr_format, 0, Qt.AlignmentFlag.AlignHCenter)
         copy_row.addWidget(self.btn_copy_pin)
         copy_row.addWidget(self.btn_copy_addr)
         copy_row.addWidget(self.btn_copy_uri)
@@ -487,16 +490,25 @@ class GuidedPairingDialog(QDialog):
         snap = self.controller.snapshot()
         lan_ip = snap.local_ipv4_addresses[0] if snap.local_ipv4_addresses else snap.listen_host
         self._current_addr_text = f"{lan_ip}:{snap.listen_port}"
-        self._current_pairing_uri = self.controller.get_active_pairing_uri() or ""
+        self._android_qr = False
+        self._refresh_pairing_qr()
         pin_spaced = f"{ch.pin[:3]} {ch.pin[3:]}" if len(ch.pin) == 6 else ch.pin
         self._lbl_pin_big.setText(pin_spaced)
         self._lbl_pin_addr.setText(f"Manual Address: {self._current_addr_text}")
-        self._render_qr_pixmap(self._current_pairing_uri)
         self._pin_bar.set_progress(1.0, role="accent")
         self._update_stepper_style(3)
         self._poll_mode = "responder"
         self._poll_timer.start()
         self.stack.setCurrentWidget(self._page_responder)
+
+    def _toggle_qr_format(self) -> None:
+        self._android_qr = not self._android_qr
+        self._refresh_pairing_qr()
+
+    def _refresh_pairing_qr(self) -> None:
+        self._current_pairing_uri = self.controller.get_active_pairing_uri(text_companion=self._android_qr) or ""
+        self.btn_qr_format.setText("Show Windows QR" if self._android_qr else "Show Android QR")
+        self._render_qr_pixmap(self._current_pairing_uri)
 
     def _cancel_responder_back(self) -> None:
         self._poll_timer.stop()

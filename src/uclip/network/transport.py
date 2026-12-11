@@ -29,6 +29,7 @@ from uclip.config import AppConfig
 from uclip.crypto.e2ee import CipherError, EncryptedEnvelope, SessionCipher
 from uclip.crypto.identity import DeviceIdentity, extract_ed25519_pub_from_cert_der
 from uclip.crypto.pairing import PairingError, PairingManager
+from uclip.network.capabilities import TEXT_ONLY, TEXT_PROFILE, TEXT_PROFILE_MAX_BYTES, fits_text_profile
 from uclip.network.framing import (
     BINARY_TYPE_TO_MSG_CODE,
     FrameError,
@@ -45,7 +46,7 @@ from uclip.network.state_machine import (
     compute_backoff_delay,
 )
 from uclip.storage.trust_store import PairedPeer, TrustStoreError, TrustedPeerStore
-from uclip.sync.models import ClipboardEvent, EventOutcome, SyncReceipt
+from uclip.sync.models import TEXT_CONTENT_TYPE, ClipboardEvent, EventOutcome, SyncReceipt
 
 
 _FORMAT_CATEGORY = {
@@ -258,7 +259,8 @@ class ActivePeerSession:
         self.config = config
         self.logger = logger
         self.peer_features = peer_features
-        self._supports_binary = "bin_aead_v1" in peer_features
+        self.text_only = TEXT_ONLY in peer_features
+        self._supports_binary = not self.text_only and "bin_aead_v1" in peer_features
         self._on_remote_event = on_remote_event
         self._on_receipt = on_receipt
         self._on_closed = on_closed
@@ -432,6 +434,19 @@ class ActivePeerSession:
                 oldest = next(iter(self._pending_sent_times))
                 self._pending_sent_times.pop(oldest, None)
         self._pending_sent_times[item.event_id] = time.perf_counter()
+        if self.text_only:
+            env = self.cipher.encrypt_json(
+                msg_type="clipboard_event",
+                event_id=item.event_id,
+                origin_device_id=item.origin_device_id,
+                lamport_clock=item.lamport_clock,
+                origin_seq=item.origin_seq,
+                created_at_ms=item.created_at_ms,
+                ttl_seconds=item.ttl_seconds,
+                payload=item.to_payload_dict(enable_compression=False),
+            )
+            await self._send_raw({"type": "clipboard_event", "envelope": env.to_dict()})
+            return
         generation = self._outbound_generation
         wire = prepared if prepared is not None else _prepare_wire_event(item, self.config)
 
@@ -688,6 +703,11 @@ class ActivePeerSession:
                         self._evaluate_health()
                     continue
 
+                if self.text_only and (
+                    mtype not in ("clipboard_event", "clipboard_receipt") or "_raw_binary" in msg
+                ):
+                    continue
+
                 if mtype == "clipboard_event":
                     if "_raw_binary" in msg:
                         await self._handle_binary_event(msg["_raw_binary"])
@@ -744,16 +764,29 @@ class ActivePeerSession:
             if env.origin_device_id != self.peer.device_id:
                 raise CipherError("Envelope origin_device_id spoofing mismatch")
             payload = self.cipher.decrypt_json(env)
+            payload_limit = self.config.max_clipboard_payload_bytes
+            if self.text_only:
+                if (
+                    payload.get("content_type") != TEXT_CONTENT_TYPE or "formats" in payload
+                    or not isinstance(payload.get("text"), str) or "\0" in payload["text"]
+                    or type(payload.get("byte_length")) is not int
+                    or any(
+                        type(payload.get(field)) is not int or payload[field] != getattr(env, field)
+                        for field in ("origin_seq", "lamport_clock", "created_at_ms", "ttl_seconds")
+                    )
+                ):
+                    raise CipherError("Invalid text profile event")
+                payload_limit = min(payload_limit, TEXT_PROFILE_MAX_BYTES)
             event = ClipboardEvent.from_payload_dict(
                 payload,
-                max_payload_bytes=self.config.max_clipboard_payload_bytes,
+                max_payload_bytes=payload_limit,
             )
             await self._deliver_verified_event(env, event)
-        except (CipherError, ValueError) as exc:
+        except (CipherError, KeyError, TypeError, ValueError) as exc:
             self.logger.warning(
                 "Stage 9 Security: rejected tampered/invalid event from %s (%s)",
                 self.peer.short_id,
-                exc,
+                "invalid text profile event" if self.text_only else exc,
                 extra={"stage": "security"},
             )
             return
@@ -1236,7 +1269,7 @@ class PeerTransportManager:
         out: list[tuple[str, str, bool]] = []
         now_ms = int(time.time() * 1000)
         for device_id, session in list(self._sessions.items()):
-            if session._closed or device_id in self._paused_peers:
+            if session._closed or session.text_only or device_id in self._paused_peers:
                 continue
             peer = self._trust_store.get(device_id)
             if peer is not None and not peer.suspended and not peer.is_trust_expired(now_ms):
@@ -1263,7 +1296,7 @@ class PeerTransportManager:
         payload: dict[str, Any],
     ) -> bool:
         session = self._sessions.get(peer_device_id)
-        if session is None or session._closed or peer_device_id in self._paused_peers:
+        if session is None or session._closed or session.text_only or peer_device_id in self._paused_peers:
             return False
         peer = self._trust_store.get(peer_device_id)
         if peer is None or peer.is_trust_expired():
@@ -1286,7 +1319,7 @@ class PeerTransportManager:
         payload: dict[str, Any],
     ) -> None:
         session = self._sessions.get(peer_device_id)
-        if session is None or session._closed or peer_device_id in self._paused_peers:
+        if session is None or session._closed or session.text_only or peer_device_id in self._paused_peers:
             raise RuntimeError("Peer disconnected during file transfer")
         peer = self._trust_store.get(peer_device_id)
         if peer is None or peer.is_trust_expired() or peer.suspended or not peer.allow_send or self._privacy_paused():
@@ -1429,7 +1462,8 @@ class PeerTransportManager:
             return 0
         categories = {_FORMAT_CATEGORY.get(fmt, "text") for fmt in event.format_ids()}
         now_ms = int(time.time() * 1000)
-        targets: list[tuple[ActivePeerSession, PairedPeer]] = []
+        targets: list[ActivePeerSession] = []
+        fits_text = None
         for device_id, session in list(self._sessions.items()):
             if session._closed or device_id in self._paused_peers:
                 continue
@@ -1443,17 +1477,24 @@ class PeerTransportManager:
                 or peer.is_app_excluded(source_app)
             ):
                 continue
+            if session.text_only:
+                if fits_text is None:
+                    fits_text = fits_text_profile(event, self._config.max_frame_bytes)
+                if not fits_text:
+                    continue
             session.peer = peer
-            targets.append((session, peer))
+            targets.append(session)
         if not targets:
             return 0
-        prepared = _prepare_wire_event(event, self._config)
+        prepared = _prepare_wire_event(event, self._config) if any(not s.text_only for s in targets) else None
         sent_count = 0
-        for session, _peer in targets:
-            if session.enqueue_event(event, prepared=prepared):
+        legacy_count = 0
+        for session in targets:
+            if session.enqueue_event(event, prepared=None if session.text_only else prepared):
                 sent_count += 1
-        if sent_count > 1:
-            self.wire_cache_saves += sent_count - 1
+                legacy_count += not session.text_only
+        if legacy_count > 1:
+            self.wire_cache_saves += legacy_count - 1
         return sent_count
 
     def broadcast_history_message(self, msg_type: str, payload: dict[str, Any]) -> int:
@@ -1466,7 +1507,7 @@ class PeerTransportManager:
         now_ms = int(time.time() * 1000)
         msg_id = str(payload.get("item_id") or (payload.get("item") or {}).get("item_id") or uuid.uuid4().hex[:12])
         for device_id, session in list(self._sessions.items()):
-            if session._closed or device_id in self._paused_peers:
+            if session._closed or session.text_only or device_id in self._paused_peers:
                 continue
             peer = self._trust_store.get(device_id)
             if (
@@ -2093,7 +2134,7 @@ class PeerTransportManager:
         writer: asyncio.StreamWriter,
         peer: PairedPeer,
         peer_hello: dict[str, Any],
-    ) -> SessionCipher:
+    ) -> tuple[SessionCipher, frozenset[str]]:
         priv = X25519PrivateKey.generate()
         pub_bytes = priv.public_key().public_bytes(
             serialization.Encoding.Raw,
@@ -2187,7 +2228,7 @@ class PeerTransportManager:
                 "ready": True,
                 "device_id": self._identity.device_id,
                 "lamport_clock": local_lamport,
-                "features": ["bin_aead_v1", "ft_batch_v1"],
+                "features": ["bin_aead_v1", "ft_batch_v1", TEXT_PROFILE],
             },
         )
         await write_frame(
@@ -2207,17 +2248,20 @@ class PeerTransportManager:
         if ready_payload.get("device_id") != peer.device_id or ready_payload.get("ready") is not True:
             raise TransportAuthError("Invalid encrypted sync_ready payload")
 
-        if self._on_peer_sync_ready is not None:
-            raw_peer_lamport = ready_payload.get("lamport_clock", peer_ready_env.lamport_clock)
-            peer_lamport = int(raw_peer_lamport) if isinstance(raw_peer_lamport, int) and raw_peer_lamport >= 0 else 0
-            self._on_peer_sync_ready(peer.device_id, peer_lamport)
-
         raw_features = ready_payload.get("features")
         peer_features = (
             frozenset(str(f) for f in raw_features if isinstance(f, str))
             if isinstance(raw_features, list)
             else frozenset()
         )
+        if (peer.platform_family == "android" or TEXT_ONLY in peer_features) and not {
+            TEXT_PROFILE, TEXT_ONLY,
+        }.issubset(peer_features):
+            raise TransportAuthError("Text-only peer did not confirm the supported clipboard profile")
+        if self._on_peer_sync_ready is not None:
+            raw_peer_lamport = ready_payload.get("lamport_clock", peer_ready_env.lamport_clock)
+            peer_lamport = int(raw_peer_lamport) if isinstance(raw_peer_lamport, int) and raw_peer_lamport >= 0 else 0
+            self._on_peer_sync_ready(peer.device_id, peer_lamport)
         return cipher, peer_features
 
     async def _register_session(self, session: ActivePeerSession) -> bool:
@@ -2333,8 +2377,6 @@ class PeerTransportManager:
 
         raw_port = first_msg.get("listen_port")
         peer_port = int(raw_port) if isinstance(raw_port, int) and 0 < raw_port < 65536 else peer.last_port
-        if peer_port:
-            self._trust_store.update_endpoint(peer_id, remote_host, peer_port)
 
         self._state_tracker.transition(peer.device_id, PeerConnectionState.AUTHENTICATING)
         cipher, peer_features = await self._establish_sync_cipher(
@@ -2344,6 +2386,8 @@ class PeerTransportManager:
             peer=peer,
             peer_hello=first_msg,
         )
+        if peer_port:
+            self._trust_store.update_endpoint(peer_id, remote_host, peer_port)
         self._clear_ip_failures(remote_host)
         session = ActivePeerSession(
             peer=peer,

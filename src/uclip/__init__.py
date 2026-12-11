@@ -1,5 +1,5 @@
 """Universal Clipboard encrypted LAN synchronization and local history."""
 
-__version__ = "0.9.1"
+__version__ = "0.10.0"
 PROTOCOL_VERSION = 1
 SERVICE_TYPE = "_uclip._tcp.local."
