@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: v010-${{ github.ref }}
+  group: v010-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -123,7 +123,18 @@ jobs:
           test -x "$JAVA_HOME/bin/java"
           python -m pip install --disable-pip-version-check PySide6==6.12.1 cryptography==51.0.1 zeroconf==0.154.1
           echo "UCLIP_TEST_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
-          sdkmanager --install "platforms;android-37.0" "build-tools;36.0.0" platform-tools emulator "system-images;android-35;google_apis;x86_64"
+          sdk_root="${ANDROID_HOME:-$RUNNER_TEMP/android-sdk}"
+          if [[ ! -d "$sdk_root" || ! -w "$sdk_root" ]]; then sdk_root="$RUNNER_TEMP/android-sdk"; fi
+          mkdir -p "$sdk_root" "$RUNNER_TEMP/uclip-command-tools"
+          tools_zip="$RUNNER_TEMP/commandlinetools-linux-15641748_latest.zip"
+          curl --fail --silent --show-error --location --retry 2 -o "$tools_zip" https://dl.google.com/android/repository/commandlinetools-linux-15641748_latest.zip
+          echo "63523a02a975a81102238566f2a16c057d52301e  $tools_zip" | sha1sum --check
+          unzip -q "$tools_zip" -d "$RUNNER_TEMP/uclip-command-tools"
+          tools_bin="$RUNNER_TEMP/uclip-command-tools/cmdline-tools/bin"
+          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          echo "$tools_bin" >> "$GITHUB_PATH"
+          echo "$sdk_root/platform-tools" >> "$GITHUB_PATH"
+          "$tools_bin/sdkmanager" --sdk_root="$sdk_root" --install "platforms;android-37.0" "build-tools;36.0.0" platform-tools emulator "system-images;android-35;google_apis;x86_64" < <(yes)
       - name: Assemble and verify the test-signed APK
         id: package
         shell: bash
