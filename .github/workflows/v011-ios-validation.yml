@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   validate:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 22
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
