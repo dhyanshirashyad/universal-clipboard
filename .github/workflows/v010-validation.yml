@@ -1,0 +1,168 @@
+name: V0.10 validation
+
+on:
+  push:
+    branches: [v0.10-cross-platform]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v010-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      POWERSHELL_TELEMETRY_OPTOUT: '1'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_COVERAGE_TELEMETRY_OPTOUT: '1'
+      VSCMD_SKIP_SENDTELEMETRY: '1'
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+      QT_QPA_PLATFORM: windows
+      PYTHONPATH: ${{ github.workspace }}/src
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13.17'
+          architecture: x64
+      - name: Provision pinned dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check -r packaging/windows-build-lock.txt pytest==9.2.0 pytest-asyncio==1.5.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m pip check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Block non-loopback egress for build and test executables
+        id: isolate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (@(Get-NetFirewallProfile | Where-Object { -not $_.Enabled }).Count) {
+            throw 'Expected Windows Firewall to be enabled on the isolated runner.'
+          }
+          $python = (Get-Command python.exe).Source
+          $exe = Join-Path $PWD 'dist\UniversalClipboard.exe'
+          $outsideLoopback = @('0.0.0.0-126.255.255.255', '128.0.0.0-255.255.255.255', '::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')
+          foreach ($program in @($python, (Join-Path (Split-Path $python) 'pythonw.exe'), $exe)) {
+            $rule = New-NetFirewallRule -DisplayName "Universal Clipboard candidate isolation ($program)" -Direction Outbound -Action Block -Program $program -RemoteAddress $outsideLoopback -Profile Any
+            $effectiveRule = Get-NetFirewallRule -PolicyStore ActiveStore -Name $rule.Name
+            if ($effectiveRule.Enabled -ne 'True' -or $effectiveRule.Action -ne 'Block') {
+              throw 'Expected active blocking rule before build and test.'
+            }
+          }
+      - name: Build and verify the portable files
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./packaging/build_windows.ps1 -PythonPath (Get-Command python.exe).Source -SourceCommit $env:GITHUB_SHA
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($entry in Get-Content dist/SHA256SUMS.txt) {
+            $hash, $file = $entry -split '  ', 2
+            if ((Get-FileHash (Join-Path dist $file)).Hash -ne $hash) { throw "Bad SHA-256 for $file" }
+          }
+          Expand-Archive dist/UniversalClipboard-v0.10.0-win64-portable.zip "$env:RUNNER_TEMP/uc-unpacked"
+          $exe = Get-Item "$env:RUNNER_TEMP/uc-unpacked/UniversalClipboard.exe"
+          if ($exe.VersionInfo.FileVersion -ne '0.10.0.0') { throw 'Incorrect PE version' }
+          if ((Get-FileHash $exe).Hash -ne (Get-FileHash dist/UniversalClipboard.exe).Hash) {
+            throw 'ZIP and standalone executable differ'
+          }
+      - name: Run the complete Windows regression suite
+        if: ${{ !cancelled() && steps.isolate.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $testRoot = Join-Path $env:RUNNER_TEMP 'uc-v010'
+          New-Item -ItemType Directory -Force -Path "$testRoot/profile" | Out-Null
+          $env:LOCALAPPDATA = "$testRoot/profile"
+          python -m pytest -p pytest_asyncio.plugin -ra --basetemp "$testRoot/tests" --junitxml "$env:RUNNER_TEMP/v010-results.xml"
+          exit $LASTEXITCODE
+      - name: Upload build for physical validation
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: universal-clipboard-v0.10.0-windows-candidate
+          if-no-files-found: error
+          path: |
+            dist/UniversalClipboard.exe
+            dist/UniversalClipboard-v0.10.0-win64-portable.zip
+            dist/SHA256SUMS.txt
+            dist/windows-build-sbom.json
+            dist/third-party-notices.zip
+      - name: Upload Windows regression results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: universal-clipboard-v0.10.0-windows-test-results
+          path: ${{ runner.temp }}/v010-results.xml
+
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      JAVA_HOME: /usr/lib/jvm/temurin-21-jdk-amd64
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13.17'
+      - name: Provision build and emulator dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x "$JAVA_HOME/bin/java"
+          python -m pip install --disable-pip-version-check +            PySide6==6.12.1 cryptography==51.0.1 zeroconf==0.154.1
+          echo "UCLIP_TEST_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
+          sdkmanager --install "platforms;android-37.0" "build-tools;36.0.0" platform-tools emulator +            "system-images;android-35;google_apis;x86_64"
+      - name: Assemble and verify the test-signed APK
+        id: package
+        shell: bash
+        working-directory: android
+        run: |
+          set -euo pipefail
+          bash ./gradlew --no-daemon :app:assembleDebug
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$apk"
+          (cd "$(dirname "$apk")" && sha256sum app-debug.apk > SHA256SUMS.txt)
+      - name: Verify Kotlin protocol and live Windows-source interoperability
+        shell: bash
+        working-directory: android
+        run: bash ./gradlew --no-daemon :app:testDebugUnitTest
+      - name: Exercise Android native clipboard and lifecycle
+        shell: bash
+        working-directory: android
+        run: |
+          set -euo pipefail
+          sudo chown "$USER" /dev/kvm
+          echo no | avdmanager create avd --force --name uclip-ci --package "system-images;android-35;google_apis;x86_64"
+          "$ANDROID_HOME/emulator/emulator" -avd uclip-ci -no-window -no-audio -no-boot-anim +            -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/uclip-emulator.log" 2>&1 &
+          trap 'adb emu kill || true' EXIT
+          timeout 180 adb wait-for-device
+          timeout 240 bash -c 'until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" == "1" ]]; do sleep 3; done'
+          adb shell input keyevent 82
+          bash ./gradlew --no-daemon :app:connectedDebugAndroidTest
+      - name: Upload the test-signed APK
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: universal-clipboard-v0.10.0-android-candidate
+          path: android/app/build/outputs/apk/debug/
+      - name: Upload Android test results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: universal-clipboard-v0.10.0-android-test-results
+          path: |
+            android/app/build/test-results/testDebugUnitTest/
+            android/app/build/outputs/androidTest-results/connected/
+          if-no-files-found: warn
