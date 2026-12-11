@@ -90,11 +90,11 @@ public struct PeerClient {
             // Windows proves the text profile before we disclose the client's session proof.
             try require(features.count <= 32 && features.contains(textProfile), "windows_upgrade_required")
             let aligned = max(clock, header.clock)
+            link.finishHandshake()
             try await link.write(cipher.seal("sync_ready", eventID: cipher.sessionID, clock: aligned, sequence: 0,
                                             issued: nowMillis(), ttl: 60,
                                             payload: ["ready": true, "device_id": identity.id, "lamport_clock": aligned,
                                                       "features": [textProfile, textOnlyProfile]]), maximum: handshakeLimit)
-            link.finishHandshake()
             return ConnectedPeer(channel: link, cipher: cipher, name: name, clock: aligned)
         } catch {
             link.close()
