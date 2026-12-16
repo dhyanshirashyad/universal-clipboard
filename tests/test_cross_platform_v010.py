@@ -35,3 +35,72 @@ def test_text_profile_limits_preserve_legacy_formats_and_size():
     assert not fits_text_profile(replace(item, content_type=BUNDLE_CONTENT_TYPE), limit)
     assert not fits_text_profile(replace(item, byte_length=TEXT_PROFILE_MAX_BYTES + 1), limit)
     assert not fits_text_profile(replace(item, text="abc\0def"), limit)
+
+
+def test_on_demand_pull_candidate_respects_privacy_expiry_and_non_forwarding(tmp_path):
+    import logging
+    import time
+    from uclip.clipboard import VirtualClipboardAdapter
+    from uclip.config import AppConfig
+    from uclip.sync.engine import SyncEngine
+
+    clipboard = VirtualClipboardAdapter("Windows test")
+    cfg = AppConfig(
+        device_name="Windows test",
+        data_dir=tmp_path,
+        clipboard_backend="virtual",
+        enable_mdns=False,
+        local_copy_guard_seconds=0,
+        history_enabled=False,
+        privacy_log_enabled=False,
+    )
+    engine = SyncEngine(
+        device_id="10" * 32,
+        device_name="Windows test",
+        config=cfg,
+        clipboard=clipboard,
+        logger=logging.getLogger("test.pull"),
+        has_eligible_peers=lambda: False,
+    )
+    peer_id = "20" * 32
+
+    assert engine.get_pull_candidate_for_peer(peer_id) == ("empty", None)
+
+    seq = clipboard.set_local_text("Fresh offline Windows text")
+    assert engine.handle_local_change(seq) is None
+    status, candidate = engine.get_pull_candidate_for_peer(peer_id)
+    assert status == "available"
+    assert candidate is not None
+    assert candidate.text == "Fresh offline Windows text"
+
+    # Private mode clears the pull slot and rejects retrieval.
+    engine.set_private_mode(True)
+    assert engine.get_pull_candidate_for_peer(peer_id) == ("rejected_policy", None)
+    engine.set_private_mode(False)
+    assert engine.get_pull_candidate_for_peer(peer_id) == ("empty", None)
+
+    # Expired candidate is cleared and reported as expired.
+    seq2 = clipboard.set_local_text("Expiring text")
+    engine.handle_local_change(seq2)
+    status, candidate = engine.get_pull_candidate_for_peer(peer_id)
+    assert status == "available" and candidate is not None
+    engine._latest_pull_candidate = replace(
+        candidate, created_at_ms=int(time.time() * 1000) - 125_000
+    )
+    assert engine.get_pull_candidate_for_peer(peer_id) == ("expired", None)
+    assert engine.get_pull_candidate_for_peer(peer_id) == ("empty", None)
+
+    # Remote apply clears the pull slot (non-forwarding).
+    seq3 = clipboard.set_local_text("Local before remote")
+    engine.handle_local_change(seq3)
+    assert engine.get_pull_candidate_for_peer(peer_id)[0] == "available"
+    remote = ClipboardEvent.create_text(
+        origin_device_id=peer_id,
+        origin_device_name="Phone",
+        lamport_clock=10,
+        origin_seq=1,
+        text="From phone",
+        ttl_seconds=120,
+    )
+    engine.handle_remote_event(remote)
+    assert engine.get_pull_candidate_for_peer(peer_id) == ("empty", None)

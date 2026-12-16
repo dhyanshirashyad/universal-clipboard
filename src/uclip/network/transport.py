@@ -29,7 +29,13 @@ from uclip.config import AppConfig
 from uclip.crypto.e2ee import CipherError, EncryptedEnvelope, SessionCipher
 from uclip.crypto.identity import DeviceIdentity, extract_ed25519_pub_from_cert_der
 from uclip.crypto.pairing import PairingError, PairingManager
-from uclip.network.capabilities import TEXT_ONLY, TEXT_PROFILE, TEXT_PROFILE_MAX_BYTES, fits_text_profile
+from uclip.network.capabilities import (
+    PULL_PROFILE,
+    TEXT_ONLY,
+    TEXT_PROFILE,
+    TEXT_PROFILE_MAX_BYTES,
+    fits_text_profile,
+)
 from uclip.network.framing import (
     BINARY_TYPE_TO_MSG_CODE,
     FrameError,
@@ -248,6 +254,7 @@ class ActivePeerSession:
         on_health_changed: Callable[["ActivePeerSession"], None] | None = None,
         peer_features: frozenset[str] = frozenset(),
         privacy_paused: Callable[[], bool] | None = None,
+        on_pull_request: Callable[[PairedPeer], tuple[str, ClipboardEvent | None]] | None = None,
     ) -> None:
         self.peer = peer
         self.cipher = cipher
@@ -268,6 +275,7 @@ class ActivePeerSession:
         self._on_history_message = on_history_message
         self._on_health_changed = on_health_changed
         self._privacy_paused = privacy_paused or (lambda: False)
+        self._on_pull_request = on_pull_request
         self._outbound_generation = 0
 
         self._tx_wakeup = asyncio.Event()
@@ -704,7 +712,8 @@ class ActivePeerSession:
                     continue
 
                 if self.text_only and (
-                    mtype not in ("clipboard_event", "clipboard_receipt") or "_raw_binary" in msg
+                    mtype not in ("clipboard_event", "clipboard_receipt", "clipboard_pull_request")
+                    or "_raw_binary" in msg
                 ):
                     continue
 
@@ -724,6 +733,10 @@ class ActivePeerSession:
 
                 if mtype == "clipboard_receipt":
                     await self._handle_encrypted_receipt(msg)
+                    continue
+
+                if mtype == "clipboard_pull_request":
+                    await self._handle_encrypted_pull_request(msg)
                     continue
 
                 if mtype in ("ft_offer", "ft_accept", "ft_chunk", "ft_ack", "ft_complete", "ft_cancel", "ft_batch"):
@@ -1065,6 +1078,65 @@ class ActivePeerSession:
         rtt_ms = (time.perf_counter() - t_sent) * 1000.0 if t_sent is not None else None
         self._on_receipt(receipt, self.peer.device_id, rtt_ms)
 
+    async def _handle_encrypted_pull_request(self, msg: dict[str, Any]) -> None:
+        raw_env = msg.get("envelope")
+        if not isinstance(raw_env, dict):
+            return
+        try:
+            env = EncryptedEnvelope.from_dict(raw_env)
+            if env.msg_type != "clipboard_pull_request":
+                return
+            payload = self.cipher.decrypt_json(env)
+            request_id = payload.get("request_id")
+            requester = payload.get("requester_device_id")
+            if (
+                not isinstance(request_id, str)
+                or request_id != env.event_id
+                or len(request_id) != 32
+                or requester != self.peer.device_id
+            ):
+                raise ValueError("Invalid clipboard_pull_request metadata")
+        except (CipherError, ValueError) as exc:
+            self.logger.warning(
+                "Security: rejected invalid clipboard_pull_request from %s (%s)",
+                self.peer.short_id,
+                exc,
+                extra={"stage": "security"},
+            )
+            return
+
+        if PULL_PROFILE not in self.peer_features:
+            status, event = "rejected_policy", None
+        elif self.peer.is_trust_expired() or not self.peer.can_receive or self._privacy_paused():
+            status, event = "rejected_policy", None
+        elif self._on_pull_request is None:
+            status, event = "empty", None
+        else:
+            status, event = self._on_pull_request(self.peer)
+
+        if status not in ("available", "empty", "expired", "rejected_policy"):
+            status, event = "empty", None
+
+        resp_clock = event.lamport_clock if event is not None else env.lamport_clock
+        resp_env = self.cipher.encrypt_json(
+            msg_type="clipboard_pull_response",
+            event_id=request_id,
+            origin_device_id=self.cipher.local_device_id,
+            lamport_clock=resp_clock,
+            origin_seq=0,
+            created_at_ms=int(time.time() * 1000),
+            ttl_seconds=30,
+            payload={
+                "request_id": request_id,
+                "responder_device_id": self.cipher.local_device_id,
+                "status": status,
+                "lamport_clock": resp_clock,
+            },
+        )
+        await self._send_raw({"type": "clipboard_pull_response", "envelope": resp_env.to_dict()})
+        if status == "available" and event is not None:
+            await self._send_clipboard_event(event)
+
     async def _handle_encrypted_file_frame(self, msg_type: str, msg: dict[str, Any]) -> None:
         if self._on_file_message is None:
             return
@@ -1180,6 +1252,7 @@ class PeerTransportManager:
         local_platform_family: str = "unknown",
         privacy_paused: Callable[[], bool] | None = None,
         pairing_allowed: Callable[[], bool] | None = None,
+        on_pull_request: Callable[[PairedPeer], tuple[str, ClipboardEvent | None]] | None = None,
     ) -> None:
         self._config = config
         self._identity = identity
@@ -1199,6 +1272,7 @@ class PeerTransportManager:
         self._local_platform_family = local_platform_family
         self._privacy_paused = privacy_paused or (lambda: False)
         self._pairing_allowed = pairing_allowed or (lambda: True)
+        self._on_pull_request = on_pull_request
 
         self._server_ssl: ssl.SSLContext = identity.create_tls_context(is_server=True)
         self._client_ssl: ssl.SSLContext = identity.create_tls_context(is_server=False)
@@ -2228,7 +2302,7 @@ class PeerTransportManager:
                 "ready": True,
                 "device_id": self._identity.device_id,
                 "lamport_clock": local_lamport,
-                "features": ["bin_aead_v1", "ft_batch_v1", TEXT_PROFILE],
+                "features": ["bin_aead_v1", "ft_batch_v1", TEXT_PROFILE, PULL_PROFILE],
             },
         )
         await write_frame(
@@ -2407,6 +2481,7 @@ class PeerTransportManager:
             on_health_changed=self._on_session_health_changed,
             peer_features=peer_features,
             privacy_paused=self._privacy_paused,
+            on_pull_request=self._on_pull_request,
         )
         accepted = await self._register_session(session)
         return accepted
@@ -2470,6 +2545,7 @@ class PeerTransportManager:
                 on_health_changed=self._on_session_health_changed,
                 peer_features=peer_features,
                 privacy_paused=self._privacy_paused,
+                on_pull_request=self._on_pull_request,
             )
             accepted = await self._register_session(session)
             if accepted:

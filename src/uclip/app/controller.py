@@ -231,6 +231,7 @@ class ApplicationController:
             local_platform_family=caps.platform_family,
             privacy_paused=self._network_privacy_paused,
             pairing_allowed=lambda: not self._is_admin_locked() and not self._rotating_identity,
+            on_pull_request=self._handle_pull_request,
         )
         self.history_store = HistoryStore(
             history_dir=config.data_dir / "history",
@@ -828,6 +829,19 @@ class ApplicationController:
             extra={"stage": "receipt"},
         )
         self._notify_ui()
+
+    def _handle_pull_request(self, peer: PairedPeer) -> tuple[str, ClipboardEvent | None]:
+        if (
+            not self.config.sync_enabled
+            or self._network_privacy_paused()
+            or self._is_admin_locked()
+            or not peer.can_receive
+            or peer.is_trust_expired()
+            or self.trust_store.is_blocked(peer.device_id)
+            or self.transport.is_peer_paused(peer.device_id)
+        ):
+            return "rejected_policy", None
+        return self.sync_engine.get_pull_candidate_for_peer(peer.device_id)
 
     def _on_outgoing_event(self, event: ClipboardEvent) -> None:
         loop = self._loop
@@ -1505,6 +1519,7 @@ class ApplicationController:
             self.config.sync_enabled = sync_enabled
             self.transport.set_sync_paused(not sync_enabled)
             if not sync_enabled:
+                self.sync_engine.clear_pull_candidate()
                 if self._loop is not None and self._loop.is_running():
                     self._loop.call_soon_threadsafe(self.file_manager.cancel_all, "Synchronization paused")
             elif not was_sync_enabled:

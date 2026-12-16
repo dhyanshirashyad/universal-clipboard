@@ -19,6 +19,7 @@ let maximumClock: Int64 = 9_007_199_254_740_991
 let textMIME = "text/plain;charset=utf-8"
 let textProfile = "clipboard_text_v1"
 let textOnlyProfile = "clipboard_text_only_v1"
+let pullProfile = "clipboard_pull_v1"
 
 func require(_ condition: Bool, _ code: String) throws {
     guard condition else { throw WireFailure(code) }

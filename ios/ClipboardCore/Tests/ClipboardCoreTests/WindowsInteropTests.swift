@@ -70,9 +70,31 @@ final class WindowsInteropTests: XCTestCase {
         let reconnected = try await client.connect(proof.peer, clock: link.clock)
         defer { reconnected.close() }
         try await fixture.waitForConnections(1)
+        XCTAssertTrue(reconnected.supportsPull)
+        reconnected.close()
+
+        // Cold-connect on-demand pull: copy on Windows while iOS is disconnected, then connect and pull.
+        try await fixture.waitForConnections(0)
+        XCTAssertEqual(try fixture.request("copy"), "copied")
+        let coldPull = try await client.connect(proof.peer, clock: reconnected.clock)
+        defer { coldPull.close() }
+        try await fixture.waitForConnections(1)
+        let pullID = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        try await coldPull.requestPull(id: pullID)
+        guard case .pullResponse(let pullResponse) = try await coldPull.receive() else {
+            return XCTFail("Expected clipboard_pull_response")
+        }
+        XCTAssertEqual(pullResponse.requestID, pullID)
+        XCTAssertEqual(pullResponse.status, .available)
+        guard case .text(let pulledText) = try await coldPull.receive() else {
+            return XCTFail("Expected pulled clipboard_event")
+        }
+        XCTAssertEqual(utf8(pulledText.text), utf8(expected))
+        try await coldPull.acknowledge(pulledText, outcome: .applied)
+
         XCTAssertEqual(try fixture.request("revoke"), "revoked")
         do {
-            _ = try await reconnected.receive()
+            _ = try await coldPull.receive()
             XCTFail("Revocation must disconnect the old session")
         } catch {}
         do {

@@ -135,6 +135,8 @@ private struct CompanionView: View {
                     .accessibilityHidden(!model.canSend)
                     .opacity(model.canSend ? 1 : 0.45)
             }
+            Button("Fetch Latest from Windows") { model.pullLatest() }
+                .disabled(!model.canPull)
             Button("Apply Received Text") { model.apply() }
                 .disabled(!model.canApply)
             if model.pendingText != nil {

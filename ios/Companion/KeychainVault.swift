@@ -12,7 +12,7 @@ struct CompanionCredentials: Codable {
 enum KeychainVault {
     private static let key: [String: Any] = [
         kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: (Bundle.main.bundleIdentifier ?? "org.uclip.companion") + ".credentials",
+        kSecAttrService as String: "org.uclip.companion.credentials",
         kSecAttrAccount as String: "v1",
         kSecAttrSynchronizable as String: false,
     ]

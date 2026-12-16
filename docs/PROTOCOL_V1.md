@@ -57,6 +57,10 @@ created_at_ms,event_id,lamport_clock,msg_counter,msg_type,origin_device_id,origi
 
 `clipboard_receipt` refers to the original event ID and contains `responder_device_id`, `outcome`, `applied_to_os`, `responder_lamport_clock` and optional `reason`. Outcomes include `applied_to_os`, `held_in_inbox`, `already_processed`, `rejected_policy`, `rejected_expired` and `write_failed`. A held receipt confirms delivery to local memory. A clipboard write is a separate outcome. Standard `ping` and `pong` JSON frames inside TLS echo `ts`. Close on EOF, authentication failure or prolonged heartbeat timeout.
 
+### On-demand retrieval (`clipboard_pull_v1`)
+
+Peers that advertise `clipboard_pull_v1` in `sync_ready` support authenticated on-demand retrieval for cold-connected mobile clients. The initiator sends an encrypted `clipboard_pull_request` (`event_id` = 32-hex `request_id`, `requester_device_id`, `lamport_clock`). Windows checks peer authorization, trust expiry, `can_receive`, pause/lock/private-mode state, and its in-memory single-item Windows-origin plain-text slot (capped at 120 seconds, never backed by clipboard history or remote events). Windows replies with an encrypted `clipboard_pull_response` (`request_id`, `responder_device_id`, `status` in `available | empty | expired | rejected_policy`, `lamport_clock`) and, when `available`, immediately sends the matching `clipboard_event` for standard validation and `clipboard_receipt` acknowledgement.
+
 Use both the session counter and a bounded recent `(origin, event_id)` set. The text profile accepts a creation time up to 120 seconds in the future, with a maximum age of the smaller of TTL and 120 seconds. Android additionally limits pending text to 60 seconds, one item per peer. Windows retains its local-copy guard and conflict policy, and Android requires explicit apply. No participant forwards a received event or queues clipboard text for offline delivery. The Windows native write provenance and Android's clipboard marker suppress echo on their respective adapters.
 
 ## Existing Windows extensions

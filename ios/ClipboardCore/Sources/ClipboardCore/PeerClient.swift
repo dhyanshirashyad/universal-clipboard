@@ -94,8 +94,9 @@ public struct PeerClient {
             try await link.write(cipher.seal("sync_ready", eventID: cipher.sessionID, clock: aligned, sequence: 0,
                                             issued: nowMillis(), ttl: 60,
                                             payload: ["ready": true, "device_id": identity.id, "lamport_clock": aligned,
-                                                      "features": [textProfile, textOnlyProfile]]), maximum: handshakeLimit)
-            return ConnectedPeer(channel: link, cipher: cipher, name: name, clock: aligned)
+                                                      "features": [textProfile, textOnlyProfile, pullProfile]]), maximum: handshakeLimit)
+            return ConnectedPeer(channel: link, cipher: cipher, name: name, clock: aligned,
+                                 supportsPull: features.contains(pullProfile))
         } catch {
             link.close()
             throw error

@@ -59,9 +59,32 @@ public struct IncomingText {
     }
 }
 
+public enum PullStatus: String {
+    case available = "available"
+    case empty = "empty"
+    case expired = "expired"
+    case rejected = "rejected_policy"
+}
+
+public struct PullResponse {
+    public let requestID: String
+    public let status: PullStatus
+
+    init(header: Header, payload: WireObject) throws {
+        guard try payload.string("request_id") == header.eventID,
+              try payload.string("responder_device_id") == header.origin,
+              let status = try PullStatus(rawValue: payload.string("status")) else {
+            throw WireFailure("invalid_pull_response")
+        }
+        requestID = header.eventID
+        self.status = status
+    }
+}
+
 public enum PeerMessage {
     case text(IncomingText)
     case receipt(TextReceipt)
+    case pullResponse(PullResponse)
 }
 
 @MainActor
@@ -71,12 +94,14 @@ public final class ConnectedPeer {
     private let name: String
     private var reading = false
     public private(set) var clock: Int64
+    public let supportsPull: Bool
 
-    init(channel: TLSChannel, cipher: SessionCipher, name: String, clock: Int64) {
+    init(channel: TLSChannel, cipher: SessionCipher, name: String, clock: Int64, supportsPull: Bool = false) {
         self.channel = channel
         self.cipher = cipher
         self.name = name
         self.clock = clock
+        self.supportsPull = supportsPull
     }
 
     public func close() { channel.close() }
@@ -108,6 +133,19 @@ public final class ConnectedPeer {
         try await channel.write(frame, maximum: frameLimit)
     }
 
+    public func requestPull(id: String) async throws {
+        try require(supportsPull, "pull_unsupported")
+        try require(isHex(id, count: 32) && clock < maximumClock, "invalid_pull_request")
+        let payload: WireObject = [
+            "request_id": id,
+            "requester_device_id": cipher.local,
+            "lamport_clock": clock,
+        ]
+        let frame = try cipher.seal("clipboard_pull_request", eventID: id, clock: clock, sequence: 0,
+                                    issued: nowMillis(), ttl: 30, payload: payload)
+        try await channel.write(frame, maximum: handshakeLimit)
+    }
+
     public func receive() async throws -> PeerMessage {
         try require(!reading, "read_in_progress")
         reading = true
@@ -129,6 +167,11 @@ public final class ConnectedPeer {
                 let receipt = try TextReceipt(header: header, payload: payload)
                 clock = max(clock, header.clock)
                 return .receipt(receipt)
+            case "clipboard_pull_response":
+                let (header, payload) = try cipher.open(frame, type: "clipboard_pull_response")
+                let response = try PullResponse(header: header, payload: payload)
+                clock = max(clock, header.clock)
+                return .pullResponse(response)
             default:
                 throw WireFailure("invalid_frame_type")
             }

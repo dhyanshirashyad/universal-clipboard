@@ -1,3 +1,43 @@
+# V0.11C/D · Native iOS investigation, on-demand pull, and controls
+
+Branch `v0.11-ios-feasibility`.
+
+## Native iOS interoperability findings
+
+- **Always-on background sync (Level 3–5): Unsupported today.** Public iOS/iPadOS 18+ APIs do not allow a suspended third-party companion to monitor `UIPasteboard.general` in the background or wake on LAN clipboard events.
+- **Apple DMA interoperability (`FB22329535`):** Microsoft filed EU Digital Markets Act request `FB22329535` (March 2026) for background cross-device clipboard sync with Windows. Apple agreed to build an architecture based on `AccessorySetupKit` and `AccessoryTransportExtension`, targeting late 2027 and scoped to the EU under the DMA. No public or independent-developer clipboard interoperability entitlement is available today.
+- **Achieved integration level:** **Level 2 (minimal-interaction Control Center & Shortcuts)** via `ClipboardControls` (`WidgetKit` `ControlWidget`s) and `UClipShortcuts` (`AppShortcutsProvider`), backed by **Level 1 (foreground companion)** for pairing, `UIPasteControl` send, and fallback apply.
+
+## Implemented in V0.11C/D
+
+- **Authenticated on-demand pull (`clipboard_pull_v1`):**
+  - Windows `SyncEngine` retains at most one fresh, eligible Windows-origin plain-text `ClipboardEvent` in memory (capped at 120s TTL; never backed by `HistoryStore`; cleared immediately on private mode, lock/sleep pause, sync pause, or remote clipboard apply).
+  - `PeerTransportManager` and `ActivePeerSession` negotiate `clipboard_pull_v1` in `sync_ready` and validate `clipboard_pull_request` / `clipboard_pull_response` (`available | empty | expired | rejected_policy`) against peer authorization, `can_receive`, trust expiry, revocation, and privacy pause before streaming the matching `clipboard_event`.
+  - `ClipboardCore` (`Wire.swift`, `PeerClient.swift`, `TextTransfer.swift`) implements `clipboard_pull_v1`, `requestPull(id:)`, and `PullResponse`.
+- **Control Center & Shortcuts (`ios/Companion`):**
+  - `ClipboardControls` WidgetKit extension (`ios/Companion/Controls/ClipboardControls.swift`) adds **Send Clipboard** and **Receive Clipboard** `ControlWidget`s sharing Keychain credentials (`org.uclip.companion.credentials` + `keychain-access-groups` entitlements) with the main app via `ControlActionRunner.swift`.
+  - `ShortcutsIntents.swift` registers `SendTextToWindowsIntent` (accepting optional `text` from Shortcuts' privileged **Get Clipboard** action) and `ReceiveTextFromWindowsIntent` (writing local-only expiring pasteboard and returning the text for **Copy to Clipboard**).
+  - `CompanionModel.swift` / `CompanionApp.swift` also expose **Fetch Latest from Windows** in the foreground UI when connected to a `clipboard_pull_v1` peer.
+
+## Physical validation & installation (V0.11E)
+
+Because the owner currently has a Windows laptop and an iPhone (no Mac), physical validation requires either temporary access to a Mac with Xcode 26+ or an owner-authorized Apple Developer Program membership (TestFlight via signed CI):
+
+1. Open `ios/Companion/UniversalClipboard.xcodeproj` in Xcode on a Mac.
+2. Select the owner's Personal Team (or paid team) with Automatic Signing on **both** `UniversalClipboard` and `ClipboardControls` targets, and set `UCLIP_BUNDLE_ID` (e.g., `com.<owner>.uclip`) if `org.uclip.companion` conflicts; `ClipboardControls` derives `$(UCLIP_BUNDLE_ID).controls` and both share `$(AppIdentifierPrefix)org.uclip.companion.shared` Keychain access group.
+3. Enable **Developer Mode** on the iPhone, trust the developer certificate, and run `UniversalClipboard` (Personal Team profiles expire after 7 days).
+4. Pair with Windows (`Add Device → Show Android QR → Copy Pairing URI`), grant Local Network permission, then add **Send Clipboard** and **Receive Clipboard** in Control Center (and test Shortcuts **Get Clipboard → Send Clipboard to Windows** / **Receive Clipboard from Windows** if iOS blocks background extension pasteboard reads).
+
+## Apple interoperability request draft (not submitted)
+
+> **Capability Request: User-Authorized Cross-Device Clipboard Interoperability (iOS ↔ Windows)**
+> - **Intended UX:** After a one-time user-authorized pairing between an iPhone/iPad and a user's Windows PC on the same private LAN, ordinary system Copy/Paste works without foregrounding a companion app.
+> - **Existing API Limitations:** Suspended third-party apps cannot observe `UIPasteboard.general` changes or wake on local-network clipboard updates, and background extensions have no guaranteed general pasteboard read/write access.
+> - **Requested Capability:** A narrow, user-authorized entitlement/API (aligned with the `AccessorySetupKit` / `AccessoryTransportExtension` model) granting explicit, revocable clipboard change notifications and bounded read/write delivery for paired local-network peers.
+> - **Security & Privacy Guarantees:** Mutual Ed25519 certificate-pinned TLS 1.3 pairing with 6-digit SAS verification, ChaCha20-Poly1305 E2EE, explicit per-device revocation, sensitive-content/private-mode suppression, short TTL expiry, no cloud relay or history exposure, and local-only pasteboard writes.
+
+---
+
 # V0.11B · Native iOS and iPadOS companion
 
 Branch `v0.11-ios-feasibility`. V0.11A checkpoint `2fef2faa7b4b49f9357a4a7b0fb014f0c79058b7`. Initial companion implementation `2183d9d7c2224d6ec5e68c882c3c268948cfdfb3`. TLS compatibility revision `87bb8aff303cc00e6bcf0e976a267d81c8a7e3ee`. Receipt compatibility revision `e12970134c69ec153faecae5ce22fb92873504e1`.

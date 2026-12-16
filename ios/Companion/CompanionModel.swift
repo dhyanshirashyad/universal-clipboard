@@ -70,6 +70,7 @@ final class CompanionModel {
     var paused: Bool { credentials?.paused ?? false }
     var connected: Bool { session != nil }
     var canSend: Bool { active && !paused && connected && sentID == nil && pasteID == nil }
+    var canPull: Bool { active && !paused && connected && (session?.supportsPull == true) }
     var canApply: Bool {
         guard let deadline = pendingDeadline else { return false }
         return active && !paused && connected && pendingText?.fresh == true && ContinuousClock.now < deadline
@@ -309,6 +310,20 @@ final class CompanionModel {
         }
     }
 
+    func pullLatest() {
+        guard canPull, let link = session else { return }
+        let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let ticket = revision
+        feedback = "Checking Windows clipboard…"
+        Task { [weak self] in
+            do {
+                try await link.requestPull(id: id)
+            } catch {
+                self?.connectionFailed(error, ticket: ticket)
+            }
+        }
+    }
+
     func apply() {
         guard canApply, let text = pendingText, let link = session, text.peerID == selectedID else { return }
         expiryTask?.cancel()
@@ -397,6 +412,17 @@ final class CompanionModel {
             case .rejected: feedback = "Windows rejected the text under its clipboard settings."
             case .expired: feedback = "The text expired before Windows accepted it."
             case .writeFailed: feedback = "Windows could not write its clipboard."
+            }
+        case .pullResponse(let response):
+            switch response.status {
+            case .available:
+                feedback = "Receiving latest Windows text…"
+            case .empty:
+                feedback = "No fresh Windows text is available."
+            case .expired:
+                feedback = "The latest Windows clipboard text has expired."
+            case .rejected:
+                feedback = "Windows policy or privacy mode blocked retrieval."
             }
         }
     }

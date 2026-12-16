@@ -99,6 +99,8 @@ class SyncEngine:
         self._baseline_seq: int | None = None
         self._baseline_sha256: str | None = None
         self._baseline_set_monotonic: float = 0.0
+        self._latest_pull_candidate: ClipboardEvent | None = None
+        self._pull_max_ttl_seconds: int = 120
         self.last_outgoing_source_app: str = ""
 
         self._inbox: deque[InboxItem] = deque(maxlen=config.inbox_max_items)
@@ -184,6 +186,7 @@ class SyncEngine:
             self._private_mode_active = bool(active)
             if active:
                 self._pending_sensitive.clear()
+                self._latest_pull_candidate = None
         if changed:
             self.establish_clipboard_baseline()
             self._emit_privacy_event(
@@ -209,6 +212,7 @@ class SyncEngine:
             self._locked_privacy_suspend = bool(suspended)
             if suspended:
                 self._pending_sensitive.clear()
+                self._latest_pull_candidate = None
         if was and not suspended:
             self.establish_clipboard_baseline()
         self._notify_state_change()
@@ -341,6 +345,8 @@ class SyncEngine:
             if system_suspended is not None:
                 self._system_suspended = system_suspended
             now_paused = self._screen_locked_paused or self._system_suspended
+            if now_paused:
+                self._latest_pull_candidate = None
             if was_paused and not now_paused:
                 should_baseline = True
         if should_baseline:
@@ -443,6 +449,7 @@ class SyncEngine:
                 self._baseline_seq = seq
                 self._baseline_sha256 = content_sha256
                 self._baseline_set_monotonic = time.monotonic()
+                self._latest_pull_candidate = None
         if is_priv:
             if (
                 self.config.private_copy_record_history
@@ -476,6 +483,7 @@ class SyncEngine:
                 self._baseline_seq = seq
                 self._baseline_sha256 = content_sha256
                 self._baseline_set_monotonic = time.monotonic()
+                self._latest_pull_candidate = None
             # Record in history only if history policy allows (history evaluates its own app exclusions).
             if self._on_history_bundle is not None and self.config.history_enabled and not self.config.history_paused:
                 self._emit_history_bundle(
@@ -604,10 +612,14 @@ class SyncEngine:
         if offline_now and not bypass_offline_gate:
             with self._lock:
                 self._lamport_clock += 1
+                clock = self._lamport_clock
                 self._baseline_seq = seq
                 self._baseline_sha256 = content_sha256
                 self._baseline_set_monotonic = time.monotonic()
+                self._latest_pull_candidate = None
                 self.stats.suppressed_policy += 1
+                candidate = self._build_pull_candidate_locked(bundle, clock)
+                self._latest_pull_candidate = candidate
             self.logger.debug(
                 "Stage 4 Offline: ignored copy while disconnected (seq=%d); recorded baseline %s",
                 seq,
@@ -623,6 +635,7 @@ class SyncEngine:
                 self._baseline_seq = seq
                 self._baseline_sha256 = content_sha256
                 self._baseline_set_monotonic = time.monotonic()
+                self._latest_pull_candidate = None
             else:
                 self._baseline_seq = None
                 self._baseline_sha256 = None
@@ -652,6 +665,12 @@ class SyncEngine:
             representations=bundle.representations,
             ttl_seconds=self.config.default_ttl_seconds,
         )
+        from uclip.network.capabilities import fits_text_profile
+
+        with self._lock:
+            self._latest_pull_candidate = (
+                event if fits_text_profile(event, self.config.max_frame_bytes) else None
+            )
         self.logger.info(
             "Stage 1-4 Capture: event=%s L=%d seq=%d %s",
             event.event_id[:8],
@@ -1079,6 +1098,9 @@ class SyncEngine:
         representations: tuple[ClipboardRepresentation, ...],
         content_sha256: str,
     ) -> tuple[bool, str]:
+        with self._lock:
+            # Never re-serve remote clipboard content through on-demand pull.
+            self._latest_pull_candidate = None
         self.loop_guard.begin_own_write(content_sha256)
         seq_after: int | None = None
         success = False
@@ -1091,6 +1113,48 @@ class SyncEngine:
         finally:
             self.loop_guard.finish_own_write(seq_after, content_sha256, success=success)
         return success, detail
+
+    def clear_pull_candidate(self) -> None:
+        with self._lock:
+            self._latest_pull_candidate = None
+
+    def _build_pull_candidate_locked(self, bundle, clock: int) -> ClipboardEvent | None:
+        from uclip.network.capabilities import fits_text_profile
+
+        self._origin_seq += 1
+        candidate = ClipboardEvent.create_bundle(
+            origin_device_id=self.device_id,
+            origin_device_name=self.device_name,
+            lamport_clock=clock,
+            origin_seq=self._origin_seq,
+            representations=bundle.representations,
+            ttl_seconds=min(self.config.default_ttl_seconds, self._pull_max_ttl_seconds),
+        )
+        return candidate if fits_text_profile(candidate, self.config.max_frame_bytes) else None
+
+    def get_pull_candidate_for_peer(self, peer_device_id: str) -> tuple[str, ClipboardEvent | None]:
+        """Return (status, event) for an authenticated mobile on-demand pull."""
+        with self._lock:
+            if (
+                self._private_mode_active
+                or self._locked_privacy_suspend
+                or self._screen_locked_paused
+                or self._system_suspended
+            ):
+                self._latest_pull_candidate = None
+                return "rejected_policy", None
+            candidate = self._latest_pull_candidate
+            if candidate is None:
+                return "empty", None
+            if candidate.origin_device_id != self.device_id:
+                self._latest_pull_candidate = None
+                return "empty", None
+            now_ms = int(time.time() * 1000)
+            lifetime_ms = min(candidate.ttl_seconds, self._pull_max_ttl_seconds) * 1000
+            if candidate.created_at_ms > now_ms + 120_000 or (now_ms - candidate.created_at_ms) > lifetime_ms:
+                self._latest_pull_candidate = None
+                return "expired", None
+            return "available", candidate
 
     def _handle_local_file_drop(
         self,

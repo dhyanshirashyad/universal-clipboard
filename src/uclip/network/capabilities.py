@@ -4,6 +4,7 @@ from uclip.sync.models import TEXT_CONTENT_TYPE, ClipboardEvent
 
 TEXT_PROFILE = "clipboard_text_v1"
 TEXT_ONLY = "clipboard_text_only_v1"
+PULL_PROFILE = "clipboard_pull_v1"
 TEXT_PROFILE_MAX_BYTES = 96 * 1024
 
 

@@ -21,6 +21,21 @@ Consistent with **Section 13** and **Part VIII–IX** of the foundational resear
 | **v0.8.0** | **Comprehensive Performance Engineering** | Feature-negotiated zero-base64 binary AEAD transport (`bin_aead_v1`, `667.92 MB/s` crypto/framing), `ft_batch` small-file batching (`ft_batch_v1`), `256 KiB` streaming chunks + `4 MiB` flow window (`89.03 MB/s` 64 MiB E2E / `0.91 MB` WS delta), `80×` PNG sync speedup (`21.36 ms`), `6.5×` faster mid-stream preemption (`19.27 ms`), `HistoryStore` `SCHEMA_VERSION = 2` covering index + invalidated `stats()` cache, cached `StagingManager.ready_usage_bytes()`, shallow peer-store copy, lazy CLI imports, hidden-tray timer pause, `SettingsView` diffing, 20-node mesh validation, and [PERFORMANCE_ENGINEERING.md](PERFORMANCE_ENGINEERING.md). |
 | **v0.9** | **Advanced Privacy & Security** | Private copying, source-app policies, expiring trust, content permissions, Windows Hello and passcode, encrypted backups and activity, and build checksums. See [V0.9 verification](PRIVACY_AND_SECURITY_V090.md). Installer, Authenticode, and trusted updates remain tracked under Professional Distribution. |
 | **v0.9.1** | **Audit Remediation and Stabilization** | Privacy recovery, locked previews, backup integrity, history recovery and bounded capture. See [stabilization evidence](STABILIZATION_V091.md). |
+| **v0.10** | **Android & Cross-Platform Foundation** | Native Android companion, bidirectional encrypted plain-text sync, certificate-pinned pairing, share-sheet integration, `clipboard_text_v1` / `clipboard_text_only_v1`. |
+| **v0.11A/B** | **iOS Feasibility & Native Companion** | Native SwiftUI iOS/iPadOS companion, `ClipboardCore` Swift package, Bonjour discovery, Keychain trust storage, Control Center / Shortcuts capability probes. |
+| **v0.11C/D** | **Native iOS Investigation & Functional Integration** | Apple interoperability research (`FB22329535` / DMA), `clipboard_pull_v1` authenticated on-demand retrieval, WidgetKit `ControlWidget`s + `AppShortcutsProvider` fallback, shared Keychain access group. |
+| **v0.11E** | **Physical iPhone Validation** | Signed device testing for foreground sync, Control Center controls, Shortcuts fallback, Local Network & pasteboard consent, and 7-day Personal Team / TestFlight workflow. |
+| **v0.12** | **Native macOS Background Agent** | `NSPasteboard`, `SMAppService` login item/background agent, deferred rendering, ordinary copy-and-paste Windows–macOS sync. |
+| **v0.12.1** | **Apple Universal Clipboard Bridge Experiment** | Experimental `Windows ↔ macOS agent ↔ Apple Universal Clipboard ↔ iPhone/iPad` bridge with loop/provenance/policy guards. |
+| **v0.13** | **Native Linux X11/Wayland Integration** | Separate X11 and Wayland (`ext-data-control-v1`, GNOME/KDE/Sway/Hyprland) native clipboard backends. |
+| **v0.14** | **ChromeOS Integration** | Official Chrome extension (`clipboardRead`/`clipboardWrite`, offscreen documents, service worker, WebSocket) with honest system-scope verification. |
+| **v0.15** | **Host-Independent Universal Interoperability** | Peer-symmetric discovery, capability negotiation, and host-independent synchronization across desktop and mobile nodes. |
+| **v0.16** | **Advanced Android Native Integration** | Foreground services, Companion Device Manager, optional keyboard integration, Quick Settings controls, and manufacturer/OS APIs. |
+| **v0.17** | **Optional Trusted Relay & Remote Connectivity** | Opt-in E2EE relay for off-LAN / NAT-traversed synchronization without mandatory cloud accounts for local sync. |
+| **v0.18** | **Cross-Platform Rich Text, Images & Files** | Extending rich formats, images, and file streaming beyond Windows-to-Windows to macOS, Linux, and mobile where supported. |
+| **v0.19** | **Reliability, Battery & Performance Engineering** | Cross-platform power/battery profiling, reconnect tuning, and zero-copy transport optimization. |
+| **v0.20** | **Open Protocol, Security Audit & Reproducible Builds** | Formalized protocol spec, independent security audit, and reproducible release builds. |
+| **v1.0** | **Stable Cross-Platform Release** | Production-ready cross-platform Universal Clipboard release. |
 
 ### Future milestone ownership
 
