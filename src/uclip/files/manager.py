@@ -1260,6 +1260,14 @@ class FileTransferManager:
                     count += 1
         return count
 
+    def cancel_outgoing(self, reason: str = "Send disabled") -> int:
+        """Cancel all active outgoing file transfers immediately."""
+        count = 0
+        for tid, st in list(self._outgoing.items()):
+            if not st.progress.is_terminal and self.cancel_transfer(tid, reason=reason):
+                count += 1
+        return count
+
     def cancel_all(self, reason: str = "Transfers paused") -> int:
         """Cancel all active transfers (used on Pause Sync, Sleep Suspend, or Shutdown)."""
         count = 0

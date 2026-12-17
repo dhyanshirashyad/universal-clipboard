@@ -545,7 +545,6 @@ internal class CompanionState(private val context: Context) {
 
     private fun handleIncomingEvent(id: String, attempt: Attempt, decoded: Decoded, text: String): String {
         val header = decoded.header
-        grantTimeouts.remove(id to header.eventId)?.let { main.removeCallbacks(it.runnable) }
         val sessionActive = sessions[id] === attempt
         val disp = pullCoordinator.onIncomingEvent(
             peerId = id,
@@ -557,6 +556,9 @@ internal class CompanionState(private val context: Context) {
             canReceive = canNetwork() && saved?.receive == true,
             autoReceiveEnabled = isAutoReceiveEnabled(),
         )
+        if (disp.matchedPull || disp.staleGrantCallback != null) {
+            grantTimeouts.remove(id to header.eventId)?.let { main.removeCallbacks(it.runnable) }
+        }
         disp.staleGrantCallback?.invoke("Pull response expired or session changed")
         val outcome = accept(id, header, text, disp)
         if (disp.matchedPull) {

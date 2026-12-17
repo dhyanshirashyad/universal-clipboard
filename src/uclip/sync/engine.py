@@ -381,6 +381,7 @@ class SyncEngine:
         if bundle.status == ClipboardReadStatus.SENSITIVE_EXCLUDED:
             with self._lock:
                 self.stats.suppressed_sensitive_os += 1
+                self._last_local_copy_monotonic = time.monotonic()
             self.logger.info(
                 "Stage 2 Retrieve: skipped OS-marked sensitive clipboard (%s)",
                 bundle.detail,
@@ -1192,6 +1193,7 @@ class SyncEngine:
         if fsel.status == ClipboardReadStatus.SENSITIVE_EXCLUDED:
             with self._lock:
                 self.stats.suppressed_sensitive_os += 1
+                self._last_local_copy_monotonic = time.monotonic()
             return None
         if not fsel.ok or not fsel.paths:
             return None
@@ -1208,6 +1210,10 @@ class SyncEngine:
             with self._lock:
                 self.stats.suppressed_duplicates += 1
             return None
+
+        # Always record the fresh local-copy timestamp for file selections even if outbound sharing is off (E05).
+        with self._lock:
+            self._last_local_copy_monotonic = time.monotonic()
 
         if not self.config.sync_enabled or not self.config.send_enabled or not self.config.file_sync_enabled:
             with self._lock:

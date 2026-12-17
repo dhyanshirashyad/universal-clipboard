@@ -336,10 +336,16 @@ class ActivePeerSession:
             asyncio.create_task(self._write_loop(), name=f"uclip-tx-{self.peer.short_id}"),
         ]
 
-    def enqueue_event(self, event: ClipboardEvent, *, prepared: _PreparedWireEvent | None = None) -> bool:
+    def enqueue_event(
+        self,
+        event: ClipboardEvent,
+        *,
+        prepared: _PreparedWireEvent | None = None,
+        source_app: str = "",
+    ) -> bool:
         if self._closed or self.peer.suspended or not self.peer.allow_send:
             return False
-        self._outbound_queue.append((time.monotonic(), event, prepared))
+        self._outbound_queue.append((time.monotonic(), event, prepared, source_app))
         self._evaluate_health()
         self._tx_wakeup.set()
         return True
@@ -394,6 +400,19 @@ class ActivePeerSession:
             except asyncio.QueueEmpty:
                 break
         self._file_ctrl_queue.clear()
+        return dropped
+
+    def purge_history_queue(self) -> int:
+        """Discard queued unsent history sync frames."""
+        kept: deque[tuple[str, str, dict[str, Any]]] = deque()
+        dropped = 0
+        while self._file_ctrl_queue:
+            entry = self._file_ctrl_queue.popleft()
+            if entry[0].startswith("hist_"):
+                dropped += 1
+            else:
+                kept.append(entry)
+        self._file_ctrl_queue.extend(kept)
         return dropped
 
     async def close(self, reason: str = "closed") -> None:
@@ -576,10 +595,20 @@ class ActivePeerSession:
         if msg_type != "ft_cancel" and (self.peer.suspended or self._privacy_paused()):
             return
         if msg_type.startswith("hist_") and (
-            not self.peer.allow_send or not _history_allowed(self.peer, msg_type, payload, sending=True)
+            not self.config.sync_enabled
+            or not self.config.send_enabled
+            or not self.config.history_enabled
+            or not self.config.history_sync_enabled
+            or not self.peer.allow_send
+            or not _history_allowed(self.peer, msg_type, payload, sending=True)
         ):
             return
-        if msg_type in ("ft_offer", "ft_chunk", "ft_batch", "ft_complete") and not self.peer.allow_send:
+        if msg_type in ("ft_offer", "ft_chunk", "ft_batch", "ft_complete") and (
+            not self.config.sync_enabled
+            or not self.config.send_enabled
+            or not self.config.file_sync_enabled
+            or not self.peer.allow_send
+        ):
             return
         if self._supports_binary and msg_type in ("ft_chunk", "ft_batch"):
             raw_blob = payload.get("chunk_bytes")
@@ -623,19 +652,18 @@ class ActivePeerSession:
                     queued = self._outbound_queue.popleft()
                     if queued is None:
                         break
-                    enqueued_mono, item, prepared = queued
+                    enqueued_mono, item, prepared, source_app = queued
                     queue_age = time.monotonic() - enqueued_mono
                     max_age = self.config.max_outbound_queue_age_seconds
-                    if (
-                        queue_age > max_age
-                        or self._closed
-                        or not self.config.sync_enabled
-                        or not self.config.send_enabled
-                        or self.peer.suspended
-                        or self.peer.is_trust_expired()
-                        or not self.peer.allow_send
-                        or self._privacy_paused()
-                    ):
+                    from uclip.sync.policy import authorize_peer_outbound
+
+                    auth = authorize_peer_outbound(
+                        self.peer,
+                        config=self.config,
+                        privacy_paused=self._privacy_paused(),
+                        source_app=source_app,
+                    )
+                    if queue_age > max_age or self._closed or not auth.allowed:
                         self.logger.debug(
                             "Dropped stale/ineligible outbound event=%s (age=%.2fs) for %s",
                             item.event_id[:8],
@@ -1142,7 +1170,18 @@ class ActivePeerSession:
             },
         )
         await self._send_raw({"type": "clipboard_pull_response", "envelope": resp_env.to_dict()})
-        if status == "available" and event is not None:
+        if (
+            status == "available"
+            and event is not None
+            and not self._closed
+            and self.config.sync_enabled
+            and self.config.send_enabled
+            and not self._privacy_paused()
+            and not self.peer.suspended
+            and not self.peer.is_trust_expired()
+            and self.peer.allow_send
+            and self.peer.allow_text
+        ):
             await self._send_clipboard_event(event)
 
     async def _handle_encrypted_file_frame(self, msg_type: str, msg: dict[str, Any]) -> None:
@@ -1396,7 +1435,13 @@ class PeerTransportManager:
         peer = self._trust_store.get(peer_device_id)
         if peer is None or peer.is_trust_expired():
             return False
-        if msg_type != "ft_cancel" and (self._privacy_paused() or peer.suspended):
+        if msg_type != "ft_cancel" and (
+            self._privacy_paused()
+            or peer.suspended
+            or not self._config.sync_enabled
+        ):
+            return False
+        if msg_type in ("ft_offer", "ft_chunk", "ft_batch", "ft_complete") and not self._config.send_enabled:
             return False
         if msg_type == "ft_offer":
             manifest = payload.get("manifest")
@@ -1661,7 +1706,7 @@ class PeerTransportManager:
         sent_count = 0
         legacy_count = 0
         for session, deliver_event in targets:
-            if session.enqueue_event(deliver_event, prepared=None if session.text_only else prepared):
+            if session.enqueue_event(deliver_event, prepared=None if session.text_only else prepared, source_app=source_app):
                 sent_count += 1
                 legacy_count += not session.text_only
         if legacy_count > 1:
@@ -1689,7 +1734,7 @@ class PeerTransportManager:
         now_ms = int(time.time() * 1000)
         msg_id = str(payload.get("item_id") or (payload.get("item") or {}).get("item_id") or uuid.uuid4().hex[:12])
         for device_id, session in list(self._sessions.items()):
-            if session._closed or session.text_only or FILES_PROFILE not in session.peer_features or device_id in self._paused_peers:
+            if session._closed or session.text_only or device_id in self._paused_peers:
                 continue
             peer = self._trust_store.get(device_id)
             if (
@@ -1702,10 +1747,12 @@ class PeerTransportManager:
                 sent += 1
         return sent
 
-    def purge_all_outbound_queues(self) -> None:
-        """Immediately drop all queued unsent clipboard events across active sessions."""
+    def purge_all_history_queues(self) -> int:
+        """Immediately drop all queued unsent history sync frames across active sessions."""
+        total = 0
         for session in list(self._sessions.values()):
-            session.purge_outbound_queue()
+            total += session.purge_history_queue()
+        return total
 
     def refresh_live_peer(self, device_id: str) -> None:
         """Apply updated trust-store permissions/suspension immediately onto an active session."""

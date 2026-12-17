@@ -710,7 +710,22 @@ class WebSocketBridgeServer:
                     },
                 )
                 await _write_ws_text(writer, json.dumps({"type": "clipboard_pull_response", "envelope": resp_env.to_dict()}))
-                if status == "available" and event is not None:
+                post_peer = self._trust_store.get(peer_id)
+                if (
+                    status == "available"
+                    and event is not None
+                    and post_peer is not None
+                    and not self._trust_store.is_blocked(peer_id)
+                    and not post_peer.suspended
+                    and not post_peer.is_trust_expired()
+                    and post_peer.allow_send
+                    and post_peer.allow_text
+                    and not self._is_peer_paused(peer_id)
+                    and not self._sync_paused
+                    and self._config.sync_enabled
+                    and self._config.send_enabled
+                    and not self._privacy_paused()
+                ):
                     ev_env = cipher.encrypt_json(
                         msg_type="clipboard_event",
                         event_id=event.event_id,

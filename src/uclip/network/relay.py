@@ -70,8 +70,7 @@ def create_relay_client_ssl_context(
     cadata: str | None = None,
 ) -> ssl.SSLContext:
     """Create a TLS 1.3 client SSLContext with server certificate and hostname verification."""
-    if identity is not None:
-        return identity.create_tls_context(is_server=False)
+    _ = identity  # Optional client identity must never weaken relay server authentication (E06).
     ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=cafile, cadata=cadata)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     ctx.check_hostname = verify_hostname
@@ -352,24 +351,27 @@ class RelayServer:
                             self._active_tunnels = max(0, self._active_tunnels - 1)
                     await _write_ctrl(writer, {"type": "relay_error", "reason": "accept_timeout"})
                     return
-                await _write_ctrl(writer, {"type": "relay_paired", "session_id": session_id})
-                await _write_ctrl(resp_writer, {"type": "relay_paired", "session_id": session_id})
                 keep_open = True
-                async def _run_tunnel() -> None:
-                    await asyncio.gather(
-                        _pipe_streams(reader, resp_writer, self._on_relayed_bytes),
-                        _pipe_streams(resp_reader, writer, self._on_relayed_bytes),
-                        return_exceptions=True,
-                    )
-
-                tunnel_task = asyncio.create_task(_run_tunnel())
-                async with self._lock:
-                    self._tunnel_tasks.add(tunnel_task)
+                tunnel_task: asyncio.Task[None] | None = None
                 try:
+                    await _write_ctrl(writer, {"type": "relay_paired", "session_id": session_id})
+                    await _write_ctrl(resp_writer, {"type": "relay_paired", "session_id": session_id})
+
+                    async def _run_tunnel() -> None:
+                        await asyncio.gather(
+                            _pipe_streams(reader, resp_writer, self._on_relayed_bytes),
+                            _pipe_streams(resp_reader, writer, self._on_relayed_bytes),
+                            return_exceptions=True,
+                        )
+
+                    tunnel_task = asyncio.create_task(_run_tunnel())
+                    async with self._lock:
+                        self._tunnel_tasks.add(tunnel_task)
                     await tunnel_task
                 finally:
                     async with self._lock:
-                        self._tunnel_tasks.discard(tunnel_task)
+                        if tunnel_task is not None:
+                            self._tunnel_tasks.discard(tunnel_task)
                         self._active_tunnels = max(0, self._active_tunnels - 1)
                     for w in (writer, resp_writer):
                         try:

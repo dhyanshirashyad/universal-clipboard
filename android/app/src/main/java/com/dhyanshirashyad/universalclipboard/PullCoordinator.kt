@@ -97,11 +97,14 @@ internal class PullCoordinator(
         canReceive: Boolean,
         autoReceiveEnabled: Boolean,
     ): IncomingEventDisposition {
-        val grant = armedPulls.remove(peerId to eventId)
-        val matchedPull = grant != null &&
+        val existing = armedPulls[peerId to eventId]
+        val isMatchingGeneration = existing != null &&
+            sessionActive &&
             currentGeneration != null &&
-            currentGeneration == grant.generation &&
-            elapsedMs() < grant.expiresAtMs
+            currentGeneration == existing.generation
+        val isExpired = existing != null && elapsedMs() >= existing.expiresAtMs
+        val grant = if (isMatchingGeneration || isExpired) armedPulls.remove(peerId to eventId) else null
+        val matchedPull = grant != null && isMatchingGeneration && !isExpired
         val staleCb = if (grant != null && !matchedPull) grant.callback else null
 
         if (!sessionActive || !canReceive) {

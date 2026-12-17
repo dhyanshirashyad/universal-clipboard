@@ -77,12 +77,12 @@ class WindowsDpapiSecretStore(SecretStore):
 
     protection_level = "windows_dpapi_current_user"
 
-    def __init__(self, base_dir: Path, entropy: bytes = _DPAPI_ENTROPY) -> None:
+    def __init__(self, base_dir: Path, entropy: bytes | None = None) -> None:
         if sys.platform != "win32":
             raise SecretStoreError("WindowsDpapiSecretStore requires Windows")
         self._base_dir = Path(base_dir)
         self._base_dir.mkdir(parents=True, exist_ok=True)
-        self._entropy = entropy
+        self._entropy = entropy if entropy is not None else _DPAPI_ENTROPY
 
         self._crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
         self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)

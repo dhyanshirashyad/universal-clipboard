@@ -1618,6 +1618,8 @@ class ApplicationController:
             if not send_enabled:
                 self.sync_engine.clear_pull_candidate()
                 self.transport.purge_all_outbound_queues()
+                if self._loop is not None and self._loop.is_running():
+                    self._loop.call_soon_threadsafe(self.file_manager.cancel_outgoing, "Send disabled")
             elif not was_send_enabled and send_enabled:
                 self.sync_engine.establish_clipboard_baseline()
         if receive_enabled is not None:
@@ -1647,14 +1649,17 @@ class ApplicationController:
             self.config.sensitive_content_action = str(sensitive_content_action)
         if sync_excluded_apps is not None:
             self.config.sync_excluded_apps = tuple(a.strip() for a in sync_excluded_apps if a.strip())[:128]
+            self.transport.purge_all_outbound_queues()
         if sync_app_allowlist is not None:
             self.config.sync_app_allowlist = tuple(a.strip() for a in sync_app_allowlist if a.strip())[:128]
+            self.transport.purge_all_outbound_queues()
         if file_excluded_apps is not None:
             self.config.file_excluded_apps = tuple(a.strip() for a in file_excluded_apps if a.strip())[:128]
         if file_app_allowlist is not None:
             self.config.file_app_allowlist = tuple(a.strip() for a in file_app_allowlist if a.strip())[:128]
         if strict_attribution_mode is not None:
             self.config.strict_attribution_mode = strict_attribution_mode
+            self.transport.purge_all_outbound_queues()
         if private_mode_duration_minutes is not None and 0 <= private_mode_duration_minutes <= 1440:
             self.config.private_mode_duration_minutes = private_mode_duration_minutes
         if private_copy_record_history is not None:
@@ -1863,10 +1868,14 @@ class ApplicationController:
             return
         if history_enabled is not None:
             self.config.history_enabled = history_enabled
+            if not history_enabled:
+                self.transport.purge_all_history_queues()
         if history_paused is not None:
             self.config.history_paused = history_paused
         if history_sync_enabled is not None:
             self.config.history_sync_enabled = history_sync_enabled
+            if not history_sync_enabled:
+                self.transport.purge_all_history_queues()
         if history_max_entries is not None and 10 <= history_max_entries <= 100_000:
             self.config.history_max_entries = history_max_entries
         if history_max_storage_bytes is not None and history_max_storage_bytes >= 1_048_576:
