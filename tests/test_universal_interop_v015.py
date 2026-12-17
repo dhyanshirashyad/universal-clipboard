@@ -319,6 +319,40 @@ async def test_real_chromium_extension_e2e_pairing_and_clipboard_transfer(tmp_pa
             await asyncio.sleep(0.1)
         assert cb.read_text().text == "Real Chromium Extension -> Windows ✓"
 
+        # Verify offscreen document is active and Windows -> Real Chromium OS clipboard write works
+        has_offscreen = await cdp_eval("chrome.offscreen.hasDocument()")
+        assert has_offscreen is True
+
+        seq_win = cb.set_local_text("Windows -> Real Chromium Offscreen ✓")
+        app.sync_engine.handle_local_change(seq_win)
+        applied_text = None
+        for _ in range(30):
+            applied_text = await cdp_eval(
+                "navigator.clipboard.readText().catch(() => null)"
+            )
+            if applied_text == "Windows -> Real Chromium Offscreen ✓":
+                break
+            await asyncio.sleep(0.1)
+        assert applied_text == "Windows -> Real Chromium Offscreen ✓"
+
+        # Verify pause blocks outbound capture and resume restores sync
+        p1 = await cdp_eval("new Promise(r => chrome.runtime.sendMessage({type:'toggle_pause'}, r))")
+        assert p1["paused"] is True
+        await cdp_eval(
+            "chrome.runtime.sendMessage({type:'local_clipboard_changed', text:'Blocked While Paused'})"
+        )
+        await asyncio.sleep(0.3)
+        assert cb.read_text().text == "Windows -> Real Chromium Offscreen ✓"
+
+        p2 = await cdp_eval("new Promise(r => chrome.runtime.sendMessage({type:'toggle_pause'}, r))")
+        assert p2["paused"] is False
+        for _ in range(30):
+            ui = await cdp_eval("new Promise(r => chrome.runtime.sendMessage({type:'get_ui_state'}, r))")
+            if ui.get("status") == "Connected":
+                break
+            await asyncio.sleep(0.1)
+        assert ui["status"] == "Connected"
+
         writer.close()
     finally:
         proc.terminate()

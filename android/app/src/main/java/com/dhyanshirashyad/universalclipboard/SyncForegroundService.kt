@@ -43,7 +43,7 @@ internal class SyncForegroundService : Service() {
         }
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -51,7 +51,7 @@ internal class SyncForegroundService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        state.report("Background sync paused by Android dataSync time limit; tap to resume")
+        state.report("Background sync paused by Android service limit; tap to resume")
         state.setBackgroundServiceActive(false)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()

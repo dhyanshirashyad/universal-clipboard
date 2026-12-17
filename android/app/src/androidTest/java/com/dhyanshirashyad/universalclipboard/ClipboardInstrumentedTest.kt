@@ -84,6 +84,7 @@ class ClipboardInstrumentedTest {
             inputType = InputType.TYPE_CLASS_TEXT
         }
         assertEquals(true, UniversalClipboardImeService.isSensitiveInput(passwordInfo))
+        assertEquals(true, UniversalClipboardImeService.isSensitiveInput(null))
         assertEquals(false, UniversalClipboardImeService.isSensitiveInput(normalInfo))
     }
 

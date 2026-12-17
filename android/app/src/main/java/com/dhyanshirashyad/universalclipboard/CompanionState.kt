@@ -160,14 +160,15 @@ internal class CompanionState(private val context: Context) {
     }
 
     fun onDeviceUnlocked() {
-        if (!isAutoReceiveEnabled() || saved?.receive != true || saved?.paused != false) return
+        val current = saved ?: return
+        if (!isAutoReceiveEnabled() || !current.receive || current.paused) return
         val now = SystemClock.elapsedRealtime()
         for ((peerId, item) in pending.toMap()) {
-            if (now >= item.expires) {
+            if (current.peers.none { it.id == peerId } || now >= item.expires) {
                 pending.remove(peerId)
                 continue
             }
-            if (backgroundClipboard.writeInBackground(item.text) == BackgroundWriteOutcome.APPLIED) {
+            if (backgroundClipboard.writeInBackground(item.text, allowOverwriteWhenUnobservable = true) == BackgroundWriteOutcome.APPLIED) {
                 pending.remove(peerId)
                 val attempt = sessions[peerId]
                 val link = attempt?.link
@@ -519,7 +520,7 @@ internal class CompanionState(private val context: Context) {
         clock = maxOf(clock, header.clock)
 
         if (forceAutoApply || isAutoReceiveEnabled()) {
-            when (backgroundClipboard.writeInBackground(text)) {
+            when (backgroundClipboard.writeInBackground(text, allowOverwriteWhenUnobservable = true)) {
                 BackgroundWriteOutcome.APPLIED -> {
                     pending.remove(id)
                     report("Auto-copied from peer to Android clipboard")
@@ -527,6 +528,7 @@ internal class CompanionState(private val context: Context) {
                 }
                 BackgroundWriteOutcome.DEFERRED_LOCKED,
                 BackgroundWriteOutcome.DEFERRED_CONFLICT,
+                BackgroundWriteOutcome.DEFERRED_UNOBSERVABLE,
                 BackgroundWriteOutcome.FAILED -> {
                     // Fall through to hold in inbox safely until unlock or explicit apply
                 }

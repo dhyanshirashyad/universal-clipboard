@@ -20,6 +20,7 @@ internal enum class BackgroundWriteOutcome {
     APPLIED,
     DEFERRED_LOCKED,
     DEFERRED_CONFLICT,
+    DEFERRED_UNOBSERVABLE,
     FAILED,
 }
 
@@ -57,14 +58,22 @@ internal class ClipboardAccess(
 
     fun write(text: String) {
         requireFocus()
-        writeClip(text)
+        val marker = writeClip(text)
+        checkWire(
+            clipboard.primaryClipDescription?.extras?.getString(CLIP_WRITE_MARKER) == marker,
+            "clipboard_write_failed",
+        )
     }
 
-    fun writeInBackground(text: String): BackgroundWriteOutcome {
+    fun writeInBackground(text: String, allowOverwriteWhenUnobservable: Boolean = true): BackgroundWriteOutcome {
         checkedText(text)
         if (lock.isDeviceLocked) return BackgroundWriteOutcome.DEFERRED_LOCKED
         val desc = clipboard.primaryClipDescription
-        if (desc != null) {
+        if (desc == null) {
+            if (!allowOverwriteWhenUnobservable) {
+                return BackgroundWriteOutcome.DEFERRED_UNOBSERVABLE
+            }
+        } else {
             val isRemote = desc.extras?.getBoolean(CLIP_REMOTE) == true
             val isSensitive = desc.extras?.getBoolean(CLIP_SENSITIVE) == true && !isRemote
             if (isSensitive) return BackgroundWriteOutcome.DEFERRED_CONFLICT
@@ -73,14 +82,20 @@ internal class ClipboardAccess(
             }
         }
         return try {
-            writeClip(text)
-            BackgroundWriteOutcome.APPLIED
+            val marker = writeClip(text)
+            // Background metadata reads may return null on Android 10+; only fail if metadata is observable and mismatched.
+            val afterDesc = clipboard.primaryClipDescription
+            if (afterDesc != null && afterDesc.extras?.getString(CLIP_WRITE_MARKER) != marker) {
+                BackgroundWriteOutcome.FAILED
+            } else {
+                BackgroundWriteOutcome.APPLIED
+            }
         } catch (_: Exception) {
             BackgroundWriteOutcome.FAILED
         }
     }
 
-    private fun writeClip(text: String) {
+    private fun writeClip(text: String): String {
         checkedText(text)
         val marker = java.util.UUID.randomUUID().toString()
         val data = ClipData.newPlainText("Universal Clipboard", text)
@@ -91,10 +106,7 @@ internal class ClipboardAccess(
         }
         clipboard.setPrimaryClip(data)
         lastAppliedAtMs = System.currentTimeMillis()
-        checkWire(
-            clipboard.primaryClipDescription?.extras?.getString(CLIP_WRITE_MARKER) == marker,
-            "clipboard_write_failed",
-        )
+        return marker
     }
 
     private fun requireFocus() {

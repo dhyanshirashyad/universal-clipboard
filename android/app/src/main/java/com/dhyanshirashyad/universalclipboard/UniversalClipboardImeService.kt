@@ -23,11 +23,12 @@ class UniversalClipboardImeService : InputMethodService() {
     private val state get() = (application as ClipboardApplication).companionState
     private lateinit var clipboardManager: ClipboardManager
     private lateinit var clipboardAccess: ClipboardAccess
-    private var sensitiveField = false
+    private var sensitiveField = true
     private var autoSendButton: Button? = null
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
-        if (!state.isImeAutoSendEnabled() || sensitiveField) return@OnPrimaryClipChangedListener
+        if (!state.isImeAutoSendEnabled() || state.isPaused() || !state.hasConnectedPeer()) return@OnPrimaryClipChangedListener
+        if (sensitiveField || isSensitiveInput(currentInputEditorInfo)) return@OnPrimaryClipChangedListener
         try {
             val text = clipboardAccess.readFromIme()
             state.send(text)
@@ -48,9 +49,14 @@ class UniversalClipboardImeService : InputMethodService() {
         super.onDestroy()
     }
 
+    override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+        super.onStartInput(attribute, restarting)
+        sensitiveField = isSensitiveInput(attribute)
+    }
+
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
-        sensitiveField = isSensitiveInput(info)
+        sensitiveField = isSensitiveInput(info ?: currentInputEditorInfo)
         refreshAutoSendLabel()
     }
 
@@ -66,6 +72,14 @@ class UniversalClipboardImeService : InputMethodService() {
             gravity = Gravity.CENTER_VERTICAL
         }
         bar.addView(actionBtn("Send Clipboard") {
+            if (state.isPaused()) {
+                Toast.makeText(applicationContext, "Sync is paused", Toast.LENGTH_SHORT).show()
+                return@actionBtn
+            }
+            if (sensitiveField || isSensitiveInput(currentInputEditorInfo)) {
+                Toast.makeText(applicationContext, "Blocked in sensitive or unknown field", Toast.LENGTH_SHORT).show()
+                return@actionBtn
+            }
             try {
                 val text = clipboardAccess.readFromIme()
                 val msg = if (state.send(text)) "Sending clipboard…" else "Not connected"
@@ -140,7 +154,7 @@ class UniversalClipboardImeService : InputMethodService() {
 
     companion object {
         internal fun isSensitiveInput(info: EditorInfo?): Boolean {
-            if (info == null) return false
+            if (info == null) return true
             if ((info.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0) return true
             val variation = info.inputType and InputType.TYPE_MASK_VARIATION
             val klass = info.inputType and InputType.TYPE_MASK_CLASS
