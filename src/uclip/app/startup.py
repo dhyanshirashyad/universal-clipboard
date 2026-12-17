@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sys
 
@@ -119,3 +120,74 @@ class WindowsStartupManager:
             return True
         self.disable()
         return False
+
+
+class LinuxStartupManager:
+    """Manages optional standard-user Linux autostart via XDG Autostart or systemd --user."""
+
+    def __init__(
+        self,
+        *,
+        xdg_config_home: Path | None = None,
+        custom_data_dir: Path | None = None,
+        headless: bool = True,
+    ) -> None:
+        config_root = xdg_config_home or Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+        self.autostart_file = Path(config_root) / "autostart" / "universal-clipboard.desktop"
+        self.systemd_unit_file = Path(config_root) / "systemd" / "user" / "universal-clipboard.service"
+        self.custom_data_dir = custom_data_dir
+        self.headless = headless
+
+    def exec_command(self) -> str:
+        py_exe = Path(sys.executable).resolve()
+        subcmd = "daemon --headless" if self.headless else "gui --background"
+        cmd = f'"{py_exe}" -m uclip {subcmd}'
+        if self.custom_data_dir is not None:
+            cmd += f' --data-dir "{Path(self.custom_data_dir).resolve()}"'
+        return cmd
+
+    def render_desktop_entry(self) -> str:
+        return (
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            "Name=Universal Clipboard\n"
+            "Comment=Encrypted cross-platform clipboard synchronization\n"
+            f"Exec={self.exec_command()}\n"
+            "Terminal=false\n"
+            "X-GNOME-Autostart-enabled=true\n"
+        )
+
+    def render_systemd_unit(self) -> str:
+        return (
+            "[Unit]\n"
+            "Description=Universal Clipboard Background Agent\n"
+            "After=graphical-session.target network-online.target\n\n"
+            "[Service]\n"
+            "Type=simple\n"
+            f"ExecStart={self.exec_command()}\n"
+            "Restart=on-failure\n"
+            "RestartSec=5\n\n"
+            "[Install]\n"
+            "WantedBy=default.target\n"
+        )
+
+    def is_enabled(self) -> bool:
+        return self.autostart_file.exists() or self.systemd_unit_file.exists()
+
+    def enable_xdg_autostart(self) -> Path:
+        self.autostart_file.parent.mkdir(parents=True, exist_ok=True)
+        self.autostart_file.write_text(self.render_desktop_entry(), encoding="utf-8")
+        return self.autostart_file
+
+    def enable_systemd_user(self) -> Path:
+        self.systemd_unit_file.parent.mkdir(parents=True, exist_ok=True)
+        self.systemd_unit_file.write_text(self.render_systemd_unit(), encoding="utf-8")
+        return self.systemd_unit_file
+
+    def disable(self) -> bool:
+        removed = False
+        for path in (self.autostart_file, self.systemd_unit_file):
+            if path.exists():
+                path.unlink()
+                removed = True
+        return removed

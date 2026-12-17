@@ -13,12 +13,20 @@ Design notes (Section 4):
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
 import hashlib
 import json
 import os
 from pathlib import Path
 import sys
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+else:  # pragma: no cover - POSIX platforms
+    wintypes = None  # type: ignore[assignment]
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None  # type: ignore[assignment]
 
 
 _ERROR_ALREADY_EXISTS = 183
@@ -30,12 +38,15 @@ class SingleInstanceGuard:
 
     def __init__(self, data_dir: Path, *, enabled: bool = True) -> None:
         self.data_dir = Path(data_dir).resolve()
-        self.enabled = enabled and (sys.platform == "win32")
+        self.enabled = enabled
+        self._is_win32 = sys.platform == "win32"
         self._state_path = self.data_dir / ".instance_window.json"
-        self._mutex_handle: wintypes.HANDLE | None = None
+        self._lock_path = self.data_dir / ".uclip.lock"
+        self._mutex_handle: object | None = None
+        self._posix_lock_fd: int | None = None
         self.acquired: bool = False
 
-        if self.enabled:
+        if self.enabled and self._is_win32:
             self._k32 = ctypes.WinDLL("kernel32", use_last_error=True)
             self._u32 = ctypes.WinDLL("user32", use_last_error=True)
             self._configure_sigs()
@@ -67,6 +78,23 @@ class SingleInstanceGuard:
     def try_acquire(self) -> bool:
         """Attempt to become the active instance for this profile. Returns False if another owns it."""
         if not self.enabled:
+            self.acquired = True
+            return True
+        if not self._is_win32:
+            if self._posix_lock_fd is not None:
+                return self.acquired
+            if fcntl is None:
+                self.acquired = True
+                return True
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                os.close(fd)
+                self.acquired = False
+                return False
+            self._posix_lock_fd = fd
             self.acquired = True
             return True
         if self._mutex_handle is not None:
@@ -105,7 +133,7 @@ class SingleInstanceGuard:
 
     def activate_existing_window(self) -> bool:
         """Ask Windows (or hidden tray window) to restore and focus the primary instance's GUI."""
-        if not self.enabled or not self._state_path.exists():
+        if not self.enabled or not self._is_win32 or not self._state_path.exists():
             return False
         try:
             from uclip.app.tray_icon import show_window_message_name
@@ -158,4 +186,12 @@ class SingleInstanceGuard:
             except Exception:
                 pass
             self._mutex_handle = None
+        if self._posix_lock_fd is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(self._posix_lock_fd, fcntl.LOCK_UN)
+                os.close(self._posix_lock_fd)
+            except Exception:
+                pass
+            self._posix_lock_fd = None
         self.acquired = False

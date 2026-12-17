@@ -14,11 +14,19 @@ limitation is never disguised.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import base64
 import ctypes
-from ctypes import wintypes
+import hashlib
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+else:  # pragma: no cover - POSIX platforms
+    wintypes = None  # type: ignore[assignment]
 
 
 class SecretStoreError(RuntimeError):
@@ -209,8 +217,104 @@ class PosixFileSecretStore(SecretStore):
             target.unlink()
 
 
+class LinuxSecretServiceStore(SecretStore):
+    """D-Bus Secret Service (`secret-tool`) store for Linux desktops with `PosixFileSecretStore` fallback."""
+
+    protection_level = "linux_secret_service_libsecret"
+
+    def __init__(self, base_dir: Path, *, service: str = "universal-clipboard") -> None:
+        self._service = service
+        self._profile = hashlib.sha256(str(Path(base_dir).resolve()).encode("utf-8")).hexdigest()[:16]
+        self._fallback = PosixFileSecretStore(base_dir)
+
+    @staticmethod
+    def is_available() -> bool:
+        return bool(
+            sys.platform.startswith("linux")
+            and os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+            and shutil.which("secret-tool")
+        )
+
+    def save_secret(self, name: str, data: bytes) -> None:
+        key_name = _validate_secret_name(name)
+        encoded = base64.b64encode(data).decode("ascii")
+        try:
+            proc = subprocess.run(
+                [
+                    "secret-tool",
+                    "store",
+                    f"--label=Universal Clipboard ({key_name})",
+                    "service",
+                    self._service,
+                    "profile",
+                    self._profile,
+                    "key",
+                    key_name,
+                ],
+                input=encoded,
+                text=True,
+                capture_output=True,
+                timeout=3.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return
+        except Exception:
+            pass
+        self._fallback.save_secret(name, data)
+
+    def load_secret(self, name: str) -> bytes | None:
+        key_name = _validate_secret_name(name)
+        try:
+            proc = subprocess.run(
+                [
+                    "secret-tool",
+                    "lookup",
+                    "service",
+                    self._service,
+                    "profile",
+                    self._profile,
+                    "key",
+                    key_name,
+                ],
+                text=True,
+                capture_output=True,
+                timeout=3.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return base64.b64decode(proc.stdout.strip())
+        except Exception:
+            pass
+        return self._fallback.load_secret(name)
+
+    def delete_secret(self, name: str) -> None:
+        key_name = _validate_secret_name(name)
+        try:
+            subprocess.run(
+                [
+                    "secret-tool",
+                    "clear",
+                    "service",
+                    self._service,
+                    "profile",
+                    self._profile,
+                    "key",
+                    key_name,
+                ],
+                capture_output=True,
+                timeout=3.0,
+                check=False,
+            )
+        except Exception:
+            pass
+        self._fallback.delete_secret(name)
+
+
 def create_secret_store(base_dir: Path) -> SecretStore:
     """Select the strongest available secret store for the current OS."""
     if sys.platform == "win32":
         return WindowsDpapiSecretStore(base_dir)
+    if LinuxSecretServiceStore.is_available():
+        return LinuxSecretServiceStore(base_dir)
     return PosixFileSecretStore(base_dir)

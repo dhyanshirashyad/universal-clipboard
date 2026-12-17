@@ -45,7 +45,7 @@ def create_clipboard_adapter(
     if mode == "macos":
         return MacOSClipboardAdapter()
     if mode == "linux":
-        return LinuxClipboardAdapter()
+        return LinuxClipboardAdapter(respect_os_privacy_formats=respect_os_privacy_formats)
     if mode == "virtual":
         return VirtualClipboardAdapter(label=virtual_label)
     raise ValueError(f"Unsupported clipboard backend: {backend!r}")

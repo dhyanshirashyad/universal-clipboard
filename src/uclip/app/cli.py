@@ -109,7 +109,19 @@ async def _run_daemon_async(args: argparse.Namespace) -> int:
     print("Type 'help' for interactive commands, or Ctrl+C to stop.", flush=True)
 
     loop = asyncio.get_running_loop()
+    headless = bool(getattr(args, "headless", False))
     try:
+        if headless:
+            import signal
+
+            stop_event = asyncio.Event()
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    loop.add_signal_handler(sig, stop_event.set)
+                except NotImplementedError:
+                    pass
+            await stop_event.wait()
+            return 0
         while True:
             line = await loop.run_in_executor(None, sys.stdin.readline)
             if not line:
@@ -305,6 +317,11 @@ def build_parser() -> argparse.ArgumentParser:
             )
         if name == "daemon":
             p.add_argument("--pair-pin", default="", help="Optional initial pairing PIN to advertise")
+            p.add_argument(
+                "--headless",
+                action="store_true",
+                help="Run daemon without reading stdin (for systemd --user / XDG autostart)",
+            )
 
     sub.add_parser("demo-sync", help="Run synthetic dual-instance TLS 1.3 loopback sync demo")
     return parser

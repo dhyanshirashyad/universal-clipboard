@@ -1,0 +1,258 @@
+"""Native X11 clipboard backend using XFixes selection events with xclip/xsel fallback."""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.util
+import hashlib
+import os
+import shutil
+import subprocess
+import threading
+import time
+
+from uclip.clipboard.base import (
+    AdapterCapabilities,
+    ClipboardAdapter,
+    ClipboardChangeCallback,
+    ClipboardReadResult,
+    ClipboardReadStatus,
+    ClipboardWriteResult,
+)
+
+_SENSITIVE_X11_TARGETS = frozenset({"x-kde-passwordmanagerhint", "x-kde-passwordmanagerhint\n"})
+
+
+class _XFixesSelectionNotifyEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("subtype", ctypes.c_int),
+        ("owner", ctypes.c_ulong),
+        ("selection", ctypes.c_ulong),
+        ("timestamp", ctypes.c_ulong),
+        ("selection_timestamp", ctypes.c_ulong),
+    ]
+
+
+class _XEvent(ctypes.Union):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("xfixes_selection", _XFixesSelectionNotifyEvent),
+        ("pad", ctypes.c_long * 24),
+    ]
+
+
+class X11ClipboardBackend(ClipboardAdapter):
+    """X11 clipboard backend preferring XFixes selection notifications over polling."""
+
+    def __init__(
+        self,
+        *,
+        poll_interval_s: float = 0.5,
+        respect_os_privacy_formats: bool = True,
+    ) -> None:
+        self._poll_interval_s = poll_interval_s
+        self._respect_privacy = respect_os_privacy_formats
+        self._tool_name, self._read_cmd, self._write_cmd, self._targets_cmd = self._detect_x11_tools()
+        self._xfixes_available = self._probe_xfixes()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._on_change: ClipboardChangeCallback | None = None
+        self._seq = 0
+        self._last_digest: str | None = None
+        self._own_write_digest: str | None = None
+        self._own_write_until: float = 0.0
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _detect_x11_tools() -> tuple[str, list[str] | None, list[str] | None, list[str] | None]:
+        if not os.environ.get("DISPLAY"):
+            return "unavailable", None, None, None
+        if shutil.which("xclip"):
+            return (
+                "xclip",
+                ["xclip", "-selection", "clipboard", "-o"],
+                ["xclip", "-selection", "clipboard", "-i"],
+                ["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"],
+            )
+        if shutil.which("xsel"):
+            return (
+                "xsel",
+                ["xsel", "--clipboard", "--output"],
+                ["xsel", "--clipboard", "--input"],
+                None,
+            )
+        return "unavailable", None, None, None
+
+    @staticmethod
+    def _probe_xfixes() -> bool:
+        if not os.environ.get("DISPLAY"):
+            return False
+        x11_path = ctypes.util.find_library("X11")
+        xfixes_path = ctypes.util.find_library("Xfixes")
+        return bool(x11_path and xfixes_path)
+
+    def capabilities(self) -> AdapterCapabilities:
+        detection = "xfixes_event" if self._xfixes_available else "polling"
+        return AdapterCapabilities(
+            backend_name=f"linux_x11_{self._tool_name}",
+            platform_family="linux",
+            change_detection=detection,
+            supports_privacy_markers=self._targets_cmd is not None,
+            verified_in_current_env=False,
+            notes=(
+                "X11 CLIPBOARD backend (Level 4 automatic background sync). "
+                + ("Using XFixes selection events." if self._xfixes_available else "Using CLI polling fallback.")
+            ),
+        )
+
+    def start(self, on_change: ClipboardChangeCallback) -> None:
+        self._on_change = on_change
+        self._stop_event.clear()
+        target = self._xfixes_loop if self._xfixes_available else self._poll_loop
+        self._thread = threading.Thread(target=target, name="uclip-linux-x11", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+        self._thread = None
+
+    def _xfixes_loop(self) -> None:
+        try:
+            libx11 = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
+            libxfixes = ctypes.CDLL(ctypes.util.find_library("Xfixes") or "libXfixes.so.3")
+            libx11.XOpenDisplay.restype = ctypes.c_void_p
+            libx11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+            libx11.XDefaultRootWindow.restype = ctypes.c_ulong
+            libx11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+            libx11.XInternAtom.restype = ctypes.c_ulong
+            libxfixes.XFixesQueryExtension.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+            libxfixes.XFixesSelectSelectionInput.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+            libx11.XPending.argtypes = [ctypes.c_void_p]
+            libx11.XPending.restype = ctypes.c_int
+            libx11.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.POINTER(_XEvent)]
+            libx11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+            display = libx11.XOpenDisplay(None)
+            if not display:
+                self._poll_loop()
+                return
+            try:
+                event_base = ctypes.c_int(0)
+                error_base = ctypes.c_int(0)
+                if not libxfixes.XFixesQueryExtension(display, ctypes.byref(event_base), ctypes.byref(error_base)):
+                    self._poll_loop()
+                    return
+                root = libx11.XDefaultRootWindow(display)
+                clipboard_atom = libx11.XInternAtom(display, b"CLIPBOARD", 0)
+                # XFixesSetSelectionOwnerNotifyMask = 1 << 0
+                libxfixes.XFixesSelectSelectionInput(display, root, clipboard_atom, 1)
+                libx11.XFlush(display)
+                ev = _XEvent()
+                while not self._stop_event.is_set():
+                    if libx11.XPending(display) > 0:
+                        libx11.XNextEvent(display, ctypes.byref(ev))
+                        if ev.type == event_base.value:
+                            self._emit_if_changed()
+                    else:
+                        self._stop_event.wait(0.1)
+            finally:
+                libx11.XCloseDisplay(display)
+        except Exception:
+            self._poll_loop()
+
+    def _poll_loop(self) -> None:
+        while not self._stop_event.wait(self._poll_interval_s):
+            self._emit_if_changed()
+
+    def _emit_if_changed(self) -> None:
+        res = self.read_text()
+        if res.ok and res.text is not None:
+            digest = hashlib.sha256(res.text.encode("utf-8")).hexdigest()
+            changed = False
+            with self._lock:
+                if self._own_write_digest == digest and time.monotonic() < self._own_write_until:
+                    self._last_digest = digest
+                    return
+                if digest != self._last_digest:
+                    self._last_digest = digest
+                    self._seq += 1
+                    seq = self._seq
+                    changed = True
+            if changed and self._on_change is not None:
+                self._on_change(seq)
+
+    def get_sequence_number(self) -> int:
+        with self._lock:
+            return self._seq
+
+    def _is_sensitive_targets(self) -> bool:
+        if not self._respect_privacy or self._targets_cmd is None:
+            return False
+        try:
+            proc = subprocess.run(self._targets_cmd, capture_output=True, timeout=1.0, check=False)
+            if proc.returncode != 0:
+                return False
+            targets = {line.strip().lower() for line in proc.stdout.decode("utf-8", errors="replace").splitlines()}
+            return not targets.isdisjoint(_SENSITIVE_X11_TARGETS)
+        except Exception:
+            return False
+
+    def read_text(self) -> ClipboardReadResult:
+        if self._read_cmd is None:
+            return ClipboardReadResult(
+                status=ClipboardReadStatus.ERROR,
+                sequence_number=self.get_sequence_number(),
+                detail="No X11 clipboard tool detected (xclip/xsel)",
+            )
+        if self._is_sensitive_targets():
+            return ClipboardReadResult(
+                status=ClipboardReadStatus.ERROR,
+                sequence_number=self.get_sequence_number(),
+                detail="Skipped sensitive X11 clipboard target (password manager hint)",
+            )
+        try:
+            proc = subprocess.run(self._read_cmd, capture_output=True, timeout=2.0, check=False)
+            if proc.returncode != 0:
+                stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+                if "empty" in stderr.lower() or "target string not available" in stderr.lower():
+                    return ClipboardReadResult(ClipboardReadStatus.EMPTY, self.get_sequence_number(), detail=stderr)
+                return ClipboardReadResult(ClipboardReadStatus.UNSUPPORTED_FORMAT, self.get_sequence_number(), detail=stderr)
+            text = proc.stdout.decode("utf-8", errors="replace")
+            return ClipboardReadResult(ClipboardReadStatus.OK, self.get_sequence_number(), text=text)
+        except Exception as exc:
+            return ClipboardReadResult(ClipboardReadStatus.ERROR, self.get_sequence_number(), detail=str(exc))
+
+    def write_text(self, text: str) -> ClipboardWriteResult:
+        if self._write_cmd is None:
+            return ClipboardWriteResult(False, self.get_sequence_number(), "No X11 clipboard write tool available")
+        try:
+            proc = subprocess.run(
+                self._write_cmd,
+                input=text.encode("utf-8"),
+                capture_output=True,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return ClipboardWriteResult(
+                    False,
+                    self.get_sequence_number(),
+                    proc.stderr.decode("utf-8", errors="replace").strip(),
+                )
+            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            with self._lock:
+                self._last_digest = digest
+                self._own_write_digest = digest
+                self._own_write_until = time.monotonic() + 2.5
+                self._seq += 1
+                seq = self._seq
+            return ClipboardWriteResult(True, seq)
+        except Exception as exc:
+            return ClipboardWriteResult(False, self.get_sequence_number(), str(exc))
