@@ -32,6 +32,10 @@ class MainActivity : Activity() {
     private lateinit var apply: Button
     private lateinit var pause: Button
     private lateinit var receive: Button
+    private lateinit var autoReceive: Button
+    private lateinit var pullLatest: Button
+    private lateinit var imeAutoSend: Button
+    private lateinit var imeSettings: Button
     private lateinit var scan: Button
     private lateinit var manual: Button
     private lateinit var network: Button
@@ -62,7 +66,7 @@ class MainActivity : Activity() {
         status.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
 
         label(body, "Clipboard", 20)
-        label(body, "Open this app to receive new text. Send reads the clipboard only when tapped. Apply replaces the Android clipboard for pasting in another app.", 14)
+        label(body, "Enable Background Auto-Receive to apply incoming copies without opening this app. Sending from other apps uses Quick Settings tiles, Share, or the optional Universal Clipboard Keyboard (Android blocks background clipboard reads).", 14)
         send = button(body, "Send clipboard") {
             action {
                 if (state.send(sharedText ?: clipboard.read())) {
@@ -72,12 +76,31 @@ class MainActivity : Activity() {
             }
         }
         apply = button(body, "Apply received text") { action { state.apply(clipboard::write) } }
+        pullLatest = button(body, "Pull latest from peer") { state.pullLatest() }
         discard = button(body, "Discard shared text") {
             sharedText = null
             state.report("Shared text discarded")
         }
         pause = button(body, "Pause sync") { stateOnScreen?.let { state.pause(!it.paused) } }
         receive = button(body, "Disable receiving") { stateOnScreen?.let { state.receive(!it.receive) } }
+        autoReceive = button(body, "Enable background auto-receive") {
+            val current = stateOnScreen ?: return@button
+            val enable = !(current.autoReceive && current.backgroundService)
+            if (enable && Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1603)
+            }
+            state.setAutoReceiveEnabled(enable)
+            state.setBackgroundServiceEnabled(enable)
+        }
+        imeAutoSend = button(body, "Enable keyboard auto-send") {
+            val current = stateOnScreen ?: return@button
+            state.setImeAutoSendEnabled(!current.imeAutoSend)
+        }
+        imeSettings = button(body, "Open Android keyboard settings") {
+            startActivity(Intent(android.provider.Settings.ACTION_INPUT_METHOD_SETTINGS))
+        }
 
         label(body, "Pair a Windows computer", 20)
         label(body, "On Windows, open Add Device, generate a PIN, and choose Show Android QR.", 14)
@@ -173,12 +196,18 @@ class MainActivity : Activity() {
         val selectedPeer = view.peers.firstOrNull { it.id == view.selected }
         send.isEnabled = allowed && !view.paused && selectedPeer?.connected == true
         apply.isEnabled = allowed && !view.paused && view.receive && view.pending
+        pullLatest.isEnabled = allowed && !view.paused && view.receive && view.connectedCount > 0
         discard.visibility = if (sharedText == null) View.GONE else View.VISIBLE
         send.text = if (sharedText == null) "Send clipboard" else "Send shared text"
         pause.text = if (view.paused) "Resume sync" else "Pause sync"
         pause.isEnabled = view.available
         receive.text = if (view.receive) "Disable receiving" else "Enable receiving"
         receive.isEnabled = view.available
+        val bgOn = view.autoReceive && view.backgroundService
+        autoReceive.text = if (bgOn) "Disable background auto-receive" else "Enable background auto-receive"
+        autoReceive.isEnabled = view.available
+        imeAutoSend.text = if (view.imeAutoSend) "Disable keyboard auto-send" else "Enable keyboard auto-send"
+        imeAutoSend.isEnabled = view.available
         network.visibility = if (allowed) View.GONE else View.VISIBLE
         scan.isEnabled = view.available && !view.paused && packageManager.hasSystemFeature("android.hardware.camera.any")
         manual.isEnabled = view.available && !view.paused

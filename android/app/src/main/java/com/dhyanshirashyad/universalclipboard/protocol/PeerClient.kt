@@ -214,17 +214,18 @@ internal class PeerClient(private val identity: DeviceIdentity, private val name
                 ready.payload.integer("lamport_clock") == ready.header.clock,
             "invalid_sync_proof",
         )
-        checkWire(TEXT_PROFILE in features(ready.payload), "windows_upgrade_required")
+        val serverFeatures = features(ready.payload)
+        checkWire(TEXT_PROFILE in serverFeatures, "windows_upgrade_required")
         link.frames.send(
             cipher.seal(
                 "sync_ready", cipher.sessionId, maxOf(clock, ready.header.clock), 0, System.currentTimeMillis(), 60,
                 json("ready" to true, "device_id" to local.id, "lamport_clock" to maxOf(clock, ready.header.clock),
-                    "features" to JSONArray(listOf(TEXT_PROFILE, TEXT_ONLY))),
+                    "features" to JSONArray(listOf(TEXT_PROFILE, TEXT_ONLY, PULL_PROFILE))),
             ),
             HANDSHAKE_LIMIT,
         )
         socket.soTimeout = 45_000
-        return ConnectedPeer(link, cipher, local.id, peer.id, name, ready.header.clock)
+        return ConnectedPeer(link, cipher, local.id, peer.id, name, ready.header.clock, PULL_PROFILE in serverFeatures)
     }
 
     private fun authMessage(role: String, context: String, ephemeral: Ephemeral, peer: DeviceCertificate) = json(
@@ -252,9 +253,12 @@ internal class TextEvent(val id: String, val text: String, val clock: Long, val 
     }
 }
 
+internal data class PullResult(val requestId: String, val status: String, val decoded: Decoded?)
+
 internal class ConnectedPeer(
     private val link: TlsLink, private val cipher: SessionCipher, private val local: String,
     private val remote: String, private val name: String, val initialClock: Long,
+    val supportsPull: Boolean = false,
 ) : java.io.Closeable {
     private val frames = link.frames
     private val writer = Any()
@@ -294,6 +298,36 @@ internal class ConnectedPeer(
                     "applied_to_os" to (outcome == "applied_to_os"), "responder_lamport_clock" to received.clock),
             ),
         )
+    }
+
+    fun requestPull(requestId: String = UUID.randomUUID().toString().replace("-", ""), clock: Long = initialClock) = synchronized(writer) {
+        checkWire(supportsPull, "pull_unsupported")
+        val now = System.currentTimeMillis()
+        frames.send(
+            cipher.seal(
+                "clipboard_pull_request", requestId, clock, 0, now, 30,
+                json("request_id" to requestId, "requester_device_id" to local, "requested_at_ms" to now),
+            ),
+        )
+    }
+
+    fun decodePullResponse(frame: JSONObject): PullResult {
+        val opened = cipher.open(frame, "clipboard_pull_response")
+        val requestId = opened.payload.string("request_id")
+        val status = opened.payload.string("status")
+        if (status != "ok") return PullResult(requestId, status, null)
+        val eventJson = opened.payload.optJSONObject("event") ?: throw ProtocolFailure("invalid_pull_payload")
+        val header = Header(
+            eventJson.string("event_id"),
+            eventJson.string("origin_device_id"),
+            eventJson.integer("lamport_clock"),
+            eventJson.integer("origin_seq"),
+            eventJson.integer("created_at_ms"),
+            eventJson.integer("ttl_seconds"),
+            "clipboard_event",
+        )
+        checkWire(header.origin == remote, "wrong_device")
+        return PullResult(requestId, status, Decoded(header, eventJson))
     }
 }
 

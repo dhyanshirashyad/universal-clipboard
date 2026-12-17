@@ -4,6 +4,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.os.PersistableBundle
+import android.text.InputType
+import android.view.inputmethod.EditorInfo
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.dhyanshirashyad.universalclipboard.protocol.ProtocolFailure
@@ -50,6 +52,39 @@ class ClipboardInstrumentedTest {
         val stream = Intent(plain)
         stream.clipData = ClipData.newRawUri("test URI", android.net.Uri.parse("content://example.invalid/testing"))
         assertThrows(ProtocolFailure::class.java) { receiveShare(stream) }
+    }
+
+    @Test
+    fun backgroundWriteAppliesRemoteMarkerAndRespectsSensitiveLocalConflict() {
+        val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
+        val system = context.getSystemService(ClipboardManager::class.java)
+        val access = ClipboardAccess(context, null)
+        try {
+            system.clearPrimaryClip()
+            assertEquals(BackgroundWriteOutcome.APPLIED, access.writeInBackground("Background sync text"))
+            assertEquals("Background sync text", system.primaryClip?.getItemAt(0)?.text)
+            assertEquals(true, system.primaryClipDescription?.extras?.getBoolean(CLIP_REMOTE))
+            assertEquals(true, system.primaryClipDescription?.extras?.getBoolean(CLIP_SENSITIVE))
+
+            val localSensitive = ClipData.newPlainText("password", "secret123")
+            localSensitive.description.extras = PersistableBundle().apply { putBoolean(CLIP_SENSITIVE, true) }
+            system.setPrimaryClip(localSensitive)
+            assertEquals(BackgroundWriteOutcome.DEFERRED_CONFLICT, access.writeInBackground("Should defer"))
+        } finally {
+            system.clearPrimaryClip()
+        }
+    }
+
+    @Test
+    fun imeSensitiveInputDetectionBlocksPasswordFields() {
+        val passwordInfo = EditorInfo().apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        val normalInfo = EditorInfo().apply {
+            inputType = InputType.TYPE_CLASS_TEXT
+        }
+        assertEquals(true, UniversalClipboardImeService.isSensitiveInput(passwordInfo))
+        assertEquals(false, UniversalClipboardImeService.isSensitiveInput(normalInfo))
     }
 
     private fun waitForFocus(scenario: ActivityScenario<MainActivity>) {

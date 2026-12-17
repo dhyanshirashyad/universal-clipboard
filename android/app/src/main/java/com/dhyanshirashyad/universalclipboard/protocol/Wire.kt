@@ -15,6 +15,7 @@ import javax.crypto.spec.SecretKeySpec
 
 internal const val TEXT_PROFILE = "clipboard_text_v1"
 internal const val TEXT_ONLY = "clipboard_text_only_v1"
+internal const val PULL_PROFILE = "clipboard_pull_v1"
 internal const val MAX_TEXT = 96 * 1024
 internal const val TEXT_MIME = "text/plain;charset=utf-8"
 internal const val HANDSHAKE_LIMIT = 16 * 1024

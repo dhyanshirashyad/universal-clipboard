@@ -11,8 +11,8 @@ android {
         applicationId = namespace
         minSdk = 29
         targetSdk = 37
-        versionCode = 1000
-        versionName = "0.10.0"
+        versionCode = 1600
+        versionName = "0.16.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

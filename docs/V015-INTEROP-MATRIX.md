@@ -12,7 +12,7 @@
 | **ChromeOS** (MV3 Extension + WS Bridge) | Level 4 (Browser/OS-bridge scope) | Yes | N/A (JS MV3) | Yes (KAT + WS bridge) | Yes (Desktop Chromium `msedge.exe` CDP E2E) | **Pending** | Physical Chromebook testing pending. Extension clipboard access is subject to ChromeOS/Android/Crostini app-boundary limits and lacks OS sensitive-content markers. |
 | **macOS** (`ClipboardCore` + `UniversalClipboardMac`) | Level 4 (`NSPasteboard` + `SMAppService`) | Yes | **Pending** (blocked by GH Actions billing / no Mac) | Shared `v1-text-vectors.json` only | **Pending** | **Pending** | Peer-symmetric `PeerServer` + `PeerClient` implemented in Swift; compilation & runtime validation pending Mac/CI access. |
 | **iOS / iPadOS** (SwiftUI + `ControlWidget` + Shortcuts) | Level 2 (Control Center / Shortcuts fallback) | Yes | Prior unsigned build passed (`v0.11E`); final Swift test rerun blocked by CI billing | `v0.11` Swift tests + Windows interop | **Pending** (Simulator) | **Pending** (Physical iPhone) | Background continuous clipboard sync restricted by iOS; Control Center & Shortcuts fallback + `clipboard_pull_v1` implemented. |
-| **Android** (Kotlin Companion + Share Sheet) | Level 1–2 (Manual Send/Apply + Share Sheet) | Yes (`v0.10`) | Yes (Test-signed APK `v0.10`) | Yes (`v0.10`) | Emulator Android 15 (`v0.10`) | **Pending** | Background clipboard reads restricted on Android 10+; advanced native integration deferred to **V0.16**. |
+| **Android** (Kotlin Companion + FGS + Tiles + Optional IME) | Level 4 Receive / Level 2–4 Send | Yes (`v0.16`) | `v0.10` APK compiled; `v0.16` compile pending JDK/SDK | `v0.10` protocol-tested | Emulator Android 15 (`v0.10`); `v0.16` pending SDK/emulator | **Pending** | Background auto-receive via `SyncForegroundService` (`dataSync`), Quick Settings tiles (`Receive`/`Send`/`Sync`), `clipboard_pull_v1`, and optional `UniversalClipboardImeService` implemented. |
 
 ---
 
@@ -50,4 +50,4 @@
 - **V0.12 / V0.12.1:** macOS compilation, runtime validation, and Apple Continuity bridge experiment (no Mac / CI billing limit).
 - **V0.13.1:** Live Linux X11 and Wayland (`wl-paste --watch`, KDE/Sway/Hyprland/GNOME) execution (no local Linux environment).
 - **V0.14.1:** Physical Chromebook validation across ChromeOS/Android/Crostini boundaries.
-- **V0.10:** Physical Android device validation.
+- **V0.16:** Android V0.16 Kotlin compilation, unit tests (`PullProtocolTest`), Android 14–16 emulator instrumented tests (`ClipboardInstrumentedTest`), and physical Android validation (no local JDK/Android SDK/device; CI billing limit active).

@@ -43,6 +43,8 @@ internal data class PeerRow(
 internal data class ScreenState(
     val deviceId: String, val peers: List<PeerRow>, val selected: String?, val pending: Boolean,
     val paused: Boolean, val receive: Boolean, val status: String, val available: Boolean,
+    val autoReceive: Boolean = false, val backgroundService: Boolean = false,
+    val imeAutoSend: Boolean = false, val connectedCount: Int = 0,
 )
 
 internal class CompanionState(private val context: Context) {
@@ -55,6 +57,8 @@ internal class CompanionState(private val context: Context) {
 
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newFixedThreadPool(MAX_PEERS * 2 + 2)
+    private val prefs = context.getSharedPreferences("uclip_v016_prefs", Context.MODE_PRIVATE)
+    private val backgroundClipboard = ClipboardAccess(context, null)
     private var credentials: Credentials? = null
     private var saved: LocalState? = null
     private var listener: ((ScreenState) -> Unit)? = null
@@ -64,6 +68,7 @@ internal class CompanionState(private val context: Context) {
     private val retries = mutableMapOf<String, Int>()
     private val retryTasks = mutableMapOf<String, Runnable>()
     private val pending = mutableMapOf<String, Pending>()
+    private val pendingPullCallbacks = mutableMapOf<String, (String) -> Unit>()
     private val seen = LinkedHashSet<Pair<String, String>>()
     private var pairing: Socket? = null
     private var selected: String? = null
@@ -71,6 +76,7 @@ internal class CompanionState(private val context: Context) {
     private var clock = 0L
     private var sequence = 0L
     private var foreground = false
+    private var backgroundServiceActive = false
     private var activeOwner: Any? = null
 
     init {
@@ -109,8 +115,130 @@ internal class CompanionState(private val context: Context) {
         }
         foreground = false
         activeOwner = null
-        closeConnections()
-        status = "Connections resume when you return"
+        if (!backgroundServiceActive) {
+            closeConnections()
+            status = "Connections resume when you return"
+        } else {
+            report("Background sync active")
+        }
+    }
+
+    fun setBackgroundServiceActive(active: Boolean) {
+        backgroundServiceActive = active
+        if (!active && !foreground) {
+            closeConnections()
+            report("Background sync stopped")
+        } else {
+            ensureConnections()
+        }
+    }
+
+    fun isAutoReceiveEnabled(): Boolean = prefs.getBoolean("auto_receive", false)
+    fun isBackgroundServiceEnabled(): Boolean = prefs.getBoolean("background_service", false)
+    fun isImeAutoSendEnabled(): Boolean = prefs.getBoolean("ime_auto_send", false)
+    fun isPaused(): Boolean = saved?.paused != false
+    fun hasConnectedPeer(): Boolean = sessions.values.any { it.link != null }
+
+    fun setAutoReceiveEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("auto_receive", enabled).apply()
+        report(if (enabled) "Automatic background receive enabled" else "Automatic background receive disabled")
+    }
+
+    fun setBackgroundServiceEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("background_service", enabled).apply()
+        if (enabled) {
+            SyncForegroundService.start(context)
+        } else {
+            SyncForegroundService.stop(context)
+        }
+        draw()
+    }
+
+    fun setImeAutoSendEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("ime_auto_send", enabled).apply()
+        report(if (enabled) "Keyboard auto-send enabled" else "Keyboard auto-send disabled")
+    }
+
+    fun onDeviceUnlocked() {
+        if (!isAutoReceiveEnabled() || saved?.receive != true || saved?.paused != false) return
+        val now = SystemClock.elapsedRealtime()
+        for ((peerId, item) in pending.toMap()) {
+            if (now >= item.expires) {
+                pending.remove(peerId)
+                continue
+            }
+            if (backgroundClipboard.writeInBackground(item.text) == BackgroundWriteOutcome.APPLIED) {
+                pending.remove(peerId)
+                val attempt = sessions[peerId]
+                val link = attempt?.link
+                if (attempt != null && link != null) {
+                    io.execute {
+                        try {
+                            if (!attempt.socket.isClosed) link.acknowledge(item.header, "applied_to_os")
+                        } catch (_: Exception) {
+                            attempt.socket.close()
+                        }
+                    }
+                }
+                report("Applied pending clipboard after unlock")
+            }
+        }
+        draw()
+    }
+
+    fun onNetworkAvailable() {
+        if (!canNetwork()) return
+        retries.clear()
+        retryTasks.values.forEach(main::removeCallbacks)
+        retryTasks.clear()
+        ensureConnections()
+    }
+
+    fun pullLatest(onResult: ((String) -> Unit)? = null) {
+        val targetId = selected ?: saved?.peers?.firstOrNull()?.id
+        if (targetId == null) {
+            onResult?.invoke("No paired device selected")
+            return
+        }
+        val existingPending = pending[targetId]
+        if (existingPending != null && SystemClock.elapsedRealtime() < existingPending.expires) {
+            if (backgroundClipboard.writeInBackground(existingPending.text) == BackgroundWriteOutcome.APPLIED) {
+                pending.remove(targetId)
+                val attempt = sessions[targetId]
+                val link = attempt?.link
+                if (attempt != null && link != null) {
+                    io.execute {
+                        try { if (!attempt.socket.isClosed) link.acknowledge(existingPending.header, "applied_to_os") } catch (_: Exception) {}
+                    }
+                }
+                report("Copied to the Android clipboard")
+                onResult?.invoke("Applied received clipboard")
+                return
+            }
+        }
+        val attempt = sessions[targetId]
+        val link = attempt?.link
+        if (!canNetwork() || attempt == null || link == null) {
+            onResult?.invoke("Not connected to peer")
+            return
+        }
+        if (!link.supportsPull) {
+            onResult?.invoke("Peer does not support on-demand pull")
+            return
+        }
+        val requestId = java.util.UUID.randomUUID().toString().replace("-", "")
+        if (onResult != null) pendingPullCallbacks[requestId] = onResult
+        report("Pulling latest clipboard…")
+        io.execute {
+            try {
+                link.requestPull(requestId, clock)
+            } catch (_: Exception) {
+                main.post {
+                    pendingPullCallbacks.remove(requestId)?.invoke("Pull request failed")
+                }
+                attempt.socket.close()
+            }
+        }
     }
 
     fun permissionChanged() {
@@ -285,7 +413,7 @@ internal class CompanionState(private val context: Context) {
         draw()
     }
 
-    private fun canNetwork() = foreground && saved?.paused == false && lanAllowed(context)
+    private fun canNetwork() = (foreground || backgroundServiceActive) && saved?.paused == false && lanAllowed(context)
 
     private fun ensureConnections() {
         if (!canNetwork()) return
@@ -336,12 +464,37 @@ internal class CompanionState(private val context: Context) {
                                 if (sessions[peer.id] !== attempt || attempt.waitingForReceipt != receipt.header.eventId) return@post
                                 attempt.waitingForReceipt = null
                                 val label = when (receipt.payload.optString("outcome")) {
-                                    "applied_to_os" -> "Copied to the Windows clipboard"
-                                    "held_in_inbox" -> "Held in the Windows inbox"
-                                    "already_processed" -> "Windows already processed this copy"
-                                    else -> "Windows declined this copy"
+                                    "applied_to_os" -> "Copied to the peer clipboard"
+                                    "held_in_inbox" -> "Held in the peer inbox"
+                                    "already_processed" -> "Peer already processed this copy"
+                                    else -> "Peer declined this copy"
                                 }
                                 report(label)
+                            }
+                        }
+                        "clipboard_pull_response" -> {
+                            val pull = link.decodePullResponse(frame)
+                            if (pull.status == "ok" && pull.decoded != null) {
+                                val text = validatedText(pull.decoded)
+                                val decision = FutureTask { accept(peer.id, attempt, pull.decoded, text, forceAutoApply = true) }
+                                main.post(decision)
+                                val outcome = try { decision.get(5, TimeUnit.SECONDS) } finally { decision.cancel(false) }
+                                link.acknowledge(pull.decoded.header, outcome)
+                                main.post {
+                                    val msg = when (outcome) {
+                                        "applied_to_os" -> "Pulled and copied to Android clipboard"
+                                        "held_in_inbox" -> "Pulled to inbox (unlock or tap Apply)"
+                                        else -> "Pull declined ($outcome)"
+                                    }
+                                    pendingPullCallbacks.remove(pull.requestId)?.invoke(msg)
+                                    report(msg)
+                                }
+                            } else {
+                                main.post {
+                                    val msg = if (pull.status == "empty") "No eligible clipboard on peer" else "Pull ${pull.status}"
+                                    pendingPullCallbacks.remove(pull.requestId)?.invoke(msg)
+                                    report(msg)
+                                }
                             }
                         }
                     }
@@ -354,7 +507,7 @@ internal class CompanionState(private val context: Context) {
         }
     }
 
-    private fun accept(id: String, attempt: Attempt, decoded: Decoded, text: String): String {
+    private fun accept(id: String, attempt: Attempt, decoded: Decoded, text: String, forceAutoApply: Boolean = false): String {
         if (sessions[id] !== attempt || !canNetwork() || saved?.receive != true) return "rejected_policy"
         val header = decoded.header
         val now = System.currentTimeMillis()
@@ -364,6 +517,22 @@ internal class CompanionState(private val context: Context) {
         if (!seen.add(id to header.eventId)) return "already_processed"
         if (seen.size > 1000) seen.remove(seen.first())
         clock = maxOf(clock, header.clock)
+
+        if (forceAutoApply || isAutoReceiveEnabled()) {
+            when (backgroundClipboard.writeInBackground(text)) {
+                BackgroundWriteOutcome.APPLIED -> {
+                    pending.remove(id)
+                    report("Auto-copied from peer to Android clipboard")
+                    return "applied_to_os"
+                }
+                BackgroundWriteOutcome.DEFERRED_LOCKED,
+                BackgroundWriteOutcome.DEFERRED_CONFLICT,
+                BackgroundWriteOutcome.FAILED -> {
+                    // Fall through to hold in inbox safely until unlock or explicit apply
+                }
+            }
+        }
+
         val duration = minOf(60_000L, (header.issuedMs - now).coerceAtMost(0) + minOf(120, header.ttl) * 1000)
         val item = Pending(text, header, SystemClock.elapsedRealtime() + duration)
         pending[id] = item
@@ -374,7 +543,7 @@ internal class CompanionState(private val context: Context) {
                 draw()
             }
         }, duration)
-        report("New Windows text is ready to apply")
+        report("New text is ready to apply")
         return "held_in_inbox"
     }
 
@@ -440,6 +609,7 @@ internal class CompanionState(private val context: Context) {
 
     private fun draw() {
         val current = saved
+        val connectedCount = sessions.values.count { it.link != null }
         listener?.invoke(ScreenState(
             current?.identity?.certificate?.id.orEmpty(),
             current?.peers.orEmpty().map { PeerRow(
@@ -447,6 +617,7 @@ internal class CompanionState(private val context: Context) {
                 it.id in disconnected,
             ) },
             selected, selected in pending, current?.paused != false, current?.receive == true, status, current != null,
+            isAutoReceiveEnabled(), isBackgroundServiceEnabled(), isImeAutoSendEnabled(), connectedCount,
         ))
     }
 
