@@ -224,6 +224,11 @@ async def test_chromeos_ws_bridge_pair_bidirectional_sync_and_security_gates(tmp
         conf = await _ws_recv_json(r)
         assert conf["type"] == "pair_confirm"
         assert base64.b64decode(conf["proof_b64"]) == secrets.responder_proof()
+        # Before pair_commit, server must NOT persist trust yet.
+        assert app.trust_store.get(cr_id.device_id) is None
+        await _ws_send_json(w, {"type": "pair_commit"})
+        committed = await _ws_recv_json(r)
+        assert committed == {"type": "pair_committed"}
         w.close()
 
         stored = app.trust_store.get(cr_id.device_id)

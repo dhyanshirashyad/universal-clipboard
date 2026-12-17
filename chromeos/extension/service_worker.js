@@ -22,6 +22,7 @@ let clock = 0;
 let seq = 0;
 let statusText = 'Disconnected';
 let pendingPairing = null;
+let pendingPairingSocket = null;
 const recentEvents = new Map();
 
 async function getState() {
@@ -177,7 +178,8 @@ async function startPairing(host, port, pin) {
             pairRootB64: responderInfo.pairRootB64,
             sas: responderInfo.sas,
           };
-          socket.close();
+          // Keep pairing socket open until user confirms SAS in popup (pair_commit).
+          pendingPairingSocket = socket;
           resolve(pendingPairing);
         } else if (msg.type === 'pair_rejected') {
           socket.close();
@@ -394,13 +396,47 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg.type === 'pair_confirm') {
     (async () => {
-      if (!pendingPairing) return sendResponse({ ok: false });
+      if (!pendingPairing || !pendingPairingSocket || pendingPairingSocket.readyState !== WebSocket.OPEN) {
+        pendingPairing = null;
+        if (pendingPairingSocket) { pendingPairingSocket.close(); pendingPairingSocket = null; }
+        return sendResponse({ ok: false, error: 'pairing_session_expired' });
+      }
+      const sock = pendingPairingSocket;
       const { sas, ...peer } = pendingPairing;
-      pendingPairing = null;
-      await chrome.storage.local.set({ peer });
-      connectPeer();
-      sendResponse({ ok: true });
+      try {
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('pair_commit_timeout')), 5000);
+          sock.onmessage = (ev) => {
+            clearTimeout(timer);
+            const resp = JSON.parse(ev.data);
+            if (resp.type === 'pair_committed') resolve();
+            else reject(new Error(resp.reason || 'pair_rejected'));
+          };
+          sock.send(JSON.stringify({ type: 'pair_commit' }));
+        });
+        sock.close();
+        pendingPairing = null;
+        pendingPairingSocket = null;
+        await chrome.storage.local.set({ peer });
+        connectPeer();
+        sendResponse({ ok: true });
+      } catch (err) {
+        sock.close();
+        pendingPairing = null;
+        pendingPairingSocket = null;
+        sendResponse({ ok: false, error: err.message });
+      }
     })();
+    return true;
+  }
+  if (msg.type === 'pair_cancel') {
+    if (pendingPairingSocket && pendingPairingSocket.readyState === WebSocket.OPEN) {
+      pendingPairingSocket.send(JSON.stringify({ type: 'pair_abort' }));
+      pendingPairingSocket.close();
+    }
+    pendingPairing = null;
+    pendingPairingSocket = null;
+    sendResponse({ ok: true });
     return true;
   }
   if (msg.type === 'toggle_pause') {

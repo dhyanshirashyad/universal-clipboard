@@ -426,8 +426,6 @@ class WebSocketBridgeServer:
             paired_at_iso=datetime.now(timezone.utc).isoformat(),
             platform_family=str(first.get("platform_family", "chromeos"))[:24],
         )
-        self._trust_store.upsert(peer, allow_identity_change=False)
-        self._pairing.cancel_challenge()
         await _write_ws_text(
             writer,
             json.dumps(
@@ -440,6 +438,19 @@ class WebSocketBridgeServer:
                 }
             ),
         )
+        # Hold trust in memory until initiator explicitly confirms SAS via pair_commit.
+        commit_raw = await _read_ws_message(
+            reader,
+            max_bytes=self._config.max_handshake_frame_bytes,
+            timeout=max(5.0, float(challenge.seconds_remaining())),
+        )
+        commit_msg = json.loads(commit_raw)
+        if commit_msg.get("type") != "pair_commit" or not challenge.is_active():
+            await _write_ws_text(writer, json.dumps({"type": "pair_rejected", "reason": "pairing_aborted"}))
+            return
+        self._trust_store.upsert(peer, allow_identity_change=False)
+        self._pairing.cancel_challenge()
+        await _write_ws_text(writer, json.dumps({"type": "pair_committed"}))
 
     async def _handle_sync(
         self, hello: dict[str, Any], reader: asyncio.StreamReader, writer: asyncio.StreamWriter, remote_ip: str

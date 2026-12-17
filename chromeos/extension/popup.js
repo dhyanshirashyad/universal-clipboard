@@ -40,6 +40,9 @@ document.getElementById('pair-btn').addEventListener('click', () => {
 document.getElementById('confirm-btn').addEventListener('click', () => {
   chrome.runtime.sendMessage({ type: 'pair_confirm' }, refresh);
 });
+document.getElementById('cancel-pair-btn').addEventListener('click', () => {
+  chrome.runtime.sendMessage({ type: 'pair_cancel' }, refresh);
+});
 document.getElementById('pause-btn').addEventListener('click', () => {
   chrome.runtime.sendMessage({ type: 'toggle_pause' }, refresh);
 });
