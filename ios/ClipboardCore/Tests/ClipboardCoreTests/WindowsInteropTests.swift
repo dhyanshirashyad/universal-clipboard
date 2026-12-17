@@ -76,10 +76,12 @@ final class WindowsInteropTests: XCTestCase {
         // Cold-connect on-demand pull: copy on Windows while iOS is disconnected, then connect and pull.
         try await fixture.waitForConnections(0)
         XCTAssertEqual(try fixture.request("copy"), "copied")
+        fputs("[interop] cold pull connect\n", stderr)
         let coldPull = try await client.connect(proof.peer, clock: reconnected.clock)
         defer { coldPull.close() }
         try await fixture.waitForConnections(1)
         let pullID = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        fputs("[interop] requestPull\n", stderr)
         try await coldPull.requestPull(id: pullID)
         guard case .pullResponse(let pullResponse) = try await coldPull.receive() else {
             return XCTFail("Expected clipboard_pull_response")
@@ -91,6 +93,7 @@ final class WindowsInteropTests: XCTestCase {
         }
         XCTAssertEqual(utf8(pulledText.text), utf8(expected))
         try await coldPull.acknowledge(pulledText, outcome: .applied)
+        fputs("[interop] revoke\n", stderr)
 
         XCTAssertEqual(try fixture.request("revoke"), "revoked")
         do {
