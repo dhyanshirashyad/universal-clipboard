@@ -148,6 +148,36 @@ final class WireTests: XCTestCase {
         XCTAssertThrowsError(try TextReceipt(header: header, payload: payload))
     }
 
+    func testPullResponseValidation() throws {
+        let header = Header(type: "clipboard_pull_response", eventID: String(repeating: "2", count: 32),
+                            origin: String(repeating: "a", count: 64), target: String(repeating: "b", count: 64),
+                            clock: 4, sequence: 0, issued: 1_800_000_000_000, ttl: 30, session: "", counter: 2)
+        for status in ["available", "empty", "expired", "rejected_policy"] {
+            let payload: WireObject = [
+                "request_id": header.eventID,
+                "responder_device_id": header.origin,
+                "status": status,
+                "lamport_clock": 4,
+            ]
+            XCTAssertEqual(try PullResponse(header: header, payload: payload).status.rawValue, status)
+        }
+        XCTAssertThrowsError(try PullResponse(header: header, payload: [
+            "request_id": String(repeating: "9", count: 32),
+            "responder_device_id": header.origin,
+            "status": "empty",
+        ]))
+        XCTAssertThrowsError(try PullResponse(header: header, payload: [
+            "request_id": header.eventID,
+            "responder_device_id": header.target,
+            "status": "empty",
+        ]))
+        XCTAssertThrowsError(try PullResponse(header: header, payload: [
+            "request_id": header.eventID,
+            "responder_device_id": header.origin,
+            "status": "unknown_status",
+        ]))
+    }
+
     private func unhex(_ text: String) throws -> Data {
         let digits = Array(text.utf8)
         return try Data(stride(from: 0, to: digits.count, by: 2).map { offset in

@@ -835,7 +835,7 @@ class ApplicationController:
             not self.config.sync_enabled
             or self._network_privacy_paused()
             or self._is_admin_locked()
-            or not peer.can_receive
+            or not (peer.allow_send and peer.allow_text)
             or peer.is_trust_expired()
             or self.trust_store.is_blocked(peer.device_id)
             or self.transport.is_peer_paused(peer.device_id)

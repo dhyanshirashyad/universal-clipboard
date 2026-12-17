@@ -215,6 +215,7 @@
 				INFOPLIST_FILE = "Controls/ClipboardControls-Info.plist";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(UCLIP_BUNDLE_ID).controls";
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
 			};
 			name = Debug;
 		};

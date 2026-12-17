@@ -1107,7 +1107,7 @@ class ActivePeerSession:
 
         if PULL_PROFILE not in self.peer_features:
             status, event = "rejected_policy", None
-        elif self.peer.is_trust_expired() or not self.peer.can_receive or self._privacy_paused():
+        elif self.peer.is_trust_expired() or not (self.peer.allow_send and self.peer.allow_text) or self._privacy_paused():
             status, event = "rejected_policy", None
         elif self._on_pull_request is None:
             status, event = "empty", None
@@ -1296,6 +1296,9 @@ class PeerTransportManager:
 
     def peer_states(self) -> dict[str, PeerConnectionStatus]:
         return self._state_tracker.snapshot_all()
+
+    def is_peer_paused(self, device_id: str) -> bool:
+        return device_id in self._paused_peers
 
     def set_battery_saver(self, active: bool) -> None:
         self._battery_saver = bool(active)

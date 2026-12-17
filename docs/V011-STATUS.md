@@ -21,12 +21,20 @@ Branch `v0.11-ios-feasibility`.
 
 ## Physical validation & installation (V0.11E)
 
-Because the owner currently has a Windows laptop and an iPhone (no Mac), physical validation requires either temporary access to a Mac with Xcode 26+ or an owner-authorized Apple Developer Program membership (TestFlight via signed CI):
+Because the owner currently has a Windows laptop and an iPhone (no Mac), physical validation requires either:
 
-1. Open `ios/Companion/UniversalClipboard.xcodeproj` in Xcode on a Mac.
-2. Select the owner's Personal Team (or paid team) with Automatic Signing on **both** `UniversalClipboard` and `ClipboardControls` targets, and set `UCLIP_BUNDLE_ID` (e.g., `com.<owner>.uclip`) if `org.uclip.companion` conflicts; `ClipboardControls` derives `$(UCLIP_BUNDLE_ID).controls` and both share `$(AppIdentifierPrefix)org.uclip.companion.shared` Keychain access group.
-3. Enable **Developer Mode** on the iPhone, trust the developer certificate, and run `UniversalClipboard` (Personal Team profiles expire after 7 days).
-4. Pair with Windows (`Add Device → Show Android QR → Copy Pairing URI`), grant Local Network permission, then add **Send Clipboard** and **Receive Clipboard** in Control Center (and test Shortcuts **Get Clipboard → Send Clipboard to Windows** / **Receive Clipboard from Windows** if iOS blocks background extension pasteboard reads).
+- **Option A — Temporary Mac access (Personal Team or paid team):**
+  1. Open `ios/Companion/UniversalClipboard.xcodeproj` in Xcode 26+ on the Mac.
+  2. Select Automatic Signing and the owner's team on **both** `UniversalClipboard` and `ClipboardControls` targets; override `UCLIP_BUNDLE_ID` (e.g. `com.<owner>.uclip`) if `org.uclip.companion` conflicts (`ClipboardControls` derives `$(UCLIP_BUNDLE_ID).controls` and both share `$(AppIdentifierPrefix)org.uclip.companion.shared` Keychain access group).
+  3. Enable **Developer Mode** on the iPhone, trust the developer certificate, and run `UniversalClipboard` (free Personal Team profiles expire after 7 days).
+- **Option B — Owner-authorized TestFlight via hosted macOS CI (no Mac required):**
+  1. With an authorized Apple Developer Program membership, register App IDs for `<bundle-id>` and `<bundle-id>.controls` with Keychain Sharing enabled, plus an App Store Connect API key and distribution certificate/provisioning profiles stored as GitHub Actions secrets.
+  2. Add a signed `xcodebuild archive` + `xcodebuild -exportArchive` + `xcrun altool` / App Store Connect upload step to build the `.ipa` on macOS CI and distribute to the iPhone via TestFlight.
+
+**Hardware test matrix (pending physical device):**
+1. Pair with Windows (`Add Device → Show Android QR → Copy Pairing URI`), grant Local Network permission, and verify foreground Send (`UIPasteControl`) and Apply.
+2. Add **Send Clipboard** and **Receive Clipboard** in Control Center and test both directions while the companion is **backgrounded**, **suspended**, and **force-quit**. Record any paste consent prompts, foregrounding behavior, or extension pasteboard restrictions.
+3. Test the Shortcuts fallback (**Get Clipboard → Send Clipboard to Windows** and **Receive Clipboard from Windows**) from Control Center if background extension pasteboard reads are restricted.
 
 ## Apple interoperability request draft (not submitted)
 

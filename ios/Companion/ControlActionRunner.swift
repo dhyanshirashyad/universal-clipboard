@@ -125,10 +125,13 @@ enum ControlActionRunner {
 
     @MainActor
     private static func loadSelectedPeer() throws -> (CompanionCredentials, TrustedPeer) {
-        guard UIApplication.shared.isProtectedDataAvailable else {
+        let credentials: CompanionCredentials?
+        do {
+            credentials = try KeychainVault.load()
+        } catch {
             throw ControlFailure("Unlock your device to use Universal Clipboard.")
         }
-        guard let credentials = try KeychainVault.load() else {
+        guard let credentials else {
             throw ControlFailure("Open Universal Clipboard and pair a Windows device first.")
         }
         guard !credentials.paused else {
