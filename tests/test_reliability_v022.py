@@ -196,7 +196,7 @@ async def test_power_sleep_wake_lock_unlock_and_sync_recovery(tmp_path):
     await b.start_async()
     try:
         ch = a.start_pairing()
-        await b.transport.pair_with_peer("127.0.0.1", port_a, ch.pin)
+        await b.transport.pair_with_peer("127.0.0.1", port_a, ch.pin, confirm_sas=lambda *_: True)
         await asyncio.sleep(0.15)
         assert len(a.snapshot().active_sessions) == 1
 
@@ -272,7 +272,7 @@ async def test_reconnection_respects_temp_disconnect_and_recovers_after_peer_res
     await b1.start_async()
     try:
         ch = a.start_pairing()
-        await b1.transport.pair_with_peer("127.0.0.1", port_a, ch.pin)
+        await b1.transport.pair_with_peer("127.0.0.1", port_a, ch.pin, confirm_sas=lambda *_: True)
         await asyncio.sleep(0.15)
         b_id = b1.identity.device_id
         assert len(a.snapshot().active_sessions) == 1
@@ -322,9 +322,9 @@ async def test_three_node_chain_non_forwarding_and_offline_discard(tmp_path):
     try:
         # Pair A -> B and C -> B so B bridges both.
         ch1 = b.start_pairing()
-        await a.transport.pair_with_peer("127.0.0.1", port_b, ch1.pin)
+        await a.transport.pair_with_peer("127.0.0.1", port_b, ch1.pin, confirm_sas=lambda *_: True)
         ch2 = b.start_pairing()
-        await c.transport.pair_with_peer("127.0.0.1", port_b, ch2.pin)
+        await c.transport.pair_with_peer("127.0.0.1", port_b, ch2.pin, confirm_sas=lambda *_: True)
         await asyncio.sleep(0.15)
         assert len(b.snapshot().active_sessions) == 2
 

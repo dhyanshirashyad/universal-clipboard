@@ -1598,6 +1598,7 @@ class ApplicationController:
                 self.ws_bridge.set_sync_paused(not sync_enabled)
             if not sync_enabled:
                 self.sync_engine.clear_pull_candidate()
+                self.transport.purge_all_outbound_queues()
                 if self._loop is not None and self._loop.is_running():
                     self._loop.call_soon_threadsafe(self.file_manager.cancel_all, "Synchronization paused")
             elif not was_sync_enabled:
@@ -1616,6 +1617,7 @@ class ApplicationController:
             self.config.send_enabled = send_enabled
             if not send_enabled:
                 self.sync_engine.clear_pull_candidate()
+                self.transport.purge_all_outbound_queues()
             elif not was_send_enabled and send_enabled:
                 self.sync_engine.establish_clipboard_baseline()
         if receive_enabled is not None:

@@ -46,7 +46,7 @@ async def wait_for(check, timeout: float = 4) -> None:
 
 async def pair(a: ApplicationController, b: ApplicationController) -> None:
     challenge = a.start_pairing()
-    await b.transport.pair_with_peer("127.0.0.1", a.transport.bound_port, challenge.pin)
+    await b.transport.pair_with_peer("127.0.0.1", a.transport.bound_port, challenge.pin, confirm_sas=lambda *_: True)
     await wait_for(lambda: bool(a.transport.active_sessions() and b.transport.active_sessions()))
 
 

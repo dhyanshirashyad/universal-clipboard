@@ -97,7 +97,7 @@ def test_win32_gui_wm_close_preserves_live_clipboard_sync_and_tray(tmp_path):
         try:
             time.sleep(0.5)
             ch = ctrl_a.start_pairing()
-            ctrl_b.pair_with_sync("127.0.0.1", port_a, ch.pin)
+            ctrl_b.pair_with_sync("127.0.0.1", port_a, ch.pin, confirm_sas=lambda *_: True)
             dl = time.monotonic() + 4.0
             while time.monotonic() < dl:
                 if ctrl_a.snapshot().active_sessions and ctrl_b.snapshot().active_sessions:
@@ -213,7 +213,7 @@ async def test_offline_clipboard_replay_blocked_across_disconnect_pause_restart_
 
     try:
         ch = a.start_pairing()
-        await b.transport.pair_with_peer("127.0.0.1", port_a, ch.pin)
+        await b.transport.pair_with_peer("127.0.0.1", port_a, ch.pin, confirm_sas=lambda *_: True)
         await asyncio.sleep(0.15)
         b_id = b.identity.device_id
         a_id = a.identity.device_id
@@ -352,7 +352,7 @@ async def test_expanded_sensitive_credential_detection_and_low_false_positives(t
 
     try:
         ch = a.start_pairing()
-        await b.transport.pair_with_peer("127.0.0.1", port_a, ch.pin)
+        await b.transport.pair_with_peer("127.0.0.1", port_a, ch.pin, confirm_sas=lambda *_: True)
         await asyncio.sleep(0.15)
 
         # Every synthetic secret MUST be blocked in plain text AND inside HTML/RTF rich bundles.
@@ -406,7 +406,7 @@ def test_gui_main_window_and_settings_revoke_trust_e2e(tmp_path):
 
     try:
         ch = ctrl_a.start_pairing()
-        ctrl_b.pair_with_sync("127.0.0.1", port_a, ch.pin)
+        ctrl_b.pair_with_sync("127.0.0.1", port_a, ch.pin, confirm_sas=lambda *_: True)
         dl = time.monotonic() + 4.0
         while time.monotonic() < dl:
             gui_a.app.processEvents()

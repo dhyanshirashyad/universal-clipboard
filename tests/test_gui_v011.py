@@ -64,7 +64,7 @@ def test_simplified_gui_two_instances_pairing_inbox_settings_and_dev(tmp_path):
 
         # Guided pairing + two-instance encrypted connection.
         ch = ctrl_a.start_pairing()
-        peer, sas = ctrl_b.pair_with_sync("127.0.0.1", port_a, ch.pin)
+        peer, sas = ctrl_b.pair_with_sync("127.0.0.1", port_a, ch.pin, confirm_sas=lambda *_: True)
         assert len(sas) == 6
         assert peer.is_simulated is True
 

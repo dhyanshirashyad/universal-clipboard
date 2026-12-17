@@ -132,7 +132,7 @@ async def test_e2e_pairing_after_local_copies_and_peer_restart(tmp_path):
         assert a.sync_engine.lamport_clock == 4
 
         ch = a.start_pairing()
-        await b.transport.pair_with_peer("127.0.0.1", port_a, ch.pin)
+        await b.transport.pair_with_peer("127.0.0.1", port_a, ch.pin, confirm_sas=lambda *_: True)
 
         # Wait briefly for encrypted sync_ready to propagate clock floor A -> B.
         for _ in range(30):

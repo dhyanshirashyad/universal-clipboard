@@ -629,6 +629,8 @@ class ActivePeerSession:
                     if (
                         queue_age > max_age
                         or self._closed
+                        or not self.config.sync_enabled
+                        or not self.config.send_enabled
                         or self.peer.suspended
                         or self.peer.is_trust_expired()
                         or not self.peer.allow_send
@@ -1362,7 +1364,7 @@ class PeerTransportManager:
         out: list[tuple[str, str, bool]] = []
         now_ms = int(time.time() * 1000)
         for device_id, session in list(self._sessions.items()):
-            if session._closed or session.text_only or device_id in self._paused_peers:
+            if session._closed or session.text_only or FILES_PROFILE not in session.peer_features or device_id in self._paused_peers:
                 continue
             peer = self._trust_store.get(device_id)
             if peer is not None and not peer.suspended and not peer.is_trust_expired(now_ms):
@@ -1389,7 +1391,7 @@ class PeerTransportManager:
         payload: dict[str, Any],
     ) -> bool:
         session = self._sessions.get(peer_device_id)
-        if session is None or session._closed or session.text_only or peer_device_id in self._paused_peers:
+        if session is None or session._closed or session.text_only or FILES_PROFILE not in session.peer_features or peer_device_id in self._paused_peers:
             return False
         peer = self._trust_store.get(peer_device_id)
         if peer is None or peer.is_trust_expired():
@@ -1412,7 +1414,7 @@ class PeerTransportManager:
         payload: dict[str, Any],
     ) -> None:
         session = self._sessions.get(peer_device_id)
-        if session is None or session._closed or session.text_only or peer_device_id in self._paused_peers:
+        if session is None or session._closed or session.text_only or FILES_PROFILE not in session.peer_features or peer_device_id in self._paused_peers:
             raise RuntimeError("Peer disconnected during file transfer")
         peer = self._trust_store.get(peer_device_id)
         if peer is None or peer.is_trust_expired() or peer.suspended or not peer.allow_send or self._privacy_paused():
@@ -1687,7 +1689,7 @@ class PeerTransportManager:
         now_ms = int(time.time() * 1000)
         msg_id = str(payload.get("item_id") or (payload.get("item") or {}).get("item_id") or uuid.uuid4().hex[:12])
         for device_id, session in list(self._sessions.items()):
-            if session._closed or session.text_only or device_id in self._paused_peers:
+            if session._closed or session.text_only or FILES_PROFILE not in session.peer_features or device_id in self._paused_peers:
                 continue
             peer = self._trust_store.get(device_id)
             if (
@@ -1699,6 +1701,11 @@ class PeerTransportManager:
             if session.enqueue_file_control(msg_type, msg_id, payload):
                 sent += 1
         return sent
+
+    def purge_all_outbound_queues(self) -> None:
+        """Immediately drop all queued unsent clipboard events across active sessions."""
+        for session in list(self._sessions.values()):
+            session.purge_outbound_queue()
 
     def refresh_live_peer(self, device_id: str) -> None:
         """Apply updated trust-store permissions/suspension immediately onto an active session."""
@@ -2221,6 +2228,8 @@ class PeerTransportManager:
         """Actively pair with a remote instance listening at `(host, port)` using one-time `pin`."""
         if not self._pairing_allowed():
             raise PairingError("Unlock privacy controls before pairing")
+        if not expected_fingerprint and confirm_sas is None:
+            raise PairingError("Unpinned pairing requires explicit SAS confirmation")
         reader, writer = await asyncio.wait_for(
             asyncio.open_connection(host, port, ssl=self._client_ssl, server_hostname="localhost"),
             timeout=self._config.connect_timeout_seconds,

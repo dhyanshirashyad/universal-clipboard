@@ -189,7 +189,7 @@ def test_background_sync_hide_to_tray_single_instance_restore_and_clean_exit(tmp
 
         # Pair B -> A and verify pairing notification WITHOUT leaking clipboard text
         ch = ctrl_a.start_pairing()
-        ctrl_b.pair_with_sync("127.0.0.1", port_a, ch.pin)
+        ctrl_b.pair_with_sync("127.0.0.1", port_a, ch.pin, confirm_sas=lambda *_: True)
         assert _wait_tk(gui_a, lambda: len(ctrl_a.snapshot().active_sessions) == 1)
         initial_sid = ctrl_a.snapshot().active_sessions[0].session_id
         assert any(t == "Device Paired" and "TrayNodeB" in m for t, m, _ in notifications)

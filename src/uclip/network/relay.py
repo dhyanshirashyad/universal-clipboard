@@ -62,14 +62,20 @@ def create_relay_server_ssl_context(identity: DeviceIdentity) -> ssl.SSLContext:
     return identity.create_tls_context(is_server=True)
 
 
-def create_relay_client_ssl_context(identity: DeviceIdentity | None = None) -> ssl.SSLContext:
-    """Create a TLS 1.3 client SSLContext for encrypted RelayClient control connections."""
+def create_relay_client_ssl_context(
+    identity: DeviceIdentity | None = None,
+    *,
+    verify_hostname: bool = True,
+    cafile: str | None = None,
+    cadata: str | None = None,
+) -> ssl.SSLContext:
+    """Create a TLS 1.3 client SSLContext with server certificate and hostname verification."""
     if identity is not None:
         return identity.create_tls_context(is_server=False)
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=cafile, cadata=cadata)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+    ctx.check_hostname = verify_hostname
+    ctx.verify_mode = ssl.CERT_REQUIRED
     return ctx
 
 
@@ -349,13 +355,14 @@ class RelayServer:
                 await _write_ctrl(writer, {"type": "relay_paired", "session_id": session_id})
                 await _write_ctrl(resp_writer, {"type": "relay_paired", "session_id": session_id})
                 keep_open = True
-                tunnel_task = asyncio.create_task(
-                    asyncio.gather(
+                async def _run_tunnel() -> None:
+                    await asyncio.gather(
                         _pipe_streams(reader, resp_writer, self._on_relayed_bytes),
                         _pipe_streams(resp_reader, writer, self._on_relayed_bytes),
                         return_exceptions=True,
                     )
-                )
+
+                tunnel_task = asyncio.create_task(_run_tunnel())
                 async with self._lock:
                     self._tunnel_tasks.add(tunnel_task)
                 try:

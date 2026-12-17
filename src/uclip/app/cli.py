@@ -26,6 +26,7 @@ def _build_config_from_args(args: argparse.Namespace) -> AppConfig:
         enable_mdns=not args.no_mdns,
         enable_ws_bridge=bool(getattr(args, "enable_ws_bridge", False)),
         listen_ws_port=int(getattr(args, "ws_port", 47832)),
+        ws_listen_host=str(getattr(args, "ws_listen_host", "127.0.0.1")),
         auto_apply_remote=not getattr(args, "inbox_only", False),
         redact_clipboard_in_logs=not getattr(args, "unsafe_debug_logs", False),
     )
@@ -336,6 +337,12 @@ def build_parser() -> argparse.ArgumentParser:
         )
         p.add_argument("--no-mdns", action="store_true", help="Disable mDNS multicast discovery")
         p.add_argument("--enable-ws-bridge", action="store_true", help="Enable authenticated WebSocket bridge for ChromeOS")
+        p.add_argument(
+            "--ws-host",
+            dest="ws_listen_host",
+            default="127.0.0.1",
+            help="WebSocket bridge bind host (default 127.0.0.1 loopback; set LAN IP or 0.0.0.0 explicitly for separate Chromebook)",
+        )
         p.add_argument("--ws-port", type=int, default=47832, help="WebSocket bridge listen port (default 47832)")
         p.add_argument("--inbox-only", action="store_true", help="Hold incoming items in Inbox instead of auto-applying")
         p.add_argument("--unsafe-debug-logs", action="store_true", help="Disable clipboard log redaction (debug only)")

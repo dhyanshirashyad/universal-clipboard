@@ -68,7 +68,10 @@ async def test_h07_n05_tls_relay_and_v2_replay_window(tmp_path):
 
     # 3) Encrypted TLS 1.3 RelayServer + RelayClient end-to-end tunnel works and shuts down deterministically
     srv_ctx = create_relay_server_ssl_context(id_srv)
-    cli_ctx = create_relay_client_ssl_context()
+    cli_ctx = create_relay_client_ssl_context(
+        verify_hostname=False,
+        cadata=ssl.DER_cert_to_PEM_cert(id_srv.cert_der),
+    )
     relay = RelayServer("127.0.0.1", 0, auth_token="tok-tls", max_sessions=1, ssl_context=srv_ctx)
     port = await relay.start()
     stop_ev = asyncio.Event()

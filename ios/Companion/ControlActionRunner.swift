@@ -89,6 +89,9 @@ enum ControlActionRunner {
             case .rejected:
                 return ("Windows policy or privacy mode blocked retrieval.", nil)
             case .available:
+                if expectedEventID.isEmpty {
+                    return ("Pull response missing event binding.", nil)
+                }
                 break
             case .none:
                 return ("No response from Windows.", nil)

@@ -92,7 +92,7 @@ async def _create_mesh_cluster(
         for i in range(count):
             for j in range(i + 1, count):
                 ch = ctrls[i].start_pairing()
-                await ctrls[j].transport.pair_with_peer("127.0.0.1", ports[i], ch.pin)
+                await ctrls[j].transport.pair_with_peer("127.0.0.1", ports[i], ch.pin, confirm_sas=lambda *_: True)
     else:
         # Pre-generate independent identities & explicit pairwise shared secrets before start_async.
         identities: list[DeviceIdentity] = []
@@ -217,7 +217,7 @@ async def test_five_device_mesh_sync_wire_cache_and_non_forwarding(tmp_path):
     try:
         # Pair EdgeNode5 ONLY with MeshNode0 (Nodes 1..4 do NOT trust EdgeNode5).
         ch = ctrls[0].start_pairing()
-        await extra_ctrl.transport.pair_with_peer("127.0.0.1", ports[0], ch.pin)
+        await extra_ctrl.transport.pair_with_peer("127.0.0.1", ports[0], ch.pin, confirm_sas=lambda *_: True)
         for _ in range(60):
             if len(ctrls[0].snapshot().active_sessions) == 5 and len(extra_ctrl.snapshot().active_sessions) == 1:
                 break
@@ -458,7 +458,7 @@ async def test_persistent_blocking_unblock_and_peer_bounds(tmp_path):
         # Attempting to pair again with Node 0 while blocked MUST fail even with valid PIN!
         ch = ctrls[0].start_pairing()
         with pytest.raises(PairingError, match="blocked"):
-            await ctrls[1].transport.pair_with_peer("127.0.0.1", ports[0], ch.pin)
+            await ctrls[1].transport.pair_with_peer("127.0.0.1", ports[0], ch.pin, confirm_sas=lambda *_: True)
         assert ctrls[0].snapshot().blocked_rejections >= 1
     finally:
         await _stop_cluster(ctrls)
@@ -494,7 +494,7 @@ async def test_persistent_blocking_unblock_and_peer_bounds(tmp_path):
         await c1_re.transport.revoke_peer(id_a)
         ch2 = c0_re.start_pairing()
         with pytest.raises(PairingError, match="blocked"):
-            await c1_re.transport.pair_with_peer("127.0.0.1", port0_re, ch2.pin)
+            await c1_re.transport.pair_with_peer("127.0.0.1", port0_re, ch2.pin, confirm_sas=lambda *_: True)
 
         # Unblock B -> clears blocklist, still does NOT auto-trust B (0 sessions until fresh pairing).
         assert c0_re.transport.unblock_peer(id_b)
@@ -504,7 +504,7 @@ async def test_persistent_blocking_unblock_and_peer_bounds(tmp_path):
 
         # Explicit fresh pairing succeeds after unblock!
         ch3 = c0_re.start_pairing()
-        await c1_re.transport.pair_with_peer("127.0.0.1", port0_re, ch3.pin)
+        await c1_re.transport.pair_with_peer("127.0.0.1", port0_re, ch3.pin, confirm_sas=lambda *_: True)
         for _ in range(50):
             if c0_re.snapshot().active_sessions and c1_re.snapshot().active_sessions:
                 break
@@ -549,7 +549,7 @@ async def test_persistent_blocking_unblock_and_peer_bounds(tmp_path):
     try:
         ch_cap = cap_nodes[0].start_pairing()
         with pytest.raises(PairingError, match="Maximum paired"):
-            await extra_c.transport.pair_with_peer("127.0.0.1", cap_ports[0], ch_cap.pin)
+            await extra_c.transport.pair_with_peer("127.0.0.1", cap_ports[0], ch_cap.pin, confirm_sas=lambda *_: True)
     finally:
         await _stop_cluster([*cap_nodes, extra_c])
 

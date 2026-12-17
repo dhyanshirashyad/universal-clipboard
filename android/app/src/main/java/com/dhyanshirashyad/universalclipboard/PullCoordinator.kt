@@ -20,7 +20,7 @@ internal sealed class PullResponseDisposition {
     object IgnoredUnknown : PullResponseDisposition()
     data class SessionMismatch(val callback: ((String) -> Unit)?) : PullResponseDisposition()
     data class MissingEventBinding(val callback: ((String) -> Unit)?) : PullResponseDisposition()
-    data class Armed(val grant: ArmedPullGrant) : PullResponseDisposition()
+    data class Armed(val grant: ArmedPullGrant, val supersededCallback: ((String) -> Unit)? = null) : PullResponseDisposition()
     data class CompletedNonAvailable(val status: String, val callback: ((String) -> Unit)?) : PullResponseDisposition()
 }
 
@@ -65,7 +65,7 @@ internal class PullCoordinator(
         eventId: String,
     ): PullResponseDisposition {
         val req = pendingPulls.remove(requestId) ?: return PullResponseDisposition.IgnoredUnknown
-        if (currentGeneration == null || currentGeneration != req.generation) {
+        if (req.peerId != peerId || currentGeneration == null || currentGeneration != req.generation) {
             return PullResponseDisposition.SessionMismatch(req.callback)
         }
         if (status != "available") {
@@ -74,6 +74,7 @@ internal class PullCoordinator(
         if (eventId.isEmpty()) {
             return PullResponseDisposition.MissingEventBinding(req.callback)
         }
+        val superseded = armedPulls.remove(peerId to eventId)?.callback
         val grant = ArmedPullGrant(
             requestId = req.requestId,
             peerId = peerId,
@@ -83,7 +84,7 @@ internal class PullCoordinator(
             expiresAtMs = elapsedMs() + 5_000L,
         )
         armedPulls[peerId to eventId] = grant
-        return PullResponseDisposition.Armed(grant)
+        return PullResponseDisposition.Armed(grant, superseded)
     }
 
     fun onIncomingEvent(

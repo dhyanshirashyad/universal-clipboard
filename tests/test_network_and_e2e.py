@@ -52,7 +52,7 @@ async def test_e2e_bidirectional_unicode_rapid_and_simultaneous(tmp_path):
     b, _port_b = await _make_node(tmp_path, "NodeB")
     try:
         ch = a.start_pairing()
-        await b.transport.pair_with_peer("127.0.0.1", port_a, ch.pin)
+        await b.transport.pair_with_peer("127.0.0.1", port_a, ch.pin, confirm_sas=lambda *_: True)
         assert await _wait_until(lambda: a.transport.is_connected(b.identity.device_id))
 
         # 1. Unicode + multiline + emoji + combining marks (preserving exact NFC/NFD!)
@@ -87,7 +87,7 @@ async def test_unauthorized_peer_revocation_and_malformed_frames(tmp_path):
     c, _ = await _make_node(tmp_path, "RogueC")
     try:
         ch = a.start_pairing()
-        await b.transport.pair_with_peer("127.0.0.1", port_a, ch.pin)
+        await b.transport.pair_with_peer("127.0.0.1", port_a, ch.pin, confirm_sas=lambda *_: True)
         assert await _wait_until(lambda: a.transport.is_connected(b.identity.device_id))
 
         # Rogue Node C (unpaired) attempts to connect directly on sync channel -> rejected!
@@ -136,7 +136,7 @@ async def test_disconnect_and_automatic_reconnection(tmp_path):
     b, port_b = await _make_node(tmp_path, "NodeB")
     try:
         ch = a.start_pairing()
-        await b.transport.pair_with_peer("127.0.0.1", port_a, ch.pin)
+        await b.transport.pair_with_peer("127.0.0.1", port_a, ch.pin, confirm_sas=lambda *_: True)
         assert await _wait_until(lambda: a.transport.is_connected(b.identity.device_id))
 
         # Stop Node B completely to simulate network loss / sleep.
@@ -161,7 +161,7 @@ async def test_latency_measurement_synthetic_20_items(tmp_path):
     b, _ = await _make_node(tmp_path, "NodeB")
     try:
         ch = a.start_pairing()
-        await b.transport.pair_with_peer("127.0.0.1", port_a, ch.pin)
+        await b.transport.pair_with_peer("127.0.0.1", port_a, ch.pin, confirm_sas=lambda *_: True)
         assert await _wait_until(lambda: a.transport.is_connected(b.identity.device_id))
 
         latencies_ms: list[float] = []

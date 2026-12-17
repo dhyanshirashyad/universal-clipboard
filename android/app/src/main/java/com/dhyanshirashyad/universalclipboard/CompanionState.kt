@@ -72,8 +72,10 @@ internal class CompanionState(private val context: Context) {
         elapsedMs = { SystemClock.elapsedRealtime() },
         wallClockMs = { System.currentTimeMillis() },
     )
-    private val pullTimeouts = mutableMapOf<String, Runnable>()
-    private val grantTimeouts = mutableMapOf<Pair<String, String>, Runnable>()
+    private data class PullTimeout(val peerId: String, val generation: Long, val runnable: Runnable)
+
+    private val pullTimeouts = mutableMapOf<String, PullTimeout>()
+    private val grantTimeouts = mutableMapOf<Pair<String, String>, PullTimeout>()
     private var nextSessionGen = 1L
     private var pairing: Socket? = null
     private var selected: String? = null
@@ -239,7 +241,7 @@ internal class CompanionState(private val context: Context) {
             pullCoordinator.expireRequest(requestId)?.invoke("Pull request timed out")
         }
         pullCoordinator.registerRequest(requestId, targetId, sessionGen, onResult)
-        pullTimeouts[requestId] = timeoutTask
+        pullTimeouts[requestId] = PullTimeout(targetId, sessionGen, timeoutTask)
         main.postDelayed(timeoutTask, 12_000)
         report("Pulling latest clipboard…")
         io.execute {
@@ -247,7 +249,7 @@ internal class CompanionState(private val context: Context) {
                 link.requestPull(requestId, clock)
             } catch (_: Exception) {
                 main.post {
-                    pullTimeouts.remove(requestId)?.let(main::removeCallbacks)
+                    pullTimeouts.remove(requestId)?.let { main.removeCallbacks(it.runnable) }
                     pullCoordinator.failRequest(requestId)?.invoke("Pull request failed")
                 }
                 attempt.socket.close()
@@ -489,7 +491,7 @@ internal class CompanionState(private val context: Context) {
                         "clipboard_pull_response" -> {
                             val pull = link.decodePullResponse(frame)
                             main.post {
-                                pullTimeouts.remove(pull.requestId)?.let(main::removeCallbacks)
+                                pullTimeouts.remove(pull.requestId)?.let { main.removeCallbacks(it.runnable) }
                                 val activeGen = if (sessions[peer.id] === attempt) attempt.generation else null
                                 when (val disp = pullCoordinator.onPullResponse(pull.requestId, peer.id, activeGen, pull.status, pull.eventId)) {
                                     is PullResponseDisposition.IgnoredUnknown -> Unit
@@ -512,8 +514,9 @@ internal class CompanionState(private val context: Context) {
                                         report(msg)
                                     }
                                     is PullResponseDisposition.Armed -> {
+                                        disp.supersededCallback?.invoke("Superseded by newer pull request")
                                         val key = peer.id to disp.grant.expectedEventId
-                                        grantTimeouts.remove(key)?.let(main::removeCallbacks)
+                                        grantTimeouts.remove(key)?.let { main.removeCallbacks(it.runnable) }
                                         val grantTimeout = Runnable {
                                             grantTimeouts.remove(key)
                                             val expiredCb = pullCoordinator.expireGrant(peer.id, disp.grant.expectedEventId)
@@ -523,7 +526,7 @@ internal class CompanionState(private val context: Context) {
                                                 report(msg)
                                             }
                                         }
-                                        grantTimeouts[key] = grantTimeout
+                                        grantTimeouts[key] = PullTimeout(peer.id, disp.grant.generation, grantTimeout)
                                         main.postDelayed(grantTimeout, 5_000L)
                                         report("Receiving pulled clipboard…")
                                     }
@@ -542,7 +545,7 @@ internal class CompanionState(private val context: Context) {
 
     private fun handleIncomingEvent(id: String, attempt: Attempt, decoded: Decoded, text: String): String {
         val header = decoded.header
-        grantTimeouts.remove(id to header.eventId)?.let(main::removeCallbacks)
+        grantTimeouts.remove(id to header.eventId)?.let { main.removeCallbacks(it.runnable) }
         val sessionActive = sessions[id] === attempt
         val disp = pullCoordinator.onIncomingEvent(
             peerId = id,
@@ -604,20 +607,20 @@ internal class CompanionState(private val context: Context) {
     }
 
     private fun cancelPullsForPeer(peerId: String, generation: Long? = null, message: String = "Disconnected before pull completed") {
-        pullTimeouts.entries.iterator().let { it ->
-            while (it.hasNext()) {
-                val (reqId, task) = it.next()
-                main.removeCallbacks(task)
-                // Clean up matching timeouts; PullCoordinator returns all cancelled callbacks.
+        val reqIt = pullTimeouts.entries.iterator()
+        while (reqIt.hasNext()) {
+            val entry = reqIt.next().value
+            if (entry.peerId == peerId && (generation == null || entry.generation == generation)) {
+                main.removeCallbacks(entry.runnable)
+                reqIt.remove()
             }
         }
-        grantTimeouts.entries.iterator().let { it ->
-            while (it.hasNext()) {
-                val (key, task) = it.next()
-                if (key.first == peerId) {
-                    main.removeCallbacks(task)
-                    it.remove()
-                }
+        val grantIt = grantTimeouts.entries.iterator()
+        while (grantIt.hasNext()) {
+            val entry = grantIt.next().value
+            if (entry.peerId == peerId && (generation == null || entry.generation == generation)) {
+                main.removeCallbacks(entry.runnable)
+                grantIt.remove()
             }
         }
         pullCoordinator.cancelForPeer(peerId, generation).forEach { it.invoke(message) }

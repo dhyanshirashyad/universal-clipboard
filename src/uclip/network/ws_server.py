@@ -622,6 +622,7 @@ class WebSocketBridgeServer:
                 or self._trust_store.is_blocked(peer_id)
                 or live_peer.is_trust_expired()
                 or self._sync_paused
+                or self._is_peer_paused(peer_id)
             ):
                 break
             msg = json.loads(raw)

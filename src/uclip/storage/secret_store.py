@@ -25,6 +25,21 @@ import sys
 
 if sys.platform == "win32":
     from ctypes import wintypes
+
+    class _DATA_BLOB(ctypes.Structure):
+        _fields_ = [
+            ("cbData", wintypes.DWORD),
+            ("pbData", ctypes.POINTER(ctypes.c_byte)),
+        ]
+
+    _CRYPTPROTECT_UI_FORBIDDEN = 0x1
+    _DPAPI_ENTROPY = b"uclip-v1-dpapi-entropy"
+
+    def _bytes_to_blob(data: bytes) -> tuple[_DATA_BLOB, ctypes.Array[ctypes.c_byte] | None]:
+        if not data:
+            return _DATA_BLOB(0, None), None
+        buf = (ctypes.c_byte * len(data)).from_buffer_copy(data)
+        return _DATA_BLOB(len(data), buf), buf
 else:  # pragma: no cover - POSIX platforms
     wintypes = None  # type: ignore[assignment]
 
@@ -55,24 +70,6 @@ def _validate_secret_name(name: str) -> str:
     if not name or not all(ch.isalnum() or ch in ("-", "_", ".") for ch in name):
         raise ValueError(f"Invalid secret name: {name!r}")
     return name
-
-
-class _DATA_BLOB(ctypes.Structure):
-    _fields_ = [
-        ("cbData", wintypes.DWORD),
-        ("pbData", ctypes.POINTER(ctypes.c_byte)),
-    ]
-
-
-_CRYPTPROTECT_UI_FORBIDDEN = 0x1
-_DPAPI_ENTROPY = b"uclip-v1-dpapi-entropy"
-
-
-def _bytes_to_blob(data: bytes) -> tuple[_DATA_BLOB, ctypes.Array[ctypes.c_byte] | None]:
-    if not data:
-        return _DATA_BLOB(0, None), None
-    buf = (ctypes.c_byte * len(data)).from_buffer_copy(data)
-    return _DATA_BLOB(len(data), buf), buf
 
 
 class WindowsDpapiSecretStore(SecretStore):

@@ -437,6 +437,9 @@ class SyncEngine:
             return None
 
         source_app = self._source_app_for_sequence(bundle.sequence_number)
+        # Always record the fresh local-copy timestamp regardless of outbound send/exclusion policy (D02).
+        with self._lock:
+            self._last_local_copy_monotonic = time.monotonic()
 
         # Check Private Copy Mode / Single-Shot Private Copy cleanly before sync or history.
         with self._lock:

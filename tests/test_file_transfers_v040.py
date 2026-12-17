@@ -130,7 +130,7 @@ async def _pair_connected_virtual(
     await ctrl_b.start_async()
 
     ch = ctrl_a.start_pairing()
-    await ctrl_b.transport.pair_with_peer("127.0.0.1", port_a, ch.pin)
+    await ctrl_b.transport.pair_with_peer("127.0.0.1", port_a, ch.pin, confirm_sas=lambda *_: True)
     for _ in range(60):
         if ctrl_a.snapshot().active_sessions and ctrl_b.snapshot().active_sessions:
             break
@@ -683,7 +683,7 @@ def test_gui_file_transfers_card_and_settings_persistence(tmp_path):
     gui_b = UniversalClipboardGUI(ctrl_b, initial_theme="light", enable_tray=False)
     try:
         ch = ctrl_a.start_pairing()
-        ctrl_b.pair_with_sync("127.0.0.1", port_a, ch.pin)
+        ctrl_b.pair_with_sync("127.0.0.1", port_a, ch.pin, confirm_sas=lambda *_: True)
         dl = time.monotonic() + 5.0
         while time.monotonic() < dl:
             if ctrl_a.snapshot().active_sessions and ctrl_b.snapshot().active_sessions:

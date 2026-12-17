@@ -175,7 +175,7 @@ async def test_e2e_rich_text_chunked_large_png_and_security_rejections(tmp_path)
     await b.start_async()
     try:
         ch = a.start_pairing()
-        await b.transport.pair_with_peer("127.0.0.1", port_a, ch.pin)
+        await b.transport.pair_with_peer("127.0.0.1", port_a, ch.pin, confirm_sas=lambda *_: True)
         await asyncio.sleep(0.15)
 
         # 1. Multi-format Rich Text (Plain + HTML + RTF)
@@ -327,7 +327,7 @@ async def test_live_win32_multiformat_html_rtf_and_png_roundtrip(tmp_path):
     await v_ctrl.start_async()
     try:
         ch = w_ctrl.start_pairing()
-        await v_ctrl.transport.pair_with_peer("127.0.0.1", port_w, ch.pin)
+        await v_ctrl.transport.pair_with_peer("127.0.0.1", port_w, ch.pin, confirm_sas=lambda *_: True)
         await asyncio.sleep(0.15)
 
         # 1. SimPeer -> Win11: Rich HTML + RTF + Plain Text

@@ -82,7 +82,7 @@ async def test_pairing_rejects_unsolicited_impersonation_and_concurrent_race(tmp
     try:
         # 1. Pairing while PIN window NOT opened fails immediately!
         with pytest.raises(PairingError, match="No active pairing session"):
-            await atk.transport.pair_with_peer("127.0.0.1", port_a, "123456")
+            await atk.transport.pair_with_peer("127.0.0.1", port_a, "123456", confirm_sas=lambda *_: True)
 
         # 2. Mismatched Ed25519 signature / certificate impersonation rejected!
         ch = a.start_pairing(custom_pin="654321")
@@ -138,13 +138,13 @@ async def test_pairing_rejects_unsolicited_impersonation_and_concurrent_race(tmp
             # Wait briefly so Responder acquires _pairing_lock & sends pair_challenge and waits for pair_verify.
             await asyncio.sleep(0.1)
             with pytest.raises(PairingError, match="already in progress"):
-                await atk.transport.pair_with_peer("127.0.0.1", port_a, ch.pin)
+                await atk.transport.pair_with_peer("127.0.0.1", port_a, ch.pin, confirm_sas=lambda *_: True)
         finally:
             w1.close()
 
         # 4. Normal authorized pairing succeeds and BOTH Responder and Initiator expose identical SAS!
         ch2 = a.start_pairing()
-        paired_a, sas_init = await b.transport.pair_with_peer("127.0.0.1", port_a, ch2.pin)
+        paired_a, sas_init = await b.transport.pair_with_peer("127.0.0.1", port_a, ch2.pin, confirm_sas=lambda *_: True)
         resp_sas = a.pairing_manager.last_sas_info(b.identity.device_id)
         assert resp_sas is not None
         assert resp_sas[0] == sas_init
@@ -276,7 +276,7 @@ async def test_temporary_disconnect_vs_pause_vs_revoke_and_inbox_purge(tmp_path)
     await b.start_async()
     try:
         ch = a.start_pairing()
-        await b.transport.pair_with_peer("127.0.0.1", port_a, ch.pin)
+        await b.transport.pair_with_peer("127.0.0.1", port_a, ch.pin, confirm_sas=lambda *_: True)
         for _ in range(30):
             if a.transport.is_connected(b.identity.device_id):
                 break
