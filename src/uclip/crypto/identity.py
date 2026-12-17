@@ -17,6 +17,7 @@ import hashlib
 import ipaddress
 import os
 from pathlib import Path
+import secrets
 import ssl
 import tempfile
 
@@ -321,11 +322,12 @@ class DeviceIdentity:
         ctx.verify_mode = ssl.CERT_NONE
         _ = purpose
 
+        ephemeral_pw = secrets.token_hex(32).encode("ascii")
         key_pem = bytearray(
             self._private_key.private_bytes(
                 encoding=serialization.Encoding.PEM,
                 format=serialization.PrivateFormat.PKCS8,
-                encryption_algorithm=serialization.NoEncryption(),
+                encryption_algorithm=serialization.BestAvailableEncryption(ephemeral_pw),
             )
         )
         tmp_path: str | None = None
@@ -343,7 +345,7 @@ class DeviceIdentity:
                 f.write(key_pem)
                 f.write(self._certificate.public_bytes(serialization.Encoding.PEM))
                 f.flush()
-            ctx.load_cert_chain(certfile=tmp_path)
+            ctx.load_cert_chain(certfile=tmp_path, password=ephemeral_pw)
         finally:
             # Best-effort scrub & removal of ephemeral key material (RAM + temp file).
             key_len = len(key_pem)

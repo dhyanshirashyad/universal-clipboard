@@ -28,14 +28,18 @@ from uclip.storage.secret_store import create_secret_store
 ROOT = Path(__file__).resolve().parents[1]
 
 
-async def _ws_connect(host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+async def _ws_connect(
+    host: str, port: int, *, origin: str | None = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     reader, writer = await asyncio.open_connection(host, port)
     ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+    origin_hdr = f"Origin: {origin}\r\n" if origin is not None else ""
     req = (
         f"GET / HTTP/1.1\r\n"
         f"Host: {host}:{port}\r\n"
         f"Upgrade: websocket\r\n"
         f"Connection: Upgrade\r\n"
+        f"{origin_hdr}"
         f"Sec-WebSocket-Key: {ws_key}\r\n"
         f"Sec-WebSocket-Version: 13\r\n\r\n"
     ).encode("ascii")

@@ -25,14 +25,59 @@ let pendingPairing = null;
 let pendingPairingSocket = null;
 const recentEvents = new Map();
 
+function openKeyDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('uclip_keystore', 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains('keys')) {
+        req.result.createObjectStore('keys');
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbGetKey(name) {
+  const db = await openKeyDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('keys', 'readonly');
+    const r = tx.objectStore('keys').get(name);
+    r.onsuccess = () => resolve(r.result || null);
+    r.onerror = () => reject(r.error);
+  });
+}
+
+async function idbPutKey(name, key) {
+  const db = await openKeyDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('keys', 'readwrite');
+    tx.objectStore('keys').put(key, name);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
 async function getState() {
   const data = await chrome.storage.local.get(['identity', 'peer', 'paused', 'privateMode']);
-  if (!data.identity) {
-    data.identity = await generateIdentity();
+  let privKey = typeof indexedDB !== 'undefined' ? await idbGetKey('ed25519_private') : null;
+  if (!data.identity || (typeof indexedDB !== 'undefined' && !privKey && !data.identity.pkcs8B64)) {
+    const generated = await generateIdentity();
+    privKey = generated.privateKey || null;
+    if (privKey) {
+      await idbPutKey('ed25519_private', privKey);
+    }
+    data.identity = {
+      deviceId: generated.deviceId,
+      certFp: generated.certFp,
+      spkiB64: generated.spkiB64,
+      ...(generated.pkcs8B64 ? { pkcs8B64: generated.pkcs8B64 } : {}),
+    };
     await chrome.storage.local.set({ identity: data.identity });
   }
+  const identityWithKey = privKey ? { ...data.identity, privateKey: privKey } : data.identity;
   return {
-    identity: data.identity,
+    identity: identityWithKey,
     peer: data.peer || null,
     paused: Boolean(data.paused),
     privateMode: Boolean(data.privateMode),
@@ -88,7 +133,7 @@ async function startPairing(host, port, pin) {
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'pair_server_info') {
-          const sig = await signTranscript(identity.pkcs8B64, [
+          const sig = await signTranscript(identity.privateKey || identity.pkcs8B64, [
             enc.encode('uclip-v1-pair-hello'),
             enc.encode('initiator'),
             enc.encode(identity.deviceId),
@@ -212,7 +257,7 @@ async function connectPeer() {
   cipher = null;
 
   socket.onopen = async () => {
-    const sig = await signTranscript(identity.pkcs8B64, [
+    const sig = await signTranscript(identity.privateKey || identity.pkcs8B64, [
       enc.encode('uclip-v1-sync-auth'),
       enc.encode('initiator'),
       enc.encode(identity.deviceId),

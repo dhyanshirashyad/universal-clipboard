@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import struct
 import time
 from typing import Any, Awaitable, Callable
@@ -36,12 +37,18 @@ class WebSocketError(RuntimeError):
     """Raised on malformed RFC 6455 WebSocket frames or handshake errors."""
 
 
-def _is_allowed_ws_origin(origin: str | None) -> bool:
-    """Allow extension origins (chrome-extension://) or absent Origin; reject web origins (CSWSH)."""
-    if origin is None:
-        return True
-    cleaned = origin.strip().lower()
-    return cleaned.startswith("chrome-extension://")
+_CHROME_EXT_ORIGIN_RE = re.compile(r"^chrome-extension://[a-p]{32}$")
+
+
+def _is_allowed_ws_origin(origin: str | None, *, allowed_origins: tuple[str, ...] = ()) -> bool:
+    """Reject missing or web origins; allow only configured origins or valid 32-char Chrome extension IDs."""
+    if not origin:
+        return False
+    cleaned = origin.strip().lower().rstrip("/")
+    if allowed_origins:
+        normalized = {o.strip().lower().rstrip("/") for o in allowed_origins if o.strip()}
+        return cleaned in normalized
+    return bool(_CHROME_EXT_ORIGIN_RE.match(cleaned))
 
 
 async def _read_ws_message(reader: asyncio.StreamReader, *, max_bytes: int, timeout: float | None = None) -> str:
@@ -83,7 +90,7 @@ async def _read_ws_message(reader: asyncio.StreamReader, *, max_bytes: int, time
     return await (asyncio.wait_for(_read_inner(), timeout=timeout) if timeout else _read_inner())
 
 
-async def _write_ws_text(writer: asyncio.StreamWriter, text: str) -> None:
+async def _write_ws_text(writer: asyncio.StreamWriter, text: str, *, timeout: float = 5.0) -> None:
     data = text.encode("utf-8")
     n = len(data)
     if n < 126:
@@ -93,7 +100,7 @@ async def _write_ws_text(writer: asyncio.StreamWriter, text: str) -> None:
     else:
         header = struct.pack("!BBQ", 0x81, 127, n)
     writer.write(header + data)
-    await writer.drain()
+    await asyncio.wait_for(writer.drain(), timeout=timeout)
 
 
 class WebSocketBridgeServer:
@@ -261,9 +268,12 @@ class WebSocketBridgeServer:
                     k, v = line.split(":", 1)
                     headers[k.strip().lower()] = v.strip()
 
-            if not _is_allowed_ws_origin(headers.get("origin")):
+            if not _is_allowed_ws_origin(
+                headers.get("origin"),
+                allowed_origins=getattr(self._config, "ws_allowed_origins", ()),
+            ):
                 writer.write(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
-                await writer.drain()
+                await asyncio.wait_for(writer.drain(), timeout=5.0)
                 return
 
             ws_key = headers.get("sec-websocket-key")
@@ -291,6 +301,12 @@ class WebSocketBridgeServer:
             first = json.loads(first_raw)
             mtype = first.get("type")
             if mtype == "pair_hello_init":
+                if not self._pairing_allowed() or self._pairing.active_challenge() is None:
+                    await _write_ws_text(
+                        writer,
+                        json.dumps({"type": "pair_rejected", "reason": "pairing_inactive_or_locked"}),
+                    )
+                    return
                 await _write_ws_text(
                     writer,
                     json.dumps(
@@ -631,6 +647,13 @@ class WebSocketBridgeServer:
                 ):
                     raise ValueError("Mismatched clipboard_event envelope metadata")
                 event = ClipboardEvent.from_payload_dict(payload)
+                if (
+                    len(event.event_id) != 32
+                    or event.ttl_seconds <= 0
+                    or event.ttl_seconds > 300
+                    or not fits_text_profile(event, min(self._config.max_text_bytes, 800 * 1024))
+                ):
+                    raise ValueError("WebSocket clipboard_event violates text profile or bounds")
                 receipt = await self._on_remote_event(event, live_peer)
                 rec_env = cipher.encrypt_json(
                     msg_type="clipboard_receipt",
@@ -648,7 +671,15 @@ class WebSocketBridgeServer:
                 if env.msg_type != "clipboard_pull_request":
                     raise ValueError("Mismatched clipboard_pull_request envelope type")
                 payload = cipher.decrypt_json(env)
-                req_id = str(payload.get("request_id", ""))
+                req_id = payload.get("request_id")
+                requester = payload.get("requester_device_id")
+                if (
+                    not isinstance(req_id, str)
+                    or len(req_id) != 32
+                    or req_id != env.event_id
+                    or requester != live_peer.device_id
+                ):
+                    raise ValueError("Invalid WebSocket clipboard_pull_request metadata")
                 if (
                     self._privacy_paused()
                     or self._is_peer_paused(live_peer.device_id)

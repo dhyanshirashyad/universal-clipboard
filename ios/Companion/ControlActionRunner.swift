@@ -11,6 +11,10 @@ enum ControlActionRunner {
 
     @MainActor
     static func sendSystemClipboard() async -> String {
+        if UIPasteboard.general.contains(pasteboardTypes: [provenanceType]) {
+            log.notice("Send control: skipped remote-origin clipboard item")
+            return "Current clipboard item came from Universal Clipboard."
+        }
         guard UIPasteboard.general.hasStrings, let text = UIPasteboard.general.string else {
             log.notice("Send control: system pasteboard unavailable or empty")
             return "Clipboard text is unavailable in the background. Use the Send to Windows Shortcut or open Universal Clipboard."

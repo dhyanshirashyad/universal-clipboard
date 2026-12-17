@@ -73,14 +73,22 @@ export function canonicalAAD(fields) {
   return enc.encode(JSON.stringify(ordered));
 }
 
-export async function generateIdentity() {
-  const kp = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
+export async function generateIdentity({ nonExtractable = typeof indexedDB !== 'undefined' } = {}) {
+  const kp = await crypto.subtle.generateKey({ name: 'Ed25519' }, !nonExtractable, ['sign', 'verify']);
   const spki = new Uint8Array(await crypto.subtle.exportKey('spki', kp.publicKey));
-  const pkcs8 = new Uint8Array(await crypto.subtle.exportKey('pkcs8', kp.privateKey));
   const rawPub = spki.slice(spki.length - 32);
   const deviceId = toHex(await sha256(rawPub));
   // Bind identity to SPKI DER hash for WebSocket peer fingerprint.
   const certFp = toHex(await sha256(spki));
+  if (nonExtractable) {
+    return {
+      deviceId,
+      certFp,
+      spkiB64: b64Encode(spki),
+      privateKey: kp.privateKey,
+    };
+  }
+  const pkcs8 = new Uint8Array(await crypto.subtle.exportKey('pkcs8', kp.privateKey));
   return {
     deviceId,
     certFp,
@@ -89,8 +97,11 @@ export async function generateIdentity() {
   };
 }
 
-export async function signTranscript(pkcs8B64, fields) {
-  const key = await crypto.subtle.importKey('pkcs8', b64Decode(pkcs8B64), { name: 'Ed25519' }, false, ['sign']);
+export async function signTranscript(keyOrPkcs8B64, fields) {
+  const key =
+    typeof keyOrPkcs8B64 === 'string'
+      ? await crypto.subtle.importKey('pkcs8', b64Decode(keyOrPkcs8B64), { name: 'Ed25519' }, false, ['sign'])
+      : keyOrPkcs8B64;
   const pipe = enc.encode('|');
   const joined = fields.reduce((acc, cur, idx) => (idx === 0 ? cur : concatBytes(acc, pipe, cur)));
   return new Uint8Array(await crypto.subtle.sign('Ed25519', key, joined));

@@ -42,6 +42,8 @@ class AppConfig:
     listen_port: int = 0
     enable_ws_bridge: bool = False
     listen_ws_port: int = 47832
+    ws_listen_host: str = "127.0.0.1"
+    ws_allowed_origins: tuple[str, ...] = ()
     clipboard_backend: str = "auto"  # auto | windows | linux | macos | virtual
     enable_mdns: bool = True
 

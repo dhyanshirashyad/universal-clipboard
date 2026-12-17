@@ -332,10 +332,14 @@ class LinuxSecretServiceStore(SecretStore):
             raise SecretStoreError(f"Secret Service clear failed for {key_name}: {detail}")
 
 
-def create_secret_store(base_dir: Path) -> SecretStore:
-    """Select the strongest available secret store for the current OS."""
+def create_secret_store(base_dir: Path, *, allow_insecure_fallback: bool = False) -> SecretStore:
+    """Select the strongest available secret store for the current OS; fail closed on Linux if Secret Service is unavailable."""
     if sys.platform == "win32":
         return WindowsDpapiSecretStore(base_dir)
     if LinuxSecretServiceStore.is_available():
         return LinuxSecretServiceStore(base_dir)
-    return PosixFileSecretStore(base_dir)
+    if allow_insecure_fallback:
+        return PosixFileSecretStore(base_dir)
+    raise SecretStoreError(
+        "Linux Secret Service (secret-tool) is unavailable; refusing to fall back to plaintext secret storage"
+    )

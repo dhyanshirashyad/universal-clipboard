@@ -964,7 +964,7 @@ class ApplicationController:
         self.sync_engine.establish_clipboard_baseline()
         port = await self.transport.start()
         if self.ws_bridge is not None:
-            await self.ws_bridge.start(host=self.config.listen_host, port=self.config.listen_ws_port)
+            await self.ws_bridge.start(host=self.config.ws_listen_host, port=self.config.listen_ws_port)
         self.clipboard.start(self._on_clipboard_changed)
         if sys.platform == "win32" and self.clipboard.capabilities().platform_family == "windows":
             self.power_monitor.start()
