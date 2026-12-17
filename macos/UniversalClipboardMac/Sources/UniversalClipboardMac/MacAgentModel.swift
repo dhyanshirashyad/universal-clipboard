@@ -176,7 +176,7 @@ final class MacAgentModel {
         }
         next.peers.removeAll { $0.id == proof.peer.id }
         next.peers.append(proof.peer)
-        saveCredentials(next)
+        guard saveCredentials(next) else { return }
         pendingPairing = nil
         feedback = "Paired with \(proof.peer.name)."
         connectPeer(proof.peer)
@@ -190,7 +190,7 @@ final class MacAgentModel {
     func forgetPeer(_ peerID: String) {
         guard var next = credentials else { return }
         next.peers.removeAll { $0.id == peerID }
-        saveCredentials(next)
+        guard saveCredentials(next) else { return }
         disconnectPeer(peerID)
         feedback = "Removed peer trust."
         updateStatusLabel()
@@ -222,12 +222,15 @@ final class MacAgentModel {
         }
     }
 
-    private func saveCredentials(_ next: MacAgentCredentials) {
+    @discardableResult
+    private func saveCredentials(_ next: MacAgentCredentials) -> Bool {
         do {
             try MacKeychainVault.save(next)
             credentials = next
+            return true
         } catch {
             feedback = "Could not save credentials to Keychain."
+            return false
         }
     }
 
@@ -308,7 +311,8 @@ final class MacAgentModel {
         reconnectTasks[peer.id] = Task { [weak self] in
             do {
                 let connected = try await client.connect(peer, via: discovered, clock: currentClock)
-                guard let self, !self.paused, !self.sleeping, !self.screenLocked else {
+                guard let self, !self.paused, !self.sleeping, !self.screenLocked,
+                      self.credentials?.peers.contains(where: { $0.id == peer.id }) == true else {
                     connected.close()
                     return
                 }

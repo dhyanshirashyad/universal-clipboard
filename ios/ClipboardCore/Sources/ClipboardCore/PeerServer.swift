@@ -134,13 +134,16 @@ public final class PeerServer {
 
         let verify = try await link.read(maximum: handshakeLimit)
         try require(verify.string("type") == "pair_verify", "invalid_pair_verify")
+        guard var currentWindow = activePairing, currentWindow.pin == window.pin, currentWindow.isActive else {
+            throw WireFailure("pairing_not_open")
+        }
         let peerAgreement = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: initiatorEphemeral.ephemeralKey)
         let shared = try privateKey.sharedSecretFromKeyAgreement(with: peerAgreement).withUnsafeBytes { Data($0) }
-        let secrets = PairSecrets(pin: window.pin, one: responderEphemeral, two: initiatorEphemeral, shared: shared)
+        let secrets = PairSecrets(pin: currentWindow.pin, one: responderEphemeral, two: initiatorEphemeral, shared: shared)
         let initiatorProof = try base64(verify.string("proof_b64"), count: 32)
         guard secrets.verifies(initiatorProof, role: "initiator") else {
-            window.remainingAttempts -= 1
-            activePairing = window.remainingAttempts > 0 ? window : nil
+            currentWindow.remainingAttempts -= 1
+            activePairing = currentWindow.remainingAttempts > 0 ? currentWindow : nil
             throw WireFailure("pin_rejected")
         }
 
@@ -148,12 +151,22 @@ public final class PeerServer {
             "type": "pair_confirm",
             "proof_b64": secrets.proof("responder").base64EncodedString(),
         ], maximum: handshakeLimit)
+
+        if (msg["supports_pair_commit"] as? Bool) == true {
+            let commitMsg = try await link.read(maximum: handshakeLimit)
+            try require(commitMsg.string("type") == "pair_commit", "pairing_aborted")
+            guard activePairing?.pin == currentWindow.pin, activePairing?.isActive == true else {
+                throw WireFailure("pairing_not_open")
+            }
+        }
         activePairing = nil
 
         let label = try hello.string("device_name").unicodeScalars
             .filter { !CharacterSet.controlCharacters.contains($0) }
         let displayName = String(String.UnicodeScalarView(label.prefix(64))).trimmingCharacters(in: .whitespacesAndNewlines)
-        let peerPort = (hello["listen_port"] as? NSNumber)?.uint16Value ?? (remotePort == 0 ? 47831 : remotePort)
+        let peerPort = (msg["listen_port"] as? NSNumber)?.uint16Value
+            ?? (hello["listen_port"] as? NSNumber)?.uint16Value
+            ?? (remotePort == 0 ? 47831 : remotePort)
         let endpoint = try Endpoint(host: remoteHost, port: peerPort == 0 ? 47831 : peerPort)
         let trusted = TrustedPeer(
             id: peerCert.id,
@@ -163,6 +176,9 @@ public final class PeerServer {
             root: secrets.root,
             publicKeyRaw: peerCert.publicKey.rawRepresentation
         )
+        if (msg["supports_pair_commit"] as? Bool) == true {
+            try await link.write(["type": "pair_committed"], maximum: handshakeLimit)
+        }
         onPaired?(PairingProof(peer: trusted, verificationCode: secrets.sas))
     }
 

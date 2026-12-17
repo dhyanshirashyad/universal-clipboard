@@ -1259,6 +1259,7 @@ class PeerTransportManager:
         privacy_paused: Callable[[], bool] | None = None,
         pairing_allowed: Callable[[], bool] | None = None,
         on_pull_request: Callable[[PairedPeer], tuple[str, ClipboardEvent | None]] | None = None,
+        local_features: tuple[str, ...] | None = None,
     ) -> None:
         self._config = config
         self._identity = identity
@@ -1276,6 +1277,15 @@ class PeerTransportManager:
         self._on_peer_session_closed = on_peer_session_closed
         self._local_is_simulated = local_is_simulated
         self._local_platform_family = local_platform_family
+        self._local_features: tuple[str, ...] = local_features or (
+            "bin_aead_v1",
+            "ft_batch_v1",
+            TEXT_PROFILE,
+            PULL_PROFILE,
+            HTML_PROFILE,
+            IMAGE_PROFILE,
+            FILES_PROFILE,
+        )
         self._privacy_paused = privacy_paused or (lambda: False)
         self._pairing_allowed = pairing_allowed or (lambda: True)
         self._on_pull_request = on_pull_request
@@ -1542,6 +1552,13 @@ class PeerTransportManager:
                     pass
                 bridge_task.cancel()
 
+        from uclip.network.relay import RelayClient, create_relay_client_ssl_context
+
+        relay_ssl = (
+            create_relay_client_ssl_context()
+            if self._config.remote_relay_host not in ("127.0.0.1", "::1", "localhost")
+            else None
+        )
         self._relay_task = asyncio.create_task(
             RelayClient.listen_loop(
                 self._identity,
@@ -1550,6 +1567,7 @@ class PeerTransportManager:
                 _on_incoming,
                 auth_token=self._config.remote_relay_token,
                 stop_event=self._relay_stop,
+                ssl_context=relay_ssl,
             )
         )
 
@@ -2486,15 +2504,7 @@ class PeerTransportManager:
                 "ready": True,
                 "device_id": self._identity.device_id,
                 "lamport_clock": local_lamport,
-                "features": [
-                    "bin_aead_v1",
-                    "ft_batch_v1",
-                    TEXT_PROFILE,
-                    PULL_PROFILE,
-                    HTML_PROFILE,
-                    IMAGE_PROFILE,
-                    FILES_PROFILE,
-                ],
+                "features": list(self._local_features),
             },
         )
         await write_frame(
@@ -2706,8 +2716,13 @@ class PeerTransportManager:
             and self._config.remote_relay_port > 0
         ):
             raise TransportAuthError("Remote relay connectivity is disabled")
-        from uclip.network.relay import RelayClient
+        from uclip.network.relay import RelayClient, create_relay_client_ssl_context
 
+        relay_ssl = (
+            create_relay_client_ssl_context()
+            if self._config.remote_relay_host not in ("127.0.0.1", "::1", "localhost")
+            else None
+        )
         self._state_tracker.transition(expected_device_id, PeerConnectionState.CONNECTING)
         app_sock, bridge_task = await RelayClient.dial_peer(
             self._identity,
@@ -2716,6 +2731,7 @@ class PeerTransportManager:
             expected_device_id,
             auth_token=self._config.remote_relay_token,
             connect_timeout=self._config.connect_timeout_seconds,
+            ssl_context=relay_ssl,
         )
         self._relay_bridge_tasks = getattr(self, "_relay_bridge_tasks", set())
         self._relay_bridge_tasks.add(bridge_task)

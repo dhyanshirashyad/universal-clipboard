@@ -213,6 +213,23 @@ class ApplicationController:
         )
         caps = self.clipboard.capabilities()
         local_is_sim = caps.platform_family == "virtual"
+        from uclip.clipboard.base import ClipboardFormatKind
+        from uclip.network.capabilities import (
+            FILES_PROFILE,
+            HTML_PROFILE,
+            IMAGE_PROFILE,
+            PULL_PROFILE,
+            TEXT_PROFILE,
+        )
+
+        supported_fmts = set(caps.supported_formats)
+        local_features_list = ["bin_aead_v1", "ft_batch_v1", TEXT_PROFILE, PULL_PROFILE]
+        if ClipboardFormatKind.HTML.value in supported_fmts:
+            local_features_list.append(HTML_PROFILE)
+        if ClipboardFormatKind.IMAGE_PNG.value in supported_fmts:
+            local_features_list.append(IMAGE_PROFILE)
+        if ClipboardFormatKind.FILE_DROP.value in supported_fmts or caps.platform_family in ("windows", "virtual"):
+            local_features_list.append(FILES_PROFILE)
         self.transport = PeerTransportManager(
             config=config,
             identity=self.identity,
@@ -233,6 +250,7 @@ class ApplicationController:
             privacy_paused=self._network_privacy_paused,
             pairing_allowed=lambda: not self._is_admin_locked() and not self._rotating_identity,
             on_pull_request=self._handle_pull_request,
+            local_features=tuple(local_features_list),
         )
         self.history_store = HistoryStore(
             history_dir=config.data_dir / "history",

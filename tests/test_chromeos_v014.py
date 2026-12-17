@@ -88,13 +88,20 @@ def test_chromeos_chacha20poly1305_matches_protocol_vectors():
     node = shutil.which("node")
     if not node:
         pytest.skip("Node.js not installed for JS crypto vector check")
-    vectors = json.loads((ROOT / "protocol" / "v1-text-vectors.json").read_text(encoding="utf-8"))
     script = (
         "import fs from 'node:fs';\n"
         f"import {{ openChaCha20Poly1305 }} from '{(ROOT / 'chromeos/extension/crypto/chacha20poly1305.js').as_posix()}';\n"
+        f"import {{ hkdfSha256, concatBytes }} from '{(ROOT / 'chromeos/extension/crypto/protocol.js').as_posix()}';\n"
         f"const v = JSON.parse(fs.readFileSync('{(ROOT / 'protocol/v1-text-vectors.json').as_posix()}', 'utf8'));\n"
-        "const key = Uint8Array.from(Buffer.from(v.session.low_to_high_key, 'hex'));\n"
         "const env = v.session.frame.envelope;\n"
+        "const [low, high] = env.origin_device_id < env.target_device_id ? [env.origin_device_id, env.target_device_id] : [env.target_device_id, env.origin_device_id];\n"
+        "const material = await hkdfSha256(\n"
+        "  concatBytes(Uint8Array.from(Buffer.from(v.pair.root, 'hex')), Uint8Array.from(Buffer.from(v.session.shared, 'hex'))),\n"
+        "  Uint8Array.from(Buffer.from(v.session.salt, 'hex')),\n"
+        "  `uclip-v1-session:${low}:${high}`,\n"
+        "  64\n"
+        ");\n"
+        "const key = material.slice(0, 32);\n"
         "const aad = new TextEncoder().encode(v.session.aad);\n"
         "const nonce = Uint8Array.from(Buffer.from(env.nonce_b64, 'base64'));\n"
         "const ct = Uint8Array.from(Buffer.from(env.ciphertext_b64, 'base64'));\n"

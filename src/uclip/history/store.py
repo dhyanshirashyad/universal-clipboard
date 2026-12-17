@@ -12,6 +12,7 @@ import sqlite3
 import threading
 import time
 import uuid
+import sys
 from typing import Iterable
 
 from uclip.history.crypto_vault import (
@@ -307,6 +308,8 @@ class HistoryStore:
     def _blob_path(self, sha256_hex: str, *, kind: str) -> Path:
         root = self.thumbs_dir if kind == "thumb" else self.blobs_dir
         sub = root / sha256_hex[:2]
+        if sys.platform == "win32" and len(str(sub)) >= 200 and not str(sub).startswith("\\\\?\\"):
+            sub = Path("\\\\?\\" + str(sub.resolve()))
         sub.mkdir(parents=True, exist_ok=True)
         return sub / f"{sha256_hex}.uclipenc"
 
@@ -321,7 +324,7 @@ class HistoryStore:
         data_to_write = (
             self.vault.encrypt_blob(raw, sha256_hex=sha, kind=kind) if self.encrypt_at_rest else raw
         )
-        tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex[:6]}.tmp")
+        tmp = dest.with_name(f".{sha[:12]}.{uuid.uuid4().hex[:6]}.tmp")
         if self._restore_files is not None:
             self._restore_files.append(tmp)
             if not dest.exists():

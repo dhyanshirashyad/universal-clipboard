@@ -76,7 +76,7 @@ def test_simplified_gui_two_instances_pairing_inbox_settings_and_dev(tmp_path):
         ctrl_b.send_synthetic_text("synthetic-inbox-item-café ✓")
         assert _wait_qt(gui_a, lambda: len(ctrl_a.sync_engine.list_inbox()) == 1)
         inbox_item = ctrl_a.sync_engine.list_inbox()[0]
-        assert "1 approval" in dash.lbl_stat_queue_val.text()
+        assert _wait_qt(gui_a, lambda: "1 approval" in dash.lbl_stat_queue_val.text())
 
         # Navigate to Activity view and Apply item via real UI button.
         gui_a.navigate_to("activity")

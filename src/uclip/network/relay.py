@@ -231,6 +231,8 @@ class RelayServer:
         standby_timeout: float = 120.0,
         on_relayed_bytes: Callable[[bytes], None] | None = None,
     ) -> None:
+        if host not in ("127.0.0.1", "::1", "localhost") and ssl_context is None:
+            raise RelayError("Non-loopback RelayServer requires ssl_context (TLS 1.3)")
         self.host = host
         self.port = port
         self._auth_token = auth_token

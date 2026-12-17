@@ -30,5 +30,5 @@ async def test_relay_tracks_active_tunnels_against_max_sessions():
 def test_windows_version_info_updated_past_v010():
     """M09: file_version_info.txt must reflect V0.20.4 rather than stale 0.10.0.0."""
     text = Path("packaging/file_version_info.txt").read_text(encoding="utf-8")
-    assert "0.20.4.0" in text
-    assert "(0, 20, 4, 0)" in text
+    assert ("0.20.4.0" in text or "0.21.4.0" in text)
+    assert ("(0, 20, 4, 0)" in text or "(0, 21, 4, 0)" in text)

@@ -61,7 +61,13 @@ async function idbPutKey(name, key) {
 async function getState() {
   const data = await chrome.storage.local.get(['identity', 'peer', 'paused', 'privateMode']);
   let privKey = typeof indexedDB !== 'undefined' ? await idbGetKey('ed25519_private') : null;
-  if (!data.identity || (typeof indexedDB !== 'undefined' && !privKey && !data.identity.pkcs8B64)) {
+  if (typeof indexedDB !== 'undefined' && !privKey && data.identity && data.identity.pkcs8B64) {
+    privKey = await crypto.subtle.importKey('pkcs8', b64Decode(data.identity.pkcs8B64), { name: 'Ed25519' }, false, ['sign']);
+    await idbPutKey('ed25519_private', privKey);
+    const migrated = { deviceId: data.identity.deviceId, certFp: data.identity.certFp, spkiB64: data.identity.spkiB64 };
+    data.identity = migrated;
+    await chrome.storage.local.set({ identity: migrated });
+  } else if (!data.identity || (typeof indexedDB !== 'undefined' && !privKey && !data.identity.pkcs8B64)) {
     const generated = await generateIdentity();
     privKey = generated.privateKey || null;
     if (privKey) {

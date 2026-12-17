@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import shutil
+import sys
 import time
 
 from uclip.files.models import FileSecurityError, TransferManifest
@@ -41,7 +42,10 @@ class StagingManager:
         max_storage_bytes: int = 1_073_741_824,  # 1 GiB staging quota
         disk_reserve_bytes: int = 67_108_864,  # 64 MiB free headroom required
     ) -> None:
-        self.staging_root = Path(staging_root)
+        root_p = Path(staging_root).resolve()
+        if sys.platform == "win32" and len(str(root_p)) >= 160 and not str(root_p).startswith("\\\\?\\"):
+            root_p = Path("\\\\?\\" + str(root_p))
+        self.staging_root = root_p
         self.incomplete_root = self.staging_root / ".incomplete"
         self.ready_root = self.staging_root / "ready"
         self.max_storage_bytes = max_storage_bytes
