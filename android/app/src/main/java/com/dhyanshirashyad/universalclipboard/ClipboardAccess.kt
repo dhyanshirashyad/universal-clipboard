@@ -86,9 +86,10 @@ internal class ClipboardAccess(
         }
         return try {
             val marker = writeClip(text)
-            // Background metadata reads may return null on Android 10+; only fail if metadata is observable and mismatched.
             val afterDesc = clipboard.primaryClipDescription
-            if (afterDesc != null && afterDesc.extras?.getString(CLIP_WRITE_MARKER) != marker) {
+            if (afterDesc == null) {
+                BackgroundWriteOutcome.DEFERRED_UNOBSERVABLE
+            } else if (afterDesc.extras?.getString(CLIP_WRITE_MARKER) != marker) {
                 BackgroundWriteOutcome.FAILED
             } else {
                 BackgroundWriteOutcome.APPLIED

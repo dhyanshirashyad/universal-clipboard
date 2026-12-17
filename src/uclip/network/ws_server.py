@@ -674,6 +674,7 @@ class WebSocketBridgeServer:
                         "responder_device_id": self._identity.device_id,
                         "status": status,
                         "lamport_clock": resp_clock,
+                        "event_id": event.event_id if (status == "available" and event is not None) else "",
                     },
                 )
                 await _write_ws_text(writer, json.dumps({"type": "clipboard_pull_response", "envelope": resp_env.to_dict()}))

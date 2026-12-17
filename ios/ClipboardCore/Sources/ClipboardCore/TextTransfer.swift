@@ -69,6 +69,7 @@ public enum PullStatus: String {
 public struct PullResponse {
     public let requestID: String
     public let status: PullStatus
+    public let eventID: String
 
     init(header: Header, payload: WireObject) throws {
         guard try payload.string("request_id") == header.eventID,
@@ -78,6 +79,7 @@ public struct PullResponse {
         }
         requestID = header.eventID
         self.status = status
+        eventID = (payload["event_id"] as? String) ?? ""
     }
 }
 

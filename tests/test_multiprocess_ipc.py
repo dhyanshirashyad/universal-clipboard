@@ -120,6 +120,9 @@ def test_two_independent_os_processes_bidirectional_sync(tmp_path):
         assert proc_b.stdin is not None and proc_a.stdin is not None
         proc_b.stdin.write(f"pair 127.0.0.1 {port_a} 741852\n")
         proc_b.stdin.flush()
+        pump_b.read_until("Confirm SAS")
+        proc_b.stdin.write("y\n")
+        proc_b.stdin.flush()
         pump_b.read_until("Paired with ProcA")
         pump_a.read_until("Authenticated E2EE sync session active")
 

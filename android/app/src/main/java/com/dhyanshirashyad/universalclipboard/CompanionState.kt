@@ -48,7 +48,7 @@ internal data class ScreenState(
 )
 
 internal class CompanionState(private val context: Context) {
-    private class Attempt(val socket: Socket) {
+    private class Attempt(val socket: Socket, val generation: Long) {
         var link: ConnectedPeer? = null
         var waitingForReceipt: String? = null
     }
@@ -68,9 +68,13 @@ internal class CompanionState(private val context: Context) {
     private val retries = mutableMapOf<String, Int>()
     private val retryTasks = mutableMapOf<String, Runnable>()
     private val pending = mutableMapOf<String, Pending>()
-    private val pendingPullCallbacks = mutableMapOf<String, (String) -> Unit>()
-    private val pullApplyArmed = mutableMapOf<String, Pair<Long, ((String) -> Unit)?>>()
-    private val seen = LinkedHashSet<Pair<String, String>>()
+    private val pullCoordinator = PullCoordinator(
+        elapsedMs = { SystemClock.elapsedRealtime() },
+        wallClockMs = { System.currentTimeMillis() },
+    )
+    private val pullTimeouts = mutableMapOf<String, Runnable>()
+    private val grantTimeouts = mutableMapOf<Pair<String, String>, Runnable>()
+    private var nextSessionGen = 1L
     private var pairing: Socket? = null
     private var selected: String? = null
     private var status = "Opening device credentials…"
@@ -229,19 +233,22 @@ internal class CompanionState(private val context: Context) {
             return
         }
         val requestId = java.util.UUID.randomUUID().toString().replace("-", "")
-        if (onResult != null) {
-            pendingPullCallbacks[requestId] = onResult
-            main.postDelayed({
-                pendingPullCallbacks.remove(requestId)?.invoke("Pull request timed out")
-            }, 12_000)
+        val sessionGen = attempt.generation
+        val timeoutTask = Runnable {
+            pullTimeouts.remove(requestId)
+            pullCoordinator.expireRequest(requestId)?.invoke("Pull request timed out")
         }
+        pullCoordinator.registerRequest(requestId, targetId, sessionGen, onResult)
+        pullTimeouts[requestId] = timeoutTask
+        main.postDelayed(timeoutTask, 12_000)
         report("Pulling latest clipboard…")
         io.execute {
             try {
                 link.requestPull(requestId, clock)
             } catch (_: Exception) {
                 main.post {
-                    pendingPullCallbacks.remove(requestId)?.invoke("Pull request failed")
+                    pullTimeouts.remove(requestId)?.let(main::removeCallbacks)
+                    pullCoordinator.failRequest(requestId)?.invoke("Pull request failed")
                 }
                 attempt.socket.close()
             }
@@ -429,7 +436,7 @@ internal class CompanionState(private val context: Context) {
             if (known.id in sessions || known.id in disconnected || known.id in retryTasks) continue
             val endpoint = advertised[known.id] ?: known.endpoint
             val peer = known.at(endpoint)
-            val attempt = Attempt(Socket())
+            val attempt = Attempt(Socket(), nextSessionGen++)
             sessions[peer.id] = attempt
             val initial = clock
             io.execute { runSession(peer, attempt, PeerClient(local.identity, DEVICE_NAME), initial) }
@@ -460,23 +467,10 @@ internal class CompanionState(private val context: Context) {
                         "clipboard_event" -> {
                             val decoded = link.decodeEvent(frame)
                             val text = validatedText(decoded)
-                            val armed = pullApplyArmed.remove(peer.id)
-                            val fromPull = armed != null && SystemClock.elapsedRealtime() < armed.first
-                            val decision = FutureTask { accept(peer.id, attempt, decoded, text, forceAutoApply = fromPull) }
+                            val decision = FutureTask { handleIncomingEvent(peer.id, attempt, decoded, text) }
                             main.post(decision)
                             val outcome = try { decision.get(5, TimeUnit.SECONDS) } finally { decision.cancel(false) }
                             link.acknowledge(decoded.header, outcome)
-                            if (fromPull) {
-                                main.post {
-                                    val msg = when (outcome) {
-                                        "applied_to_os" -> "Pulled and copied to Android clipboard"
-                                        "held_in_inbox" -> "Pulled to inbox (unlock or tap Apply)"
-                                        else -> "Pull declined ($outcome)"
-                                    }
-                                    armed?.second?.invoke(msg)
-                                    report(msg)
-                                }
-                            }
                         }
                         "clipboard_receipt" -> {
                             val receipt = link.decodeReceipt(frame)
@@ -495,19 +489,44 @@ internal class CompanionState(private val context: Context) {
                         "clipboard_pull_response" -> {
                             val pull = link.decodePullResponse(frame)
                             main.post {
-                                val cb = pendingPullCallbacks.remove(pull.requestId)
-                                if (pull.status == "available") {
-                                    pullApplyArmed[peer.id] = (SystemClock.elapsedRealtime() + 5_000L) to cb
-                                    report("Receiving pulled clipboard…")
-                                } else {
-                                    val msg = when (pull.status) {
-                                        "empty" -> "No eligible clipboard on peer"
-                                        "expired" -> "Peer clipboard expired"
-                                        "rejected_policy" -> "Pull rejected by peer policy"
-                                        else -> "Pull ${pull.status}"
+                                pullTimeouts.remove(pull.requestId)?.let(main::removeCallbacks)
+                                val activeGen = if (sessions[peer.id] === attempt) attempt.generation else null
+                                when (val disp = pullCoordinator.onPullResponse(pull.requestId, peer.id, activeGen, pull.status, pull.eventId)) {
+                                    is PullResponseDisposition.IgnoredUnknown -> Unit
+                                    is PullResponseDisposition.SessionMismatch -> {
+                                        disp.callback?.invoke("Session changed before pull completed")
                                     }
-                                    cb?.invoke(msg)
-                                    report(msg)
+                                    is PullResponseDisposition.MissingEventBinding -> {
+                                        val msg = "Pull response missing event binding"
+                                        disp.callback?.invoke(msg)
+                                        report(msg)
+                                    }
+                                    is PullResponseDisposition.CompletedNonAvailable -> {
+                                        val msg = when (disp.status) {
+                                            "empty" -> "No eligible clipboard on peer"
+                                            "expired" -> "Peer clipboard expired"
+                                            "rejected_policy" -> "Pull rejected by peer policy"
+                                            else -> "Pull ${disp.status}"
+                                        }
+                                        disp.callback?.invoke(msg)
+                                        report(msg)
+                                    }
+                                    is PullResponseDisposition.Armed -> {
+                                        val key = peer.id to disp.grant.expectedEventId
+                                        grantTimeouts.remove(key)?.let(main::removeCallbacks)
+                                        val grantTimeout = Runnable {
+                                            grantTimeouts.remove(key)
+                                            val expiredCb = pullCoordinator.expireGrant(peer.id, disp.grant.expectedEventId)
+                                            if (expiredCb != null) {
+                                                val msg = "Pulled clipboard event was not delivered"
+                                                expiredCb.invoke(msg)
+                                                report(msg)
+                                            }
+                                        }
+                                        grantTimeouts[key] = grantTimeout
+                                        main.postDelayed(grantTimeout, 5_000L)
+                                        report("Receiving pulled clipboard…")
+                                    }
                                 }
                             }
                         }
@@ -521,19 +540,41 @@ internal class CompanionState(private val context: Context) {
         }
     }
 
-    private fun accept(id: String, attempt: Attempt, decoded: Decoded, text: String, forceAutoApply: Boolean = false): String {
-        if (sessions[id] !== attempt || !canNetwork() || saved?.receive != true) return "rejected_policy"
+    private fun handleIncomingEvent(id: String, attempt: Attempt, decoded: Decoded, text: String): String {
         val header = decoded.header
-        val now = System.currentTimeMillis()
-        if (header.issuedMs > now + 120_000 || header.issuedMs < now - minOf(120, header.ttl) * 1000) {
-            return "rejected_expired"
+        grantTimeouts.remove(id to header.eventId)?.let(main::removeCallbacks)
+        val sessionActive = sessions[id] === attempt
+        val disp = pullCoordinator.onIncomingEvent(
+            peerId = id,
+            currentGeneration = if (sessionActive) attempt.generation else null,
+            eventId = header.eventId,
+            issuedMs = header.issuedMs,
+            ttlSeconds = header.ttl,
+            sessionActive = sessionActive,
+            canReceive = canNetwork() && saved?.receive == true,
+            autoReceiveEnabled = isAutoReceiveEnabled(),
+        )
+        disp.staleGrantCallback?.invoke("Pull response expired or session changed")
+        val outcome = accept(id, header, text, disp)
+        if (disp.matchedPull) {
+            val msg = when (outcome) {
+                "applied_to_os" -> "Pulled and copied to Android clipboard"
+                "held_in_inbox" -> "Pulled to inbox (unlock, conflict, or tap Apply)"
+                else -> "Pull declined ($outcome)"
+            }
+            disp.pullCallback?.invoke(msg)
+            report(msg)
         }
-        if (!seen.add(id to header.eventId)) return "already_processed"
-        if (seen.size > 1000) seen.remove(seen.first())
+        return outcome
+    }
+
+    private fun accept(id: String, header: Header, text: String, disp: IncomingEventDisposition): String {
+        if (disp.rejectedReason != null) return disp.rejectedReason
+        val now = System.currentTimeMillis()
         clock = maxOf(clock, header.clock)
 
-        if (forceAutoApply || isAutoReceiveEnabled()) {
-            when (backgroundClipboard.writeInBackground(text, allowOverwriteWhenUnobservable = forceAutoApply)) {
+        if (disp.shouldWriteToClipboard) {
+            when (backgroundClipboard.writeInBackground(text, allowOverwriteWhenUnobservable = false)) {
                 BackgroundWriteOutcome.APPLIED -> {
                     pending.remove(id)
                     report("Auto-copied from peer to Android clipboard")
@@ -562,10 +603,31 @@ internal class CompanionState(private val context: Context) {
         return "held_in_inbox"
     }
 
+    private fun cancelPullsForPeer(peerId: String, generation: Long? = null, message: String = "Disconnected before pull completed") {
+        pullTimeouts.entries.iterator().let { it ->
+            while (it.hasNext()) {
+                val (reqId, task) = it.next()
+                main.removeCallbacks(task)
+                // Clean up matching timeouts; PullCoordinator returns all cancelled callbacks.
+            }
+        }
+        grantTimeouts.entries.iterator().let { it ->
+            while (it.hasNext()) {
+                val (key, task) = it.next()
+                if (key.first == peerId) {
+                    main.removeCallbacks(task)
+                    it.remove()
+                }
+            }
+        }
+        pullCoordinator.cancelForPeer(peerId, generation).forEach { it.invoke(message) }
+    }
+
     private fun ended(peer: TrustedPeer, attempt: Attempt, reason: String) {
         if (sessions[peer.id] !== attempt) return
         sessions.remove(peer.id)
         pending.remove(peer.id)
+        cancelPullsForPeer(peer.id, attempt.generation)
         val fallback = saved?.peers?.firstOrNull { it.id == peer.id }?.endpoint
         if (fallback != null && fallback != peer.endpoint && reason == "wrong_certificate") {
             advertised.remove(peer.id)
@@ -598,6 +660,7 @@ internal class CompanionState(private val context: Context) {
         sessions.remove(id)?.socket?.close()
         retryTasks.remove(id)?.let(main::removeCallbacks)
         pending.remove(id)
+        cancelPullsForPeer(id, message = "Cancelled before pull completed")
     }
 
     private fun closeConnections() {

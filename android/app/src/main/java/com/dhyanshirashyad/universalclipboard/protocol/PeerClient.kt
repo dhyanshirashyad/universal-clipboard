@@ -253,7 +253,7 @@ internal class TextEvent(val id: String, val text: String, val clock: Long, val 
     }
 }
 
-internal data class PullResult(val requestId: String, val status: String, val clock: Long)
+internal data class PullResult(val requestId: String, val status: String, val clock: Long, val eventId: String = "")
 
 internal class ConnectedPeer(
     private val link: TlsLink, private val cipher: SessionCipher, private val local: String,
@@ -317,7 +317,8 @@ internal class ConnectedPeer(
         val requestId = opened.payload.string("request_id")
         val status = opened.payload.string("status")
         val respClock = opened.payload.integer("lamport_clock")
-        return PullResult(requestId, status, respClock)
+        val eventId = opened.payload.optString("event_id", "")
+        return PullResult(requestId, status, respClock, eventId)
     }
 }
 

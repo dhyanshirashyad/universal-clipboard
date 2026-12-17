@@ -70,9 +70,11 @@ enum ControlActionRunner {
             let requestID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
             try await link.requestPull(id: requestID)
             var pullStatus: PullStatus?
+            var expectedEventID = ""
             while pullStatus == nil {
                 if case .pullResponse(let response) = try await link.receive(), response.requestID == requestID {
                     pullStatus = response.status
+                    expectedEventID = response.eventID
                 }
             }
             switch pullStatus {
@@ -90,6 +92,9 @@ enum ControlActionRunner {
 
             while true {
                 if case .text(let incoming) = try await link.receive() {
+                    if !expectedEventID.isEmpty && incoming.id != expectedEventID {
+                        continue
+                    }
                     guard incoming.fresh else {
                         try? await link.acknowledge(incoming, outcome: .expired)
                         return ("The received Windows text has expired.", nil)
