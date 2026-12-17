@@ -1,5 +1,8 @@
 import Foundation
 import XCTest
+#if os(macOS)
+import Darwin
+#endif
 @testable import ClipboardCore
 
 final class WindowsInteropTests: XCTestCase {
@@ -137,6 +140,13 @@ private final class WindowsFixture {
                 buffered.removeSubrange(...newline)
                 return line
             }
+            #if os(macOS)
+            var pfd = pollfd(fd: stdout.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&pfd, 1, 10_000)
+            guard ready > 0 else {
+                throw FixtureError.timeout
+            }
+            #endif
             let chunk = stdout.fileHandleForReading.availableData
             guard !chunk.isEmpty, buffered.count + chunk.count <= 32_768 else {
                 throw FixtureError.invalidResponse
@@ -163,5 +173,5 @@ private final class WindowsFixture {
         if process.isRunning { process.terminate() }
     }
 
-    private enum FixtureError: Error { case invalidResponse }
+    private enum FixtureError: Error { case invalidResponse, timeout }
 }
