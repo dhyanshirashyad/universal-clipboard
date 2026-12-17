@@ -109,17 +109,22 @@ class X11ClipboardBackend(ClipboardAdapter):
 
     def capabilities(self) -> AdapterCapabilities:
         detection = "xfixes_event" if self._xfixes_available else "polling"
+        supported = (
+            (
+                ClipboardFormatKind.PLAIN_TEXT.value,
+                ClipboardFormatKind.HTML.value,
+                ClipboardFormatKind.IMAGE_PNG.value,
+            )
+            if self._tool_name == "xclip"
+            else (ClipboardFormatKind.PLAIN_TEXT.value,)
+        )
         return AdapterCapabilities(
             backend_name=f"linux_x11_{self._tool_name}",
             platform_family="linux",
             change_detection=detection,
             supports_privacy_markers=self._targets_cmd is not None,
             verified_in_current_env=False,
-            supported_formats=(
-                ClipboardFormatKind.PLAIN_TEXT.value,
-                ClipboardFormatKind.HTML.value,
-                ClipboardFormatKind.IMAGE_PNG.value,
-            ),
+            supported_formats=supported,
             notes=(
                 "X11 CLIPBOARD backend (Level 4 automatic background sync). "
                 + ("Using XFixes selection events." if self._xfixes_available else "Using CLI polling fallback.")
@@ -148,6 +153,8 @@ class X11ClipboardBackend(ClipboardAdapter):
             libx11.XDefaultRootWindow.restype = ctypes.c_ulong
             libx11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
             libx11.XInternAtom.restype = ctypes.c_ulong
+            libx11.XFlush.argtypes = [ctypes.c_void_p]
+            libx11.XFlush.restype = ctypes.c_int
             libxfixes.XFixesQueryExtension.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
             libxfixes.XFixesSelectSelectionInput.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
             libx11.XPending.argtypes = [ctypes.c_void_p]

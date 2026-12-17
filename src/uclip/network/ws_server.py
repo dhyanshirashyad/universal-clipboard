@@ -615,7 +615,8 @@ class WebSocketBridgeServer:
                     raise ValueError("Mismatched clipboard_event envelope type")
                 payload = cipher.decrypt_json(env)
                 if (
-                    payload.get("event_id") != env.event_id
+                    env.origin_device_id != peer_id
+                    or payload.get("event_id") != env.event_id
                     or payload.get("origin_device_id") != env.origin_device_id
                     or payload.get("lamport_clock") != env.lamport_clock
                     or payload.get("origin_seq") != env.origin_seq

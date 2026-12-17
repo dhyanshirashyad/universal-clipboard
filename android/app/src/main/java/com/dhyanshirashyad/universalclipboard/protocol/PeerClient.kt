@@ -253,7 +253,7 @@ internal class TextEvent(val id: String, val text: String, val clock: Long, val 
     }
 }
 
-internal data class PullResult(val requestId: String, val status: String, val decoded: Decoded?)
+internal data class PullResult(val requestId: String, val status: String, val clock: Long)
 
 internal class ConnectedPeer(
     private val link: TlsLink, private val cipher: SessionCipher, private val local: String,
@@ -313,24 +313,11 @@ internal class ConnectedPeer(
 
     fun decodePullResponse(frame: JSONObject): PullResult {
         val opened = cipher.open(frame, "clipboard_pull_response")
+        checkWire(opened.payload.string("responder_device_id") == remote, "wrong_device")
         val requestId = opened.payload.string("request_id")
         val status = opened.payload.string("status")
-        if (status != "ok") return PullResult(requestId, status, null)
-        val eventJson = opened.payload.optJSONObject("event") ?: throw ProtocolFailure("invalid_pull_payload")
-        val header = Header(
-            "clipboard_event",
-            eventJson.string("event_id"),
-            eventJson.string("origin_device_id"),
-            local,
-            eventJson.integer("lamport_clock"),
-            eventJson.integer("origin_seq"),
-            eventJson.integer("created_at_ms"),
-            eventJson.integer("ttl_seconds"),
-            opened.header.session,
-            opened.header.counter,
-        )
-        checkWire(header.origin == remote, "wrong_device")
-        return PullResult(requestId, status, Decoded(header, eventJson))
+        val respClock = opened.payload.integer("lamport_clock")
+        return PullResult(requestId, status, respClock)
     }
 }
 

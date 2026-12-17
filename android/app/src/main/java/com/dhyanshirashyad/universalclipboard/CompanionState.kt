@@ -69,6 +69,7 @@ internal class CompanionState(private val context: Context) {
     private val retryTasks = mutableMapOf<String, Runnable>()
     private val pending = mutableMapOf<String, Pending>()
     private val pendingPullCallbacks = mutableMapOf<String, (String) -> Unit>()
+    private val pullApplyArmed = mutableMapOf<String, Pair<Long, ((String) -> Unit)?>>()
     private val seen = LinkedHashSet<Pair<String, String>>()
     private var pairing: Socket? = null
     private var selected: String? = null
@@ -459,10 +460,23 @@ internal class CompanionState(private val context: Context) {
                         "clipboard_event" -> {
                             val decoded = link.decodeEvent(frame)
                             val text = validatedText(decoded)
-                            val decision = FutureTask { accept(peer.id, attempt, decoded, text) }
+                            val armed = pullApplyArmed.remove(peer.id)
+                            val fromPull = armed != null && SystemClock.elapsedRealtime() < armed.first
+                            val decision = FutureTask { accept(peer.id, attempt, decoded, text, forceAutoApply = fromPull) }
                             main.post(decision)
                             val outcome = try { decision.get(5, TimeUnit.SECONDS) } finally { decision.cancel(false) }
                             link.acknowledge(decoded.header, outcome)
+                            if (fromPull) {
+                                main.post {
+                                    val msg = when (outcome) {
+                                        "applied_to_os" -> "Pulled and copied to Android clipboard"
+                                        "held_in_inbox" -> "Pulled to inbox (unlock or tap Apply)"
+                                        else -> "Pull declined ($outcome)"
+                                    }
+                                    armed?.second?.invoke(msg)
+                                    report(msg)
+                                }
+                            }
                         }
                         "clipboard_receipt" -> {
                             val receipt = link.decodeReceipt(frame)
@@ -480,25 +494,19 @@ internal class CompanionState(private val context: Context) {
                         }
                         "clipboard_pull_response" -> {
                             val pull = link.decodePullResponse(frame)
-                            if (pull.status == "ok" && pull.decoded != null) {
-                                val text = validatedText(pull.decoded)
-                                val decision = FutureTask { accept(peer.id, attempt, pull.decoded, text, forceAutoApply = true) }
-                                main.post(decision)
-                                val outcome = try { decision.get(5, TimeUnit.SECONDS) } finally { decision.cancel(false) }
-                                link.acknowledge(pull.decoded.header, outcome)
-                                main.post {
-                                    val msg = when (outcome) {
-                                        "applied_to_os" -> "Pulled and copied to Android clipboard"
-                                        "held_in_inbox" -> "Pulled to inbox (unlock or tap Apply)"
-                                        else -> "Pull declined ($outcome)"
+                            main.post {
+                                val cb = pendingPullCallbacks.remove(pull.requestId)
+                                if (pull.status == "available") {
+                                    pullApplyArmed[peer.id] = (SystemClock.elapsedRealtime() + 5_000L) to cb
+                                    report("Receiving pulled clipboard…")
+                                } else {
+                                    val msg = when (pull.status) {
+                                        "empty" -> "No eligible clipboard on peer"
+                                        "expired" -> "Peer clipboard expired"
+                                        "rejected_policy" -> "Pull rejected by peer policy"
+                                        else -> "Pull ${pull.status}"
                                     }
-                                    pendingPullCallbacks.remove(pull.requestId)?.invoke(msg)
-                                    report(msg)
-                                }
-                            } else {
-                                main.post {
-                                    val msg = if (pull.status == "empty") "No eligible clipboard on peer" else "Pull ${pull.status}"
-                                    pendingPullCallbacks.remove(pull.requestId)?.invoke(msg)
+                                    cb?.invoke(msg)
                                     report(msg)
                                 }
                             }

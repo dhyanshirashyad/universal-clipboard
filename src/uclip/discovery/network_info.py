@@ -181,6 +181,13 @@ def list_local_ipv4_interfaces() -> list[LocalNetworkInterface]:
     return found
 
 
+def get_best_local_ipv4s() -> list[str]:
+    """Return prioritized LAN IPv4 addresses (non-virtual adapters first)."""
+    ifaces = list_local_ipv4_interfaces()
+    preferred = [iface.ip for iface in ifaces if not iface.is_virtual_or_vpn]
+    return preferred or [iface.ip for iface in ifaces]
+
+
 def choose_best_peer_ipv4(
     candidates: list[str],
     local_interfaces: list[LocalNetworkInterface] | None = None,
