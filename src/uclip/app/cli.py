@@ -179,8 +179,13 @@ async def _run_daemon_async(args: argparse.Namespace) -> int:
                 print(f"Pairing URI: {uri}")
             elif cmd == "pair" and len(parts) >= 4:
                 try:
+                    def _cli_confirm_sas(sas_code: str, peer_name: str, fp_hex: str) -> bool:
+                        ans = input(f"Confirm SAS {sas_code} for {peer_name} ({fp_hex[:16]}) [y/N]: ").strip().lower()
+                        return ans in ("y", "yes")
+
+                    confirm_cb = _cli_confirm_sas if sys.stdin.isatty() else None
                     peer, sas = await controller.transport.pair_with_peer(
-                        parts[1], int(parts[2]), parts[3]
+                        parts[1], int(parts[2]), parts[3], confirm_sas=confirm_cb
                     )
                     print(f"Paired with {peer.device_name} ({peer.short_id}) SAS={sas}")
                 except Exception as exc:

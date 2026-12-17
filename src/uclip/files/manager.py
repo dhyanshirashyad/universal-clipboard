@@ -879,7 +879,10 @@ class FileTransferManager:
                             )
                         except Exception:
                             pass
-                    self._on_files_staged(staged_roots)
+                    try:
+                        self._on_files_staged(staged_roots)
+                    except Exception as pub_exc:
+                        self._logger.warning("Deferred or failed clipboard publication after staging: %s", pub_exc)
                 self._notify()
                 return True
             except Exception as exc:
@@ -978,7 +981,10 @@ class FileTransferManager:
                     )
                 except Exception:
                     pass
-            self._on_files_staged(staged_roots)
+            try:
+                self._on_files_staged(staged_roots)
+            except Exception as pub_exc:
+                self._logger.warning("Deferred or failed clipboard publication after staging: %s", pub_exc)
         self._notify()
 
     async def _handle_batch(self, peer_device_id: str, payload: dict[str, Any]) -> None:

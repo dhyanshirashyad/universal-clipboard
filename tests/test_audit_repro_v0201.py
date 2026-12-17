@@ -278,12 +278,12 @@ async def test_files_respect_clipboard_policy(tmp_path):
         # 2) Auto-apply enabled, but within local_copy_guard_seconds after a fresh local copy
         b.config.auto_apply_remote = True
         seq_local = cb_b.set_local_text("Fresh Local Guarded Text")
-        b.sync_engine._last_local_change_monotonic = time.monotonic()
+        b.sync_engine.handle_local_change(seq_local)
         b.sync_engine.apply_staged_files_to_clipboard((str(src),))
         assert cb_b.read_text().text == "Fresh Local Guarded Text"
 
         # 3) Screen locked: must not overwrite clipboard
-        b.sync_engine._last_local_change_monotonic = 0.0
+        b.config.local_copy_guard_seconds = 0.0
         b.sync_engine._screen_locked_paused = True
         b.sync_engine.apply_staged_files_to_clipboard((str(src),))
         assert cb_b.read_text().text == "Fresh Local Guarded Text"

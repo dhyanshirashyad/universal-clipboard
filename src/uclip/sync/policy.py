@@ -60,6 +60,14 @@ def authorize_peer_outbound(
         return PolicyDecision(False, "category_disallowed")
     if source_app and peer.is_app_excluded(source_app):
         return PolicyDecision(False, "source_app_excluded")
+    source_decision = evaluate_source_app_privacy(
+        source_app,
+        excluded_apps=config.sync_excluded_apps,
+        app_allowlist=config.sync_app_allowlist,
+        strict_attribution=config.strict_attribution_mode,
+    )
+    if not source_decision.allowed:
+        return source_decision
     return PolicyDecision(True, "ok")
 
 

@@ -8,6 +8,7 @@ from collections import deque
 from dataclasses import dataclass, field
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 import secrets
@@ -1596,7 +1597,14 @@ class PeerTransportManager:
 
     def broadcast_event(self, event: ClipboardEvent, *, source_app: str = "") -> int:
         """Send `event` to all eligible connected peers, sharing wire serialization across all recipients."""
-        if not self._running or self._sync_paused or self._suspended or self._privacy_paused():
+        if (
+            not self._running
+            or self._sync_paused
+            or not self._config.sync_enabled
+            or not self._config.send_enabled
+            or self._suspended
+            or self._privacy_paused()
+        ):
             return 0
         categories = {_FORMAT_CATEGORY.get(fmt, "text") for fmt in event.format_ids()}
         now_ms = int(time.time() * 1000)
@@ -1641,7 +1649,14 @@ class PeerTransportManager:
 
     def broadcast_history_message(self, msg_type: str, payload: dict[str, Any]) -> int:
         """Broadcast opt-in encrypted history item/metadata/delete across eligible peers."""
-        if not self._running or self._sync_paused or self._suspended or self._privacy_paused():
+        if (
+            not self._running
+            or self._sync_paused
+            or not self._config.sync_enabled
+            or not self._config.send_enabled
+            or self._suspended
+            or self._privacy_paused()
+        ):
             return 0
         if not self._config.history_enabled or not self._config.history_sync_enabled:
             return 0
@@ -2054,6 +2069,7 @@ class PeerTransportManager:
             peer_port = int(listen_port) if isinstance(listen_port, int) and 0 < listen_port < 65536 else None
             peer_is_simulated = bool(first_msg.get("is_simulated", False))
             peer_platform_family = str(first_msg.get("platform_family", "unknown"))[:24]
+            supports_pair_commit = bool(first_msg.get("supports_pair_commit", False))
 
             priv, pub_bytes, nonce = self._pairing.create_ephemeral_keypair()
             resp_hello = self._pairing.build_hello_message(
@@ -2071,6 +2087,7 @@ class PeerTransportManager:
                     "listen_port": self.bound_port,
                     "is_simulated": self._local_is_simulated,
                     "platform_family": self._local_platform_family,
+                    "supports_pair_commit": True,
                 },
                 max_frame_bytes=self._config.max_handshake_frame_bytes,
             )
@@ -2086,6 +2103,7 @@ class PeerTransportManager:
             try:
                 if not self._pairing_allowed():
                     raise PairingError("Privacy Lock closed this pairing session")
+                gen_before = self._pairing.generation
                 paired_peer, transcript = self._pairing.complete_responder_verification(
                     self_x25519_priv=priv,
                     self_x25519_pub=pub_bytes,
@@ -2102,7 +2120,6 @@ class PeerTransportManager:
                     peer_is_simulated=peer_is_simulated,
                     peer_platform_family=peer_platform_family,
                 )
-                refreshed = self._trust_store.upsert(paired_peer)
             except (PairingError, TrustStoreError) as exc:
                 await write_frame(
                     writer,
@@ -2111,6 +2128,43 @@ class PeerTransportManager:
                 )
                 raise
 
+            await write_frame(
+                writer,
+                {
+                    "type": "pair_confirm",
+                    "proof_b64": base64.b64encode(transcript.responder_proof()).decode("ascii"),
+                },
+                max_frame_bytes=self._config.max_handshake_frame_bytes,
+            )
+
+            if supports_pair_commit:
+                try:
+                    commit_msg = await read_frame(
+                        reader,
+                        max_frame_bytes=self._config.max_handshake_frame_bytes,
+                        timeout=65.0,
+                    )
+                except Exception as exc:
+                    raise PairingError("Initiator did not confirm SAS before timeout/disconnect") from exc
+                if commit_msg.get("type") != "pair_commit":
+                    reason = str(commit_msg.get("reason", "Pairing aborted by initiator"))
+                    raise PairingError(reason)
+                if (
+                    not self._pairing_allowed()
+                    or self._trust_store.is_blocked(paired_peer.device_id)
+                    or self._pairing.generation != gen_before
+                ):
+                    try:
+                        await write_frame(
+                            writer,
+                            {"type": "pair_error", "reason": "Pairing cancelled, locked, or expired before commit"},
+                            max_frame_bytes=self._config.max_handshake_frame_bytes,
+                        )
+                    except Exception:
+                        pass
+                    raise PairingError("Pairing cancelled, locked, or expired before commit")
+
+            refreshed = self._trust_store.upsert(paired_peer)
             if refreshed:
                 self._logger.warning(
                     "Security audit: refreshed pairing secret for existing device %s (%s) after PIN authorization",
@@ -2120,14 +2174,12 @@ class PeerTransportManager:
                 )
             self._paused_peers.discard(paired_peer.device_id)
             self._clear_ip_failures(remote_host)
-            await write_frame(
-                writer,
-                {
-                    "type": "pair_confirm",
-                    "proof_b64": base64.b64encode(transcript.responder_proof()).decode("ascii"),
-                },
-                max_frame_bytes=self._config.max_handshake_frame_bytes,
-            )
+            if supports_pair_commit:
+                await write_frame(
+                    writer,
+                    {"type": "pair_committed"},
+                    max_frame_bytes=self._config.max_handshake_frame_bytes,
+                )
             self._logger.info(
                 "Pairing accepted peer %s (%s) SAS=%s",
                 paired_peer.device_name,
@@ -2189,6 +2241,7 @@ class PeerTransportManager:
                     "listen_port": self.bound_port,
                     "is_simulated": self._local_is_simulated,
                     "platform_family": self._local_platform_family,
+                    "supports_pair_commit": True,
                 },
                 max_frame_bytes=self._config.max_handshake_frame_bytes,
             )
@@ -2257,11 +2310,58 @@ class PeerTransportManager:
                 platform_family=peer_platform_family,
             )
             if not self._pairing_allowed():
+                try:
+                    await write_frame(
+                        writer,
+                        {"type": "pair_abort", "reason": "Privacy Lock closed this pairing session"},
+                        max_frame_bytes=self._config.max_handshake_frame_bytes,
+                    )
+                except Exception:
+                    pass
                 raise PairingError("Privacy Lock closed this pairing session")
-            if confirm_sas is not None and not confirm_sas(
-                transcript.sas_code, paired_peer.device_name, v_fp
-            ):
-                raise PairingError("SAS confirmation rejected")
+            if confirm_sas is not None:
+                if inspect.iscoroutinefunction(confirm_sas):
+                    sas_ok = bool(await confirm_sas(transcript.sas_code, paired_peer.device_name, v_fp))
+                else:
+                    res = await asyncio.to_thread(confirm_sas, transcript.sas_code, paired_peer.device_name, v_fp)
+                    if inspect.isawaitable(res):
+                        sas_ok = bool(await res)
+                    else:
+                        sas_ok = bool(res)
+                if not sas_ok:
+                    try:
+                        await write_frame(
+                            writer,
+                            {"type": "pair_abort", "reason": "SAS confirmation rejected"},
+                            max_frame_bytes=self._config.max_handshake_frame_bytes,
+                        )
+                    except Exception:
+                        pass
+                    raise PairingError("SAS confirmation rejected")
+            if not self._pairing_allowed() or self._trust_store.is_blocked(paired_peer.device_id):
+                try:
+                    await write_frame(
+                        writer,
+                        {"type": "pair_abort", "reason": "Pairing policy blocked before commit"},
+                        max_frame_bytes=self._config.max_handshake_frame_bytes,
+                    )
+                except Exception:
+                    pass
+                raise PairingError("Privacy Lock or blocklist closed this pairing session")
+            await write_frame(
+                writer,
+                {"type": "pair_commit"},
+                max_frame_bytes=self._config.max_handshake_frame_bytes,
+            )
+            commit_ack = await read_frame(
+                reader,
+                max_frame_bytes=self._config.max_handshake_frame_bytes,
+                timeout=15.0,
+            )
+            if commit_ack.get("type") != "pair_committed":
+                raise PairingError(str(commit_ack.get("reason", "Responder aborted pairing")))
+            if not self._pairing_allowed() or self._trust_store.is_blocked(paired_peer.device_id):
+                raise PairingError("Privacy Lock or blocklist closed this pairing session")
             self._trust_store.upsert(paired_peer)
             self._paused_peers.discard(paired_peer.device_id)
             self._logger.info(

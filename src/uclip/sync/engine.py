@@ -1170,6 +1170,8 @@ class SyncEngine:
             src_app = getattr(self, "_latest_pull_source_app", "")
             if src_app and any(src_app.lower() == ex.strip().lower() for ex in excluded_apps if ex.strip()):
                 return "rejected_policy", None
+            if not self.policy.evaluate_source(src_app, files=False).allowed:
+                return "rejected_policy", None
             now_ms = int(time.time() * 1000)
             lifetime_ms = min(candidate.ttl_seconds, self._pull_max_ttl_seconds) * 1000
             if candidate.created_at_ms > now_ms + 120_000 or (now_ms - candidate.created_at_ms) > lifetime_ms:
@@ -1285,27 +1287,33 @@ class SyncEngine:
         owner = self.clipboard.get_source_app_name(verified_only=True)
         return (owner or "") if self.clipboard.get_sequence_number() == captured_seq else ""
 
-    def apply_staged_files_to_clipboard(self, paths: tuple[str, ...]) -> tuple[bool, str]:
+    def apply_staged_files_to_clipboard(
+        self, paths: tuple[str, ...], *, explicit_user_copy: bool = False
+    ) -> tuple[bool, str]:
         """Publish staged file/folder paths (`CF_HDROP` + `DROPEFFECT_COPY`) cleanly with LoopGuard."""
         if not paths:
             return False, "No paths provided"
         with self._lock:
             if (
-                not self.config.sync_enabled
-                or not self.config.receive_enabled
-                or not self.config.auto_apply_remote
-                or self._private_mode_active
+                self._private_mode_active
                 or self._locked_privacy_suspend
                 or self._screen_locked_paused
                 or self._system_suspended
             ):
-                return False, "Clipboard publication blocked by receive/auto-apply/privacy/lock policy"
-            if (
-                self.config.local_copy_guard_seconds > 0
-                and self._last_local_change_monotonic > 0
-                and (time.monotonic() - self._last_local_change_monotonic) < self.config.local_copy_guard_seconds
-            ):
-                return False, "Deferred file clipboard publication to protect fresh local copy"
+                return False, "Clipboard publication blocked by privacy/lock policy"
+            if not explicit_user_copy:
+                if (
+                    not self.config.sync_enabled
+                    or not self.config.receive_enabled
+                    or not self.config.auto_apply_remote
+                ):
+                    return False, "Clipboard publication blocked by receive/auto-apply policy"
+                if (
+                    self.config.local_copy_guard_seconds > 0
+                    and self._last_local_copy_monotonic > 0
+                    and (time.monotonic() - self._last_local_copy_monotonic) < self.config.local_copy_guard_seconds
+                ):
+                    return False, "Deferred file clipboard publication to protect fresh local copy"
         sel_sha = compute_file_selection_sha256(paths)
         self.loop_guard.begin_own_write(sel_sha)
         seq_after: int | None = None

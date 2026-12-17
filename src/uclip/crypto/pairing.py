@@ -250,12 +250,19 @@ class PairingManager:
         self._max_attempts = max_attempts
         self._lock = threading.Lock()
         self._active_challenge: PairingChallenge | None = None
+        self._generation: int = 0
         self._last_completed_sas_by_peer: dict[str, tuple[str, str]] = {}
+
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
 
     def replace_identity(self, identity: DeviceIdentity) -> None:
         with self._lock:
             self._identity = identity
             self._active_challenge = None
+            self._generation += 1
             self._last_completed_sas_by_peer.clear()
 
     def start_challenge(self, custom_pin: str | None = None) -> PairingChallenge:
@@ -273,6 +280,7 @@ class PairingManager:
         )
         with self._lock:
             self._active_challenge = challenge
+            self._generation += 1
             self._last_completed_sas_by_peer.clear()
         return challenge
 
@@ -286,6 +294,7 @@ class PairingManager:
             if self._active_challenge is not None:
                 self._active_challenge.consumed = True
             self._active_challenge = None
+            self._generation += 1
 
     def active_challenge(self) -> PairingChallenge | None:
         with self._lock:

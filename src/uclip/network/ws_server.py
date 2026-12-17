@@ -112,6 +112,7 @@ class WebSocketBridgeServer:
         get_lamport_clock: Callable[[], int] | None = None,
         privacy_paused: Callable[[], bool] | None = None,
         pairing_allowed: Callable[[], bool] | None = None,
+        is_peer_paused: Callable[[str], bool] | None = None,
     ) -> None:
         self._config = config
         self._identity = identity
@@ -123,6 +124,7 @@ class WebSocketBridgeServer:
         self._get_lamport_clock = get_lamport_clock or (lambda: 0)
         self._privacy_paused = privacy_paused or (lambda: False)
         self._pairing_allowed = pairing_allowed or (lambda: True)
+        self._is_peer_paused = is_peer_paused or (lambda _peer_id: False)
         self._server: asyncio.AbstractServer | None = None
         self.bound_port: int = 0
         self._sessions: dict[str, tuple[asyncio.StreamWriter, SessionCipher, PairedPeer]] = {}
@@ -205,6 +207,7 @@ class WebSocketBridgeServer:
                 peer,
                 config=self._config,
                 is_blocked=self._trust_store.is_blocked(peer_id),
+                is_peer_paused=self._is_peer_paused(peer_id),
                 privacy_paused=self._privacy_paused(),
                 categories=("text",),
                 source_app=source_app,
@@ -648,6 +651,7 @@ class WebSocketBridgeServer:
                 req_id = str(payload.get("request_id", ""))
                 if (
                     self._privacy_paused()
+                    or self._is_peer_paused(live_peer.device_id)
                     or not live_peer.allow_send
                     or not live_peer.allow_text
                     or live_peer.is_trust_expired()

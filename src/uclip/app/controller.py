@@ -275,6 +275,7 @@ class ApplicationController:
                 get_lamport_clock=lambda: self.sync_engine.lamport_clock,
                 privacy_paused=self._network_privacy_paused,
                 pairing_allowed=lambda: not self._is_admin_locked() and not self._rotating_identity,
+                is_peer_paused=self.transport.is_peer_paused,
             )
             if config.enable_ws_bridge
             else None
@@ -710,7 +711,7 @@ class ApplicationController:
         loop = self._loop
         if loop is not None and loop.is_running():
             def publish() -> None:
-                if self._network_privacy_paused():
+                if not self.config.sync_enabled or not self.config.send_enabled or self._network_privacy_paused():
                     return
                 item = payload.get("item")
                 if isinstance(item, dict):
@@ -1703,7 +1704,9 @@ class ApplicationController:
         return self.file_manager.clear_finished()
 
     def copy_staged_files_to_clipboard(self, paths: tuple[str, ...]) -> tuple[bool, str]:
-        return self.sync_engine.apply_staged_files_to_clipboard(paths)
+        if self._network_privacy_paused() or self._is_admin_locked():
+            return False, "Clipboard publication blocked by privacy/lock policy"
+        return self.sync_engine.apply_staged_files_to_clipboard(paths, explicit_user_copy=True)
 
     def clear_file_staging(self) -> int:
         cnt = self.file_manager.staging.clear_all_ready()
