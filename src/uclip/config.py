@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import socket
@@ -160,6 +160,16 @@ class AppConfig:
     pairing_ttl_seconds: int = 120
     pairing_max_attempts: int = 3
 
+    # V0.17 Optional remote connectivity (strictly opt-in; local LAN requires none of these)
+    remote_enabled: bool = False
+    remote_allow_direct: bool = True
+    remote_allow_relay: bool = False
+    remote_relay_host: str = ""
+    remote_relay_port: int = 0
+    remote_relay_token: str = ""
+    remote_peer_endpoints: dict[str, tuple[str, int]] = field(default_factory=dict)
+    remote_max_ttl_seconds: int = 60
+
     def __post_init__(self) -> None:
         if not self.device_name:
             self.device_name = socket.gethostname() or "uclip-device"
@@ -186,3 +196,7 @@ class AppConfig:
             raise ValueError("sensitive_content_action must be block, require_approval, or warn_only")
         if self.lock_method not in ("windows_hello_or_passcode", "passcode"):
             raise ValueError("lock_method must be windows_hello_or_passcode or passcode")
+        if self.remote_relay_port < 0 or self.remote_relay_port > 65535:
+            raise ValueError("remote_relay_port must be between 0 and 65535")
+        if self.remote_max_ttl_seconds < 5:
+            raise ValueError("remote_max_ttl_seconds must be at least 5 seconds")

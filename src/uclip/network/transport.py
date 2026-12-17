@@ -1501,7 +1501,51 @@ class PeerTransportManager:
             self._state_tracker.ensure_peer(peer.device_id, init_state)
             if peer.last_host and peer.last_port and not self._suspended:
                 self.ensure_peer_connection(peer.device_id, peer.last_host, peer.last_port)
+        if (
+            self._config.remote_enabled
+            and self._config.remote_allow_relay
+            and self._config.remote_relay_host
+            and self._config.remote_relay_port > 0
+        ):
+            self._start_relay_listener()
         return self.bound_port
+
+    def _start_relay_listener(self) -> None:
+        from uclip.network.relay import RelayClient
+
+        if getattr(self, "_relay_task", None) is not None:
+            return
+        self._relay_stop = asyncio.Event()
+        self._relay_bridge_tasks: set[asyncio.Task[None]] = getattr(self, "_relay_bridge_tasks", set())
+
+        async def _on_incoming(app_sock: socket.socket, bridge_task: asyncio.Task[None]) -> None:
+            self._relay_bridge_tasks.add(bridge_task)
+            bridge_task.add_done_callback(lambda t: self._relay_bridge_tasks.discard(t))
+            loop = asyncio.get_running_loop()
+            reader = asyncio.StreamReader()
+            protocol = asyncio.StreamReaderProtocol(reader, self._handle_incoming_connection, loop)
+            try:
+                await asyncio.wait_for(
+                    loop.connect_accepted_socket(lambda: protocol, app_sock, ssl=self._server_ssl),
+                    timeout=self._config.connect_timeout_seconds + 2.0,
+                )
+            except Exception:
+                try:
+                    app_sock.close()
+                except Exception:
+                    pass
+                bridge_task.cancel()
+
+        self._relay_task = asyncio.create_task(
+            RelayClient.listen_loop(
+                self._identity,
+                self._config.remote_relay_host,
+                self._config.remote_relay_port,
+                _on_incoming,
+                auth_token=self._config.remote_relay_token,
+                stop_event=self._relay_stop,
+            )
+        )
 
     async def stop(self) -> None:
         self._running = False
@@ -1513,6 +1557,15 @@ class PeerTransportManager:
         for session in list(self._sessions.values()):
             await session.close("transport_stop")
         self._sessions.clear()
+
+        if getattr(self, "_relay_stop", None) is not None:
+            self._relay_stop.set()
+        relay_task = getattr(self, "_relay_task", None)
+        if relay_task is not None:
+            relay_task.cancel()
+            self._relay_task = None
+        for bt in list(getattr(self, "_relay_bridge_tasks", ())):
+            bt.cancel()
 
         if self._server is not None:
             self._server.close()
@@ -2504,6 +2557,100 @@ class PeerTransportManager:
             timeout=self._config.connect_timeout_seconds,
         )
         _configure_tcp_socket(writer)
+        return await self._complete_outbound_sync(
+            reader, writer, host=host, port=port, expected_device_id=expected_device_id, update_endpoint=True
+        )
+
+    async def connect_sync_peer_via_relay(self, expected_device_id: str) -> PeerSessionInfo:
+        """Open an authenticated TLS 1.3 + E2EE sync session through the opt-in blind relay."""
+        if not (
+            self._config.remote_enabled
+            and self._config.remote_allow_relay
+            and self._config.remote_relay_host
+            and self._config.remote_relay_port > 0
+        ):
+            raise TransportAuthError("Remote relay connectivity is disabled")
+        from uclip.network.relay import RelayClient
+
+        self._state_tracker.transition(expected_device_id, PeerConnectionState.CONNECTING)
+        app_sock, bridge_task = await RelayClient.dial_peer(
+            self._identity,
+            self._config.remote_relay_host,
+            self._config.remote_relay_port,
+            expected_device_id,
+            auth_token=self._config.remote_relay_token,
+            connect_timeout=self._config.connect_timeout_seconds,
+        )
+        self._relay_bridge_tasks = getattr(self, "_relay_bridge_tasks", set())
+        self._relay_bridge_tasks.add(bridge_task)
+        bridge_task.add_done_callback(lambda t: self._relay_bridge_tasks.discard(t))
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(sock=app_sock, ssl=self._client_ssl, server_hostname="localhost"),
+                timeout=self._config.connect_timeout_seconds + 2.0,
+            )
+        except Exception:
+            try:
+                app_sock.close()
+            except Exception:
+                pass
+            bridge_task.cancel()
+            raise
+        return await self._complete_outbound_sync(
+            reader,
+            writer,
+            host=f"relay:{self._config.remote_relay_host}",
+            port=self._config.remote_relay_port,
+            expected_device_id=expected_device_id,
+            update_endpoint=False,
+        )
+
+    async def connect_peer_auto(
+        self,
+        peer: PairedPeer,
+        *,
+        local_host: str | None = None,
+        local_port: int | None = None,
+    ) -> PeerSessionInfo:
+        """Prioritize direct LAN, then direct remote/overlay, then optional blind relay."""
+        errors: list[Exception] = []
+        host = local_host or peer.last_host
+        port = local_port or peer.last_port
+        if host and port:
+            try:
+                return await self.connect_sync_peer(host, port, expected_device_id=peer.device_id)
+            except Exception as exc:
+                errors.append(exc)
+        if self._config.remote_enabled and self._config.remote_allow_direct:
+            remote_ep = self._config.remote_peer_endpoints.get(peer.device_id)
+            if remote_ep and remote_ep[0] and remote_ep[1] > 0:
+                try:
+                    return await self.connect_sync_peer(
+                        remote_ep[0], remote_ep[1], expected_device_id=peer.device_id
+                    )
+                except Exception as exc:
+                    errors.append(exc)
+        if (
+            self._config.remote_enabled
+            and self._config.remote_allow_relay
+            and self._config.remote_relay_host
+            and self._config.remote_relay_port > 0
+        ):
+            return await self.connect_sync_peer_via_relay(peer.device_id)
+        if errors:
+            raise errors[-1]
+        raise TransportAuthError("No direct or enabled remote transport available for peer")
+
+    async def _complete_outbound_sync(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        host: str,
+        port: int,
+        expected_device_id: str | None,
+        update_endpoint: bool,
+    ) -> PeerSessionInfo:
         keep_open = False
         try:
             if expected_device_id is not None and expected_device_id in self._sessions:
@@ -2521,7 +2668,8 @@ class PeerTransportManager:
             if peer.is_trust_expired():
                 raise TransportAuthError("Temporary trust for peer has expired")
 
-            self._trust_store.update_endpoint(peer_id, host, port)
+            if update_endpoint:
+                self._trust_store.update_endpoint(peer_id, host, port)
             self._state_tracker.transition(peer.device_id, PeerConnectionState.AUTHENTICATING)
             cipher, peer_features = await self._establish_sync_cipher(
                 role="initiator",

@@ -21,6 +21,7 @@
 | Pair | Transport | Status |
 | :--- | :--- | :--- |
 | **Windows ↔ Windows** | TLS 1.3 TCP (`47831`) | Runtime-tested + Physically verified (`v0.2–v0.10`). |
+| **Windows ↔ Windows (Remote / Blind Relay)** | Direct Remote / `RelayServer` (`TLS 1.3` + `SessionCipher`) | **Runtime-tested** (`test_remote_connectivity_v017.py`: direct-first fallback, bidirectional E2EE over relay, zero plaintext at relay, revocation). |
 | **Windows ↔ Linux** | TLS 1.3 TCP (`47831`) | Runtime-tested with virtual clipboard (`test_universal_interop_v015.py`); live X11/Wayland pending. |
 | **Linux ↔ Linux** | TLS 1.3 TCP (`47831`) | Runtime-tested with virtual clipboard (`test_universal_interop_v015.py`); live X11/Wayland pending. |
 | **Windows ↔ ChromeOS** | WebSocket + AEAD (`ws_server.py`) | **Runtime-tested with actual unpacked MV3 extension in headless Chromium (`msedge.exe` CDP)** + Python bridge tests. Physical Chromebook pending. |
