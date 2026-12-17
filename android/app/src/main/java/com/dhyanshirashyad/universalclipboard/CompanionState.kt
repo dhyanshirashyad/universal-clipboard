@@ -168,7 +168,7 @@ internal class CompanionState(private val context: Context) {
                 pending.remove(peerId)
                 continue
             }
-            if (backgroundClipboard.writeInBackground(item.text, allowOverwriteWhenUnobservable = true) == BackgroundWriteOutcome.APPLIED) {
+            if (backgroundClipboard.writeInBackground(item.text, allowOverwriteWhenUnobservable = false) == BackgroundWriteOutcome.APPLIED) {
                 pending.remove(peerId)
                 val attempt = sessions[peerId]
                 val link = attempt?.link
@@ -525,7 +525,7 @@ internal class CompanionState(private val context: Context) {
         clock = maxOf(clock, header.clock)
 
         if (forceAutoApply || isAutoReceiveEnabled()) {
-            when (backgroundClipboard.writeInBackground(text, allowOverwriteWhenUnobservable = true)) {
+            when (backgroundClipboard.writeInBackground(text, allowOverwriteWhenUnobservable = forceAutoApply)) {
                 BackgroundWriteOutcome.APPLIED -> {
                     pending.remove(id)
                     report("Auto-copied from peer to Android clipboard")

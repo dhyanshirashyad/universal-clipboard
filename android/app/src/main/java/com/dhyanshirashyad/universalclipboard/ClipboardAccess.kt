@@ -65,7 +65,7 @@ internal class ClipboardAccess(
         )
     }
 
-    fun writeInBackground(text: String, allowOverwriteWhenUnobservable: Boolean = true): BackgroundWriteOutcome {
+    fun writeInBackground(text: String, allowOverwriteWhenUnobservable: Boolean = false): BackgroundWriteOutcome {
         checkedText(text)
         if (lock.isDeviceLocked) return BackgroundWriteOutcome.DEFERRED_LOCKED
         val desc = clipboard.primaryClipDescription
@@ -77,6 +77,9 @@ internal class ClipboardAccess(
             val isRemote = desc.extras?.getBoolean(CLIP_REMOTE) == true
             val isSensitive = desc.extras?.getBoolean(CLIP_SENSITIVE) == true && !isRemote
             if (isSensitive) return BackgroundWriteOutcome.DEFERRED_CONFLICT
+            if (!isRemote && lastAppliedAtMs == 0L && desc.mimeTypeCount > 0) {
+                return BackgroundWriteOutcome.DEFERRED_CONFLICT
+            }
             if (Build.VERSION.SDK_INT >= 26 && !isRemote && desc.timestamp > lastAppliedAtMs && lastAppliedAtMs > 0L) {
                 return BackgroundWriteOutcome.DEFERRED_CONFLICT
             }

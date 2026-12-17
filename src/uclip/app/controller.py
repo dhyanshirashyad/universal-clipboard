@@ -809,7 +809,13 @@ class ApplicationController:
             self.file_manager.submit_file_selection(paths, source_app=self.sync_engine.last_outgoing_source_app)
 
     def _on_files_staged_locally(self, staged_paths: tuple[str, ...]) -> None:
-        if self.config.sync_enabled and self.config.receive_enabled and not self._network_privacy_paused():
+        if (
+            self.config.sync_enabled
+            and self.config.receive_enabled
+            and self.config.auto_apply_remote
+            and not self._network_privacy_paused()
+            and not self._is_admin_locked()
+        ):
             self.sync_engine.apply_staged_files_to_clipboard(staged_paths)
 
     async def _handle_remote_event(self, event: ClipboardEvent, peer: PairedPeer) -> SyncReceipt:
@@ -850,17 +856,34 @@ class ApplicationController:
         self._notify_ui()
 
     def _handle_pull_request(self, peer: PairedPeer) -> tuple[str, ClipboardEvent | None]:
-        if (
-            not self.config.sync_enabled
-            or self._network_privacy_paused()
-            or self._is_admin_locked()
-            or not (peer.allow_send and peer.allow_text)
-            or peer.is_trust_expired()
-            or self.trust_store.is_blocked(peer.device_id)
-            or self.transport.is_peer_paused(peer.device_id)
-        ):
+        from datetime import datetime
+        from uclip.sync.policy import authorize_peer_outbound
+
+        fresh = self.trust_store.get(peer.device_id)
+        src_app = getattr(self.sync_engine, "_latest_pull_source_app", "")
+        decision = authorize_peer_outbound(
+            fresh,
+            config=self.config,
+            is_blocked=self.trust_store.is_blocked(peer.device_id),
+            is_peer_paused=self.transport.is_peer_paused(peer.device_id),
+            privacy_paused=self._network_privacy_paused(),
+            admin_locked=self._is_admin_locked(),
+            categories=("text",),
+            source_app=src_app,
+        )
+        if not decision.allowed or fresh is None:
             return "rejected_policy", None
-        return self.sync_engine.get_pull_candidate_for_peer(peer.device_id)
+        paired_ms: int | None = None
+        if fresh.paired_at_iso:
+            try:
+                paired_ms = int(datetime.fromisoformat(fresh.paired_at_iso).timestamp() * 1000)
+            except Exception:
+                return "rejected_policy", None
+        return self.sync_engine.get_pull_candidate_for_peer(
+            fresh.device_id,
+            peer_paired_at_ms=paired_ms,
+            excluded_apps=fresh.excluded_apps,
+        )
 
     def _on_outgoing_event(self, event: ClipboardEvent) -> None:
         loop = self._loop
@@ -872,7 +895,7 @@ class ApplicationController:
                 if not self._network_privacy_paused():
                     self.transport.broadcast_event(event, source_app=src_app)
                     if self.ws_bridge is not None and self.ws_bridge.connected_count() > 0:
-                        asyncio.create_task(self.ws_bridge.broadcast_event(event))
+                        asyncio.create_task(self.ws_bridge.broadcast_event(event, source_app=src_app))
             loop.call_soon_threadsafe(broadcast)
 
     def _on_clipboard_changed(self, seq: int) -> None:
@@ -1567,7 +1590,9 @@ class ApplicationController:
         if send_enabled is not None:
             was_send_enabled = self.config.send_enabled
             self.config.send_enabled = send_enabled
-            if not was_send_enabled and send_enabled:
+            if not send_enabled:
+                self.sync_engine.clear_pull_candidate()
+            elif not was_send_enabled and send_enabled:
                 self.sync_engine.establish_clipboard_baseline()
         if receive_enabled is not None:
             self.config.receive_enabled = receive_enabled

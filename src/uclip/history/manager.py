@@ -608,7 +608,8 @@ class HistoryManager:
         )
         if updated is not None:
             if (
-                updated.sync_state != HistorySyncState.PRIVATE
+                updated.origin_device_id == self.local_device_id
+                and updated.sync_state != HistorySyncState.PRIVATE
                 and self.config.history_sync_enabled and self._on_sync_publish is not None
             ):
                 self._on_sync_publish("hist_meta", {"item": updated.to_sync_dict()})

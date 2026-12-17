@@ -19,6 +19,7 @@ import time
 from uclip.clipboard.base import ClipboardBundleReadResult, ClipboardFormatKind
 from uclip.clipboard.rich_text import extract_policy_inspection_text
 from uclip.config import AppConfig
+from uclip.storage.trust_store import PairedPeer
 from uclip.sync.models import BUNDLE_CONTENT_TYPE, TEXT_CONTENT_TYPE, ClipboardEvent
 
 
@@ -26,6 +27,40 @@ from uclip.sync.models import BUNDLE_CONTENT_TYPE, TEXT_CONTENT_TYPE, ClipboardE
 class PolicyDecision:
     allowed: bool
     reason: str = "ok"
+
+
+def authorize_peer_outbound(
+    peer: PairedPeer | None,
+    *,
+    config: AppConfig,
+    is_blocked: bool = False,
+    is_peer_paused: bool = False,
+    privacy_paused: bool = False,
+    admin_locked: bool = False,
+    categories: tuple[str, ...] = ("text",),
+    source_app: str = "",
+    now_ms: int | None = None,
+) -> PolicyDecision:
+    """Centralized fail-closed authorization check for outbound push/pull/bridge delivery."""
+    if not config.sync_enabled or not config.send_enabled:
+        return PolicyDecision(False, "send_disabled")
+    if privacy_paused or admin_locked:
+        return PolicyDecision(False, "privacy_or_lock_active")
+    if peer is None:
+        return PolicyDecision(False, "untrusted_peer")
+    if is_blocked:
+        return PolicyDecision(False, "blocked_peer")
+    if peer.suspended or is_peer_paused:
+        return PolicyDecision(False, "peer_suspended")
+    if peer.is_trust_expired(now_ms):
+        return PolicyDecision(False, "trust_expired")
+    if not peer.allow_send:
+        return PolicyDecision(False, "peer_send_disabled")
+    if not all(peer.allows_category(cat) for cat in categories):
+        return PolicyDecision(False, "category_disallowed")
+    if source_app and peer.is_app_excluded(source_app):
+        return PolicyDecision(False, "source_app_excluded")
+    return PolicyDecision(True, "ok")
 
 
 _SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (

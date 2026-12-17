@@ -179,7 +179,9 @@ class WebSocketBridgeServer:
         if len(dq) >= self._config.auth_failure_limit_per_ip:
             self._blocked_ips_until[ip] = now + self._config.auth_block_duration_seconds
 
-    async def broadcast_event(self, event: ClipboardEvent) -> int:
+    async def broadcast_event(self, event: ClipboardEvent, *, source_app: str = "") -> int:
+        from uclip.sync.policy import authorize_peer_outbound
+
         if self._sync_paused or self._privacy_paused():
             return 0
         if not fits_text_profile(event, 800 * 1024):
@@ -187,14 +189,17 @@ class WebSocketBridgeServer:
         sent = 0
         for peer_id, (writer, cipher, _cached_peer) in list(self._sessions.items()):
             peer = self._trust_store.get(peer_id)
-            if (
-                peer is None
-                or self._trust_store.is_blocked(peer_id)
-                or peer.is_trust_expired()
-                or not peer.allow_send
-                or not peer.allow_text
-            ):
-                await self.close_peer(peer_id)
+            decision = authorize_peer_outbound(
+                peer,
+                config=self._config,
+                is_blocked=self._trust_store.is_blocked(peer_id),
+                privacy_paused=self._privacy_paused(),
+                categories=("text",),
+                source_app=source_app,
+            )
+            if not decision.allowed:
+                if peer is None or self._trust_store.is_blocked(peer_id) or peer.is_trust_expired() or peer.suspended:
+                    await self.close_peer(peer_id)
                 continue
             try:
                 env = cipher.encrypt_json(

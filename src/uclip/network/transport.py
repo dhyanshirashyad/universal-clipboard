@@ -1645,6 +1645,10 @@ class PeerTransportManager:
             return 0
         if not self._config.history_enabled or not self._config.history_sync_enabled:
             return 0
+        if msg_type in ("hist_item", "hist_meta"):
+            item = payload.get("item")
+            if not isinstance(item, dict) or str(item.get("origin_device_id", "")) != self._identity.device_id:
+                return 0
         sent = 0
         now_ms = int(time.time() * 1000)
         msg_id = str(payload.get("item_id") or (payload.get("item") or {}).get("item_id") or uuid.uuid4().hex[:12])

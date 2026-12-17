@@ -620,6 +620,7 @@ class SyncEngine:
                 self.stats.suppressed_policy += 1
                 candidate = self._build_pull_candidate_locked(bundle, clock)
                 self._latest_pull_candidate = candidate
+                self._latest_pull_source_app = source_app
             self.logger.debug(
                 "Stage 4 Offline: ignored copy while disconnected (seq=%d); recorded baseline %s",
                 seq,
@@ -671,6 +672,7 @@ class SyncEngine:
             self._latest_pull_candidate = (
                 event if fits_text_profile(event, self.config.max_frame_bytes) else None
             )
+            self._latest_pull_source_app = source_app if self._latest_pull_candidate is not None else ""
         self.logger.info(
             "Stage 1-4 Capture: event=%s L=%d seq=%d %s",
             event.event_id[:8],
@@ -1132,11 +1134,25 @@ class SyncEngine:
         )
         return candidate if fits_text_profile(candidate, self.config.max_frame_bytes) else None
 
-    def get_pull_candidate_for_peer(self, peer_device_id: str) -> tuple[str, ClipboardEvent | None]:
+    def clear_pull_candidate(self) -> None:
+        """Clear any cached pull candidate (e.g. on send disable, privacy mode, or lock)."""
+        with self._lock:
+            self._latest_pull_candidate = None
+            self._latest_pull_source_app = ""
+
+    def get_pull_candidate_for_peer(
+        self,
+        peer_device_id: str,
+        *,
+        peer_paired_at_ms: int | None = None,
+        excluded_apps: tuple[str, ...] = (),
+    ) -> tuple[str, ClipboardEvent | None]:
         """Return (status, event) for an authenticated mobile on-demand pull."""
         with self._lock:
             if (
-                self._private_mode_active
+                not self.config.sync_enabled
+                or not self.config.send_enabled
+                or self._private_mode_active
                 or self._locked_privacy_suspend
                 or self._screen_locked_paused
                 or self._system_suspended
@@ -1149,6 +1165,11 @@ class SyncEngine:
             if candidate.origin_device_id != self.device_id:
                 self._latest_pull_candidate = None
                 return "empty", None
+            if peer_paired_at_ms is not None and candidate.created_at_ms < peer_paired_at_ms:
+                return "empty", None
+            src_app = getattr(self, "_latest_pull_source_app", "")
+            if src_app and any(src_app.lower() == ex.strip().lower() for ex in excluded_apps if ex.strip()):
+                return "rejected_policy", None
             now_ms = int(time.time() * 1000)
             lifetime_ms = min(candidate.ttl_seconds, self._pull_max_ttl_seconds) * 1000
             if candidate.created_at_ms > now_ms + 120_000 or (now_ms - candidate.created_at_ms) > lifetime_ms:
@@ -1268,6 +1289,23 @@ class SyncEngine:
         """Publish staged file/folder paths (`CF_HDROP` + `DROPEFFECT_COPY`) cleanly with LoopGuard."""
         if not paths:
             return False, "No paths provided"
+        with self._lock:
+            if (
+                not self.config.sync_enabled
+                or not self.config.receive_enabled
+                or not self.config.auto_apply_remote
+                or self._private_mode_active
+                or self._locked_privacy_suspend
+                or self._screen_locked_paused
+                or self._system_suspended
+            ):
+                return False, "Clipboard publication blocked by receive/auto-apply/privacy/lock policy"
+            if (
+                self.config.local_copy_guard_seconds > 0
+                and self._last_local_change_monotonic > 0
+                and (time.monotonic() - self._last_local_change_monotonic) < self.config.local_copy_guard_seconds
+            ):
+                return False, "Deferred file clipboard publication to protect fresh local copy"
         sel_sha = compute_file_selection_sha256(paths)
         self.loop_guard.begin_own_write(sel_sha)
         seq_after: int | None = None
