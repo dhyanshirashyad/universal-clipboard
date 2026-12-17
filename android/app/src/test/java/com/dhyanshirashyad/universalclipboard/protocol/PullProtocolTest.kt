@@ -33,13 +33,13 @@ class PullProtocolTest {
             "content_sha256" to hex(digest(raw)),
             "byte_length" to raw.size,
         )
-        val header = Header(eventId, remoteId, 7L, 1L, now, 120L, "clipboard_event")
+        val header = Header("clipboard_event", eventId, remoteId, localId, 7L, 1L, now, 120L, "s1", 1L)
         assertEquals("Android V0.16 pull test", validatedText(Decoded(header, eventJson)))
         assertNull(json("request_id" to "r1", "status" to "empty").optJSONObject("event"))
         assertNotNull(localId)
         assertEquals(false, otherId == remoteId)
         assertThrows(ProtocolFailure::class.java) {
-            validatedText(Decoded(Header(eventId, otherId, 7L, 1L, now, 120L, "clipboard_event"), eventJson))
+            validatedText(Decoded(Header("clipboard_event", eventId, otherId, localId, 7L, 1L, now, 120L, "s1", 1L), eventJson))
         }
     }
 }

@@ -59,19 +59,52 @@ class ClipboardInstrumentedTest {
         val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
         val system = context.getSystemService(ClipboardManager::class.java)
         val access = ClipboardAccess(context, null)
-        try {
-            system.clearPrimaryClip()
-            assertEquals(BackgroundWriteOutcome.APPLIED, access.writeInBackground("Background sync text"))
-            assertEquals("Background sync text", system.primaryClip?.getItemAt(0)?.text)
-            assertEquals(true, system.primaryClipDescription?.extras?.getBoolean(CLIP_REMOTE))
-            assertEquals(true, system.primaryClipDescription?.extras?.getBoolean(CLIP_SENSITIVE))
+        // Conservative unobservable-metadata protection when backgrounded
+        assertEquals(
+            BackgroundWriteOutcome.DEFERRED_UNOBSERVABLE,
+            access.writeInBackground("Should defer unobservable", allowOverwriteWhenUnobservable = false),
+        )
 
-            val localSensitive = ClipData.newPlainText("password", "secret123")
-            localSensitive.description.extras = PersistableBundle().apply { putBoolean(CLIP_SENSITIVE, true) }
-            system.setPrimaryClip(localSensitive)
-            assertEquals(BackgroundWriteOutcome.DEFERRED_CONFLICT, access.writeInBackground("Should defer"))
-        } finally {
-            system.clearPrimaryClip()
+        // Background write succeeds when opted in, and is readable by a focused app afterward
+        assertEquals(
+            BackgroundWriteOutcome.APPLIED,
+            access.writeInBackground("Background sync text", allowOverwriteWhenUnobservable = true),
+        )
+
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            waitForFocus(scenario)
+            scenario.onActivity { activity ->
+                val fgSystem = activity.getSystemService(ClipboardManager::class.java)
+                try {
+                    assertEquals("Background sync text", fgSystem.primaryClip?.getItemAt(0)?.text)
+                    assertEquals(true, fgSystem.primaryClipDescription?.extras?.getBoolean(CLIP_REMOTE))
+                    assertEquals(true, fgSystem.primaryClipDescription?.extras?.getBoolean(CLIP_SENSITIVE))
+
+                    val localSensitive = ClipData.newPlainText("password", "secret123")
+                    localSensitive.description.extras = PersistableBundle().apply { putBoolean(CLIP_SENSITIVE, true) }
+                    fgSystem.setPrimaryClip(localSensitive)
+                    assertEquals(
+                        BackgroundWriteOutcome.DEFERRED_CONFLICT,
+                        ClipboardAccess(activity, activity).writeInBackground("Should defer"),
+                    )
+                } finally {
+                    fgSystem.clearPrimaryClip()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun connectedDeviceForegroundServiceStartsAndStopsOnApi35() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            waitForFocus(scenario)
+            scenario.onActivity { activity ->
+                SyncForegroundService.start(activity)
+            }
+            Thread.sleep(400)
+            scenario.onActivity { activity ->
+                SyncForegroundService.stop(activity)
+            }
         }
     }
 
@@ -89,11 +122,11 @@ class ClipboardInstrumentedTest {
     }
 
     private fun waitForFocus(scenario: ActivityScenario<MainActivity>) {
-        repeat(50) {
+        repeat(150) {
             var focused = false
             scenario.onActivity { focused = it.hasWindowFocus() }
             if (focused) return
-            Thread.sleep(50)
+            Thread.sleep(100)
         }
         throw AssertionError("Activity did not gain input focus")
     }

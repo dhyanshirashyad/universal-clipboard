@@ -318,13 +318,16 @@ internal class ConnectedPeer(
         if (status != "ok") return PullResult(requestId, status, null)
         val eventJson = opened.payload.optJSONObject("event") ?: throw ProtocolFailure("invalid_pull_payload")
         val header = Header(
+            "clipboard_event",
             eventJson.string("event_id"),
             eventJson.string("origin_device_id"),
+            local,
             eventJson.integer("lamport_clock"),
             eventJson.integer("origin_seq"),
             eventJson.integer("created_at_ms"),
             eventJson.integer("ttl_seconds"),
-            "clipboard_event",
+            opened.header.session,
+            opened.header.counter,
         )
         checkWire(header.origin == remote, "wrong_device")
         return PullResult(requestId, status, Decoded(header, eventJson))

@@ -309,19 +309,18 @@ async def test_real_chromium_extension_e2e_pairing_and_clipboard_transfer(tmp_pa
             await asyncio.sleep(0.1)
         assert ui["status"] == "Connected"
 
-        # Real extension -> Windows Host clipboard transfer
-        await cdp_eval(
-            "chrome.runtime.sendMessage({type:'local_clipboard_changed', text:'Real Chromium Extension -> Windows ✓'})"
-        )
-        for _ in range(30):
-            if cb.read_text().text == "Real Chromium Extension -> Windows ✓":
-                break
-            await asyncio.sleep(0.1)
-        assert cb.read_text().text == "Real Chromium Extension -> Windows ✓"
-
-        # Verify offscreen document is active and Windows -> Real Chromium OS clipboard write works
+        # Verify offscreen document is active and genuine Chromium clipboard capture works via offscreen.js polling
         has_offscreen = await cdp_eval("chrome.offscreen.hasDocument()")
         assert has_offscreen is True
+        await asyncio.sleep(0.8)  # allow offscreen.js 500ms poller to establish baseline
+
+        # Write to Chromium's real clipboard via navigator.clipboard.writeText (NO injected local_clipboard_changed!)
+        await cdp_eval("navigator.clipboard.writeText('Real Chromium Clipboard -> Offscreen Poller -> Host ✓')")
+        for _ in range(40):
+            if cb.read_text().text == "Real Chromium Clipboard -> Offscreen Poller -> Host ✓":
+                break
+            await asyncio.sleep(0.1)
+        assert cb.read_text().text == "Real Chromium Clipboard -> Offscreen Poller -> Host ✓"
 
         seq_win = cb.set_local_text("Windows -> Real Chromium Offscreen ✓")
         app.sync_engine.handle_local_change(seq_win)
