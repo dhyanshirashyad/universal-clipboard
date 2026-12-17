@@ -1226,6 +1226,8 @@ class ApplicationController:
         self.sync_engine.purge_peer_state(device_id)
         fut = self.submit_coro(self.transport.revoke_peer(device_id))
         ok = bool(fut.result(timeout=timeout))
+        if self.ws_bridge is not None:
+            self.submit_coro(self.ws_bridge.close_peer(device_id)).result(timeout=timeout)
         if ok:
             self._record_privacy_event("revocation", f"Permanently revoked device trust ({device_id[:12]})", "security", device_id=device_id)
         return ok
@@ -1312,6 +1314,8 @@ class ApplicationController:
         if self._loop is not None and self._loop.is_running():
             fut = self.submit_coro(self.transport.block_peer(device_id, reason=reason))
             ok = bool(fut.result(timeout=timeout))
+            if self.ws_bridge is not None:
+                self.submit_coro(self.ws_bridge.close_peer(device_id)).result(timeout=timeout)
             if ok:
                 self._record_privacy_event("revocation", f"Blocked peer ({reason})", "security", device_id=device_id)
             return ok
@@ -1543,6 +1547,8 @@ class ApplicationController:
             was_sync_enabled = self.config.sync_enabled
             self.config.sync_enabled = sync_enabled
             self.transport.set_sync_paused(not sync_enabled)
+            if self.ws_bridge is not None:
+                self.ws_bridge.set_sync_paused(not sync_enabled)
             if not sync_enabled:
                 self.sync_engine.clear_pull_candidate()
                 if self._loop is not None and self._loop.is_running():

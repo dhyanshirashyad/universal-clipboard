@@ -96,6 +96,24 @@ export async function signTranscript(pkcs8B64, fields) {
   return new Uint8Array(await crypto.subtle.sign('Ed25519', key, joined));
 }
 
+export async function verifyTranscript(spkiB64, signatureB64, fields) {
+  const key = await crypto.subtle.importKey('spki', b64Decode(spkiB64), { name: 'Ed25519' }, false, ['verify']);
+  const pipe = enc.encode('|');
+  const joined = fields.reduce((acc, cur, idx) => (idx === 0 ? cur : concatBytes(acc, pipe, cur)));
+  return crypto.subtle.verify('Ed25519', key, b64Decode(signatureB64), joined);
+}
+
+export async function verifyHmacSha256(keyBytes, messageBytes, proofBytes) {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    keyBytes,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['verify']
+  );
+  return crypto.subtle.verify('HMAC', key, proofBytes, messageBytes);
+}
+
 export class SessionCipher {
   constructor(localId, remoteId, sessionId, sendKey, receiveKey) {
     this.localId = localId;
@@ -152,7 +170,7 @@ export class SessionCipher {
   }
 
   open(envelope, expectedType) {
-    if (envelope.msg_type !== expectedType || envelope.session_id !== this.sessionId) {
+    if (envelope.protocol_version !== 1 || envelope.msg_type !== expectedType || envelope.session_id !== this.sessionId) {
       throw new Error('invalid_envelope_header');
     }
     if (envelope.origin_device_id !== this.remoteId || envelope.target_device_id !== this.localId) {

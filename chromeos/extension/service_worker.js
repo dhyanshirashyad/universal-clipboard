@@ -9,6 +9,8 @@ import {
   sha256,
   signTranscript,
   toHex,
+  verifyHmacSha256,
+  verifyTranscript,
 } from './crypto/protocol.js';
 
 const enc = new TextEncoder();
@@ -74,32 +76,63 @@ async function startPairing(host, port, pin) {
 
   return new Promise((resolve, reject) => {
     let responderInfo = null;
-    socket.onopen = async () => {
-      // Request challenge; responder validates pin-bound proof after hello exchange.
-      socket.send(
-        JSON.stringify({
-          type: 'pair_request',
-          platform_family: 'chromeos',
-          cert_der_b64: identity.spkiB64,
-          hello: {
-            device_id: identity.deviceId,
-            device_name: 'ChromeOS',
-            cert_fp: identity.certFp,
-            x25519_pub_b64: b64Encode(ephPub),
-            nonce_b64: b64Encode(nonce),
-            signature_b64: '',
-          },
-        })
-      );
+    let authKey = null;
+    let tHash = null;
+
+    socket.onopen = () => {
+      socket.send(JSON.stringify({ type: 'pair_hello_init' }));
     };
+
     socket.onmessage = async (ev) => {
       try {
         const msg = JSON.parse(ev.data);
+        if (msg.type === 'pair_server_info') {
+          const sig = await signTranscript(identity.pkcs8B64, [
+            enc.encode('uclip-v1-pair-hello'),
+            enc.encode('initiator'),
+            enc.encode(identity.deviceId),
+            enc.encode(msg.device_id),
+            enc.encode(identity.certFp),
+            enc.encode(msg.cert_fp),
+            ephPub,
+            nonce,
+          ]);
+          socket.send(
+            JSON.stringify({
+              type: 'pair_request',
+              platform_family: 'chromeos',
+              cert_der_b64: identity.spkiB64,
+              hello: {
+                device_id: identity.deviceId,
+                device_name: 'ChromeOS',
+                cert_fp: identity.certFp,
+                x25519_pub_b64: b64Encode(ephPub),
+                nonce_b64: b64Encode(nonce),
+                signature_b64: b64Encode(sig),
+              },
+            })
+          );
+          return;
+        }
         if (msg.type === 'pair_challenge') {
           const r = msg.hello;
-          responderInfo = r;
+          const spkiB64 = msg.responder_spki_b64;
+          if (!spkiB64) throw new Error('missing_responder_spki');
           const rPubBytes = b64Decode(r.x25519_pub_b64);
           const rNonce = b64Decode(r.nonce_b64);
+          const sigValid = await verifyTranscript(spkiB64, r.signature_b64, [
+            enc.encode('uclip-v1-pair-hello'),
+            enc.encode('responder'),
+            enc.encode(r.device_id),
+            enc.encode(identity.deviceId),
+            enc.encode(r.cert_fp),
+            enc.encode(identity.certFp),
+            rPubBytes,
+            rNonce,
+          ]);
+          if (!sigValid) throw new Error('bad_responder_signature');
+
+          responderInfo = { ...r, spkiB64 };
           const rPub = await crypto.subtle.importKey('raw', rPubBytes, { name: 'X25519' }, false, []);
           const shared = new Uint8Array(
             await crypto.subtle.deriveBits({ name: 'X25519', public: rPub }, eph.privateKey, 256)
@@ -109,14 +142,14 @@ async function startPairing(host, port, pin) {
               ? [identity.deviceId, r.device_id, identity.certFp, r.cert_fp, ephPub, rPubBytes, nonce, rNonce]
               : [r.device_id, identity.deviceId, r.cert_fp, identity.certFp, rPubBytes, ephPub, rNonce, nonce];
           const pipe = enc.encode('|');
-          const tHash = await sha256(
+          tHash = await sha256(
             concatBytes(
               enc.encode(lowId), pipe, enc.encode(highId), pipe,
               enc.encode(lowFp), pipe, enc.encode(highFp), pipe,
               lowPub, pipe, highPub, pipe, lowNonce, pipe, highNonce
             )
           );
-          const authKey = await hkdfSha256(shared, tHash, `uclip-v1-pair-auth:${pin}`, 32);
+          authKey = await hkdfSha256(shared, tHash, `uclip-v1-pair-auth:${pin}`, 32);
           const pairRoot = await hkdfSha256(shared, tHash, 'uclip-v1-pair-root', 32);
           const sasBytes = await hkdfSha256(shared, tHash, 'uclip-v1-sas', 4);
           const sasNum = new DataView(sasBytes.buffer).getUint32(0, false) % 1_000_000;
@@ -126,12 +159,21 @@ async function startPairing(host, port, pin) {
           responderInfo.sas = sas;
           socket.send(JSON.stringify({ type: 'pair_verify', proof_b64: b64Encode(proof) }));
         } else if (msg.type === 'pair_confirm') {
+          if (!authKey || !tHash || !msg.proof_b64) throw new Error('missing_responder_proof');
+          const proofValid = await verifyHmacSha256(
+            authKey,
+            concatBytes(enc.encode('responder:'), tHash),
+            b64Decode(msg.proof_b64)
+          );
+          if (!proofValid) throw new Error('bad_responder_proof');
+
           pendingPairing = {
             deviceId: responderInfo.device_id,
             name: msg.responder_device_name || responderInfo.device_name || 'Peer',
             host,
             port: Number(port),
             certFp: msg.responder_cert_fp || responderInfo.cert_fp,
+            spkiB64: responderInfo.spkiB64,
             pairRootB64: responderInfo.pairRootB64,
             sas: responderInfo.sas,
           };
@@ -198,8 +240,24 @@ async function connectPeer() {
         return;
       }
       if (msg.type === 'sync_ack') {
-        const rPub = await crypto.subtle.importKey('raw', b64Decode(msg.x25519_pub_b64), { name: 'X25519' }, false, []);
+        const rPubBytes = b64Decode(msg.x25519_pub_b64);
         const rNonce = b64Decode(msg.nonce_b64);
+        if (msg.device_id !== peer.deviceId || !peer.spkiB64) {
+          throw new Error('missing_or_mismatched_peer_identity');
+        }
+        const ackValid = await verifyTranscript(peer.spkiB64, msg.signature_b64, [
+          enc.encode('uclip-v1-sync-auth'),
+          enc.encode('responder'),
+          enc.encode(peer.deviceId),
+          enc.encode(identity.deviceId),
+          enc.encode(peer.certFp),
+          enc.encode(identity.certFp),
+          rPubBytes,
+          rNonce,
+        ]);
+        if (!ackValid) throw new Error('bad_sync_ack_signature');
+
+        const rPub = await crypto.subtle.importKey('raw', rPubBytes, { name: 'X25519' }, false, []);
         const shared = new Uint8Array(await crypto.subtle.deriveBits({ name: 'X25519', public: rPub }, eph.privateKey, 256));
         const cmp = nonce.every((v, i) => v === rNonce[i]) ? 0 : nonce.findIndex((v, i) => v !== rNonce[i]);
         const firstLess = cmp >= 0 && nonce[cmp] < rNonce[cmp];
@@ -227,7 +285,27 @@ async function connectPeer() {
         return;
       }
       if (msg.type === 'clipboard_event' && cipher) {
-        const payload = cipher.open(msg.envelope, 'clipboard_event');
+        const envHeader = msg.envelope;
+        const payload = cipher.open(envHeader, 'clipboard_event');
+        if (
+          payload.event_id !== envHeader.event_id ||
+          payload.origin_device_id !== envHeader.origin_device_id ||
+          payload.lamport_clock !== envHeader.lamport_clock ||
+          payload.origin_seq !== envHeader.origin_seq ||
+          payload.created_at_ms !== envHeader.created_at_ms ||
+          payload.ttl_seconds !== envHeader.ttl_seconds ||
+          payload.content_type !== 'text/plain;charset=utf-8'
+        ) {
+          throw new Error('mismatched_clipboard_metadata');
+        }
+        const rawBytes = enc.encode(payload.text);
+        if (
+          rawBytes.length !== payload.byte_length ||
+          toHex(await sha256(rawBytes)) !== payload.content_sha256
+        ) {
+          throw new Error('mismatched_clipboard_digest');
+        }
+
         const { paused: isPaused } = await getState();
         const now = Date.now();
         let outcome = 'applied_to_os';
@@ -339,8 +417,16 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === 'toggle_private') {
     (async () => {
       const { privateMode } = await getState();
-      await chrome.storage.local.set({ privateMode: !privateMode });
-      sendResponse({ privateMode: !privateMode });
+      const next = !privateMode;
+      await chrome.storage.local.set({ privateMode: next });
+      if (!next) {
+        await ensureOffscreen(false);
+        const { paused } = await getState();
+        if (!paused && ws && ws.readyState === WebSocket.OPEN) {
+          await ensureOffscreen(true);
+        }
+      }
+      sendResponse({ privateMode: next });
     })();
     return true;
   }

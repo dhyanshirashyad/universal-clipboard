@@ -3,6 +3,7 @@ let lastDigest = null;
 let ownWriteDigest = null;
 let ownWriteUntil = 0;
 let pollTimer = null;
+let baselineEstablished = false;
 
 async function sha256Hex(text) {
   const bytes = new TextEncoder().encode(text);
@@ -49,9 +50,16 @@ async function writeClipboardText(text) {
 async function pollOnce() {
   const text = await readClipboardText();
   if (!text || text.includes('\0') || new TextEncoder().encode(text).length > 96 * 1024) {
+    baselineEstablished = true;
     return;
   }
   const digest = await sha256Hex(text);
+  if (!baselineEstablished) {
+    // Establish initial/reconnect baseline without replaying pre-existing clipboard text.
+    lastDigest = digest;
+    baselineEstablished = true;
+    return;
+  }
   if (ownWriteDigest === digest && Date.now() < ownWriteUntil) {
     lastDigest = digest;
     return;
@@ -64,6 +72,7 @@ async function pollOnce() {
 
 function startPolling() {
   if (pollTimer) return;
+  baselineEstablished = false;
   pollTimer = setInterval(pollOnce, 500);
 }
 
@@ -72,6 +81,7 @@ function stopPolling() {
     clearInterval(pollTimer);
     pollTimer = null;
   }
+  baselineEstablished = false;
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {

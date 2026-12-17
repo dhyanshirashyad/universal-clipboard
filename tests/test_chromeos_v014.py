@@ -130,6 +130,22 @@ async def test_chromeos_ws_bridge_pair_bidirectional_sync_and_security_gates(tmp
     assert ws_port > 0
 
     try:
+        # Web Origin (CSWSH) must be rejected with 403 Forbidden
+        r_org, w_org = await asyncio.open_connection("127.0.0.1", ws_port)
+        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        w_org.write(
+            (
+                f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{ws_port}\r\n"
+                f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Origin: https://evil.example\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            ).encode("ascii")
+        )
+        await w_org.drain()
+        org_resp = await r_org.readuntil(b"\r\n\r\n")
+        assert b"403 Forbidden" in org_resp
+        w_org.close()
+
         # Untrusted sync_hello must be rejected
         r_bad, w_bad = await _ws_connect("127.0.0.1", ws_port)
         await _ws_send_json(w_bad, {"type": "sync_hello", "device_id": "ff" * 32})
@@ -137,13 +153,43 @@ async def test_chromeos_ws_bridge_pair_bidirectional_sync_and_security_gates(tmp
         assert rej["type"] == "sync_rejected"
         w_bad.close()
 
-        # Pair ChromeOS client
+        # Pair ChromeOS client with full Ed25519 signature & 3-strike PIN lockout check
         ch = app.start_pairing()
         cr_dir = tmp_path / "chromeos"
         cr_id = DeviceIdentity.load_or_create(cr_dir / "id.json", secret_store=create_secret_store(cr_dir))
         cr_pair = PairingManager(cr_id, "ChromeOS")
 
+        # Bad Ed25519 signature on pair_request must fail
+        r_sig, w_sig = await _ws_connect("127.0.0.1", ws_port)
+        priv_bad, pub_bad, nonce_bad = cr_pair.create_ephemeral_keypair()
+        bad_hello = cr_pair.build_hello_message(
+            role="initiator",
+            peer_device_id=app.identity.device_id,
+            peer_cert_fp=app.identity.cert_fingerprint_sha256,
+            x25519_pub=pub_bad,
+            nonce=nonce_bad,
+        )
+        bad_hello["signature_b64"] = base64.b64encode(b"\x00" * 64).decode("ascii")
+        await _ws_send_json(
+            w_sig,
+            {
+                "type": "pair_request",
+                "platform_family": "chromeos",
+                "cert_der_b64": base64.b64encode(cr_id.cert_der).decode("ascii"),
+                "hello": bad_hello,
+            },
+        )
+        with pytest.raises((EOFError, asyncio.IncompleteReadError)):
+            await _ws_recv_json(r_sig)
+        w_sig.close()
+
+        # Valid pair_request via pair_hello_init -> pair_server_info
         r, w = await _ws_connect("127.0.0.1", ws_port)
+        await _ws_send_json(w, {"type": "pair_hello_init"})
+        srv_info = await _ws_recv_json(r)
+        assert srv_info["type"] == "pair_server_info"
+        assert srv_info["device_id"] == app.identity.device_id
+
         priv, pub, nonce = cr_pair.create_ephemeral_keypair()
         hello = cr_pair.build_hello_message(
             role="initiator",
@@ -163,6 +209,7 @@ async def test_chromeos_ws_bridge_pair_bidirectional_sync_and_security_gates(tmp
         )
         chal = await _ws_recv_json(r)
         assert chal["type"] == "pair_challenge"
+        assert "responder_spki_b64" in chal
         secrets = cr_pair.build_initiator_transcript(
             pin=ch.pin,
             self_x25519_priv=priv,
@@ -176,15 +223,47 @@ async def test_chromeos_ws_bridge_pair_bidirectional_sync_and_security_gates(tmp
         await _ws_send_json(w, {"type": "pair_verify", "proof_b64": base64.b64encode(secrets.initiator_proof()).decode("ascii")})
         conf = await _ws_recv_json(r)
         assert conf["type"] == "pair_confirm"
+        assert base64.b64decode(conf["proof_b64"]) == secrets.responder_proof()
         w.close()
 
         stored = app.trust_store.get(cr_id.device_id)
         assert stored is not None
         assert stored.platform_family == "chromeos"
 
-        # Open authenticated sync session
+        # sync_hello with bad Ed25519 signature must be rejected
+        r_bsync, w_bsync = await _ws_connect("127.0.0.1", ws_port)
+        s_priv_b, s_pub_b, s_nonce_b = cr_pair.create_ephemeral_keypair()
+        await _ws_send_json(
+            w_bsync,
+            {
+                "type": "sync_hello",
+                "device_id": cr_id.device_id,
+                "x25519_pub_b64": base64.b64encode(s_pub_b).decode("ascii"),
+                "nonce_b64": base64.b64encode(s_nonce_b).decode("ascii"),
+                "signature_b64": base64.b64encode(b"\x01" * 64).decode("ascii"),
+            },
+        )
+        rej_sync = await _ws_recv_json(r_bsync)
+        assert rej_sync == {"type": "sync_rejected", "reason": "bad_signature"}
+        w_bsync.close()
+
+        # Open authenticated sync session with valid Ed25519 signature
         r2, w2 = await _ws_connect("127.0.0.1", ws_port)
         s_priv, s_pub, s_nonce = cr_pair.create_ephemeral_keypair()
+        sync_sig = cr_id.sign(
+            b"|".join(
+                [
+                    b"uclip-v1-sync-auth",
+                    b"initiator",
+                    cr_id.device_id.encode("ascii"),
+                    app.identity.device_id.encode("ascii"),
+                    cr_id.cert_fingerprint_sha256.encode("ascii"),
+                    app.identity.cert_fingerprint_sha256.encode("ascii"),
+                    s_pub,
+                    s_nonce,
+                ]
+            )
+        )
         await _ws_send_json(
             w2,
             {
@@ -192,6 +271,7 @@ async def test_chromeos_ws_bridge_pair_bidirectional_sync_and_security_gates(tmp
                 "device_id": cr_id.device_id,
                 "x25519_pub_b64": base64.b64encode(s_pub).decode("ascii"),
                 "nonce_b64": base64.b64encode(s_nonce).decode("ascii"),
+                "signature_b64": base64.b64encode(sync_sig).decode("ascii"),
             },
         )
         ack = await _ws_recv_json(r2)
@@ -260,6 +340,99 @@ async def test_chromeos_ws_bridge_pair_bidirectional_sync_and_security_gates(tmp
         pushed = await _ws_recv_json(r2)
         assert cipher.decrypt_json(EncryptedEnvelope.from_dict(pushed["envelope"]))["text"] == "From Windows to ChromeOS"
 
+        # Revocation must close active WebSocket session immediately
+        assert await app.transport.revoke_peer(cr_id.device_id)
+        await app.ws_bridge.close_peer(cr_id.device_id)
+        with pytest.raises((EOFError, asyncio.IncompleteReadError)):
+            await _ws_recv_json(r2)
+
         w2.close()
     finally:
         await app.stop_async()
+
+
+def test_chromium_v8_webcrypto_and_extension_load(tmp_path):
+    import http.server
+    import threading
+
+    edge = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
+    if not edge.exists():
+        pytest.skip("Desktop Chromium (msedge.exe) not available")
+
+    vectors_rel = "protocol/v1-text-vectors.json"
+
+    class _Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=str(ROOT), **kwargs)
+
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/__v014_test__.html":
+                html = f"""<!DOCTYPE html><html><body><pre id="out">PENDING</pre><script type="module">
+import {{ openChaCha20Poly1305 }} from '/chromeos/extension/crypto/chacha20poly1305.js';
+import {{ generateIdentity, signTranscript, verifyTranscript, SessionCipher, b64Encode, b64Decode }} from '/chromeos/extension/crypto/protocol.js';
+
+try {{
+  const v = await (await fetch('/{vectors_rel}')).json();
+  const key = Uint8Array.from(v.session.low_to_high_key.match(/../g).map(x => parseInt(x, 16)));
+  const env = v.session.frame.envelope;
+  const aad = new TextEncoder().encode(v.session.aad);
+  const pt = openChaCha20Poly1305(key, b64Decode(env.nonce_b64), b64Decode(env.ciphertext_b64), aad);
+  const ready = JSON.parse(new TextDecoder().decode(pt));
+  if (ready.ready !== true) throw new Error('vector_mismatch');
+
+  const id = await generateIdentity();
+  const sig = await signTranscript(id.pkcs8B64, [new TextEncoder().encode('uclip-test')]);
+  const ok = await verifyTranscript(id.spkiB64, b64Encode(sig), [new TextEncoder().encode('uclip-test')]);
+  if (!ok) throw new Error('ed25519_verify_failed');
+
+  const shared = crypto.getRandomValues(new Uint8Array(32));
+  const root = crypto.getRandomValues(new Uint8Array(32));
+  const salt = crypto.getRandomValues(new Uint8Array(32));
+  const a = await SessionCipher.create(id.deviceId, 'ff'.repeat(32), root, shared, salt);
+  const b = await SessionCipher.create('ff'.repeat(32), id.deviceId, root, shared, salt);
+  const sealed = a.seal('clipboard_event', '1'.repeat(32), 1, 1, Date.now(), 120, {{ text: 'chromium-ok' }});
+  const opened = b.open(sealed, 'clipboard_event');
+  if (opened.text !== 'chromium-ok') throw new Error('cipher_roundtrip_failed');
+  document.getElementById('out').textContent = 'PASS_V8_WEBCRYPTO';
+}} catch (e) {{
+  document.getElementById('out').textContent = 'ERR:' + e.message;
+}}
+</script></body></html>"""
+                body = html.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            super().do_GET()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    srv_port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        profile = tmp_path / "edge-profile"
+        proc = subprocess.run(
+            [
+                str(edge),
+                "--headless=new",
+                "--disable-gpu",
+                "--no-first-run",
+                f"--user-data-dir={profile}",
+                f"--load-extension={ROOT / 'chromeos' / 'extension'}",
+                "--virtual-time-budget=3000",
+                "--dump-dom",
+                f"http://127.0.0.1:{srv_port}/__v014_test__.html",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert "PASS_V8_WEBCRYPTO" in proc.stdout, f"stdout={proc.stdout} stderr={proc.stderr}"
+    finally:
+        srv.shutdown()
+        srv.server_close()

@@ -10,7 +10,10 @@ Branch `v0.14-chromeos`.
   - [offscreen.js](../chromeos/extension/offscreen.js) uses an offscreen document (`Reason.CLIPBOARD`) to monitor and write the ChromeOS system clipboard (500ms digest polling with own-write echo suppression).
   - [chacha20poly1305.js](../chromeos/extension/crypto/chacha20poly1305.js) and [protocol.js](../chromeos/extension/crypto/protocol.js) implement RFC 8439 ChaCha20-Poly1305 + WebCrypto Ed25519/X25519/HKDF-SHA256 with zero external npm dependencies.
 - **Authenticated WebSocket Bridge ([ws_server.py](../src/uclip/network/ws_server.py)):**
-  - Opt-in (`--enable-ws-bridge`, default port `47832`) pure-stdlib RFC 6455 WebSocket server wired into `ApplicationController`, enforcing `16 KiB` pre-auth bounds, `800 KiB` text-profile bounds, Ed25519 identity binding, 6-digit SAS pairing, ChaCha20-Poly1305 E2EE, and `clipboard_pull_v1`.
+  - Opt-in (`--enable-ws-bridge`, default port `47832`) pure-stdlib RFC 6455 WebSocket server wired into `ApplicationController`, enforcing `Origin` validation (`chrome-extension://` or absent; rejects web origins with `403` against CSWSH), masked-frame enforcement, `16 KiB` pre-auth bounds, `800 KiB` text-profile bounds, connection caps & per-IP failure throttling, mutual Ed25519 handshake signature verification (`pair_request`, `pair_challenge`, `sync_hello`, `sync_ack`), 3-strike PIN lockout, mutual HMAC pairing proofs, envelope-to-payload metadata verification, ChaCha20-Poly1305 E2EE, `clipboard_pull_v1`, and immediate session teardown on pause/revoke/block.
+- **Privacy & Baseline Guarantees ([offscreen.js](../chromeos/extension/offscreen.js), [popup.html](../chromeos/extension/popup.html)):**
+  - Establishes an initial/reconnect clipboard baseline without replaying pre-existing clipboard contents on connect or unpause.
+  - Browser clipboard APIs cannot inspect OS password-manager markers (`ConcealedType` / `x-kde-passwordManagerHint`); this limitation is explicitly disclosed in the popup UI alongside the one-click **Private Copy Mode** toggle.
 
 ## ChromeOS Subsystem Scope & Limitations
 
