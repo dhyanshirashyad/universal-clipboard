@@ -318,6 +318,10 @@ async function connectPeer() {
         } else if (recentEvents.has(payload.event_id)) {
           outcome = 'already_processed';
         } else {
+          if (recentEvents.size >= 1000) {
+            const oldestKey = recentEvents.keys().next().value;
+            recentEvents.delete(oldestKey);
+          }
           recentEvents.set(payload.event_id, now);
           clock = Math.max(clock, payload.lamport_clock || 0);
           await ensureOffscreen(true);

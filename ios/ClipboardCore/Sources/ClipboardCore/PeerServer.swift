@@ -240,7 +240,7 @@ public final class PeerServer {
                 "ready": true,
                 "device_id": identity.id,
                 "lamport_clock": localClock,
-                "features": [textProfile, textOnlyProfile, pullProfile],
+                "features": [textProfile, textOnlyProfile],
             ]
         ), maximum: handshakeLimit)
 

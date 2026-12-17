@@ -39,6 +39,7 @@ class GuidedPairingDialog(QDialog):
 
     _pairing_succeeded = Signal(object, str)
     _pairing_failed = Signal(str)
+    _sas_prompt_requested = Signal(str, str, str, object, object)
 
     def __init__(
         self,
@@ -73,6 +74,7 @@ class GuidedPairingDialog(QDialog):
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(450)
         self._poll_timer.timeout.connect(self._on_poll_tick)
+        self._sas_prompt_requested.connect(self._on_sas_prompt_requested)
         self._poll_mode: str = "none"
 
         self._pairing_succeeded.connect(self._on_pair_worker_success)
@@ -605,9 +607,18 @@ class GuidedPairingDialog(QDialog):
         host = self._selected_host
         port = self._selected_port
 
+        def confirm_sas(sas_code: str, peer_name: str, fp_hex: str) -> bool:
+            ev = threading.Event()
+            result_box: list[bool] = [False]
+            self._sas_prompt_requested.emit(sas_code, peer_name, fp_hex, ev, result_box)
+            ev.wait(timeout=60.0)
+            return result_box[0]
+
         def worker() -> None:
             try:
-                peer, sas = self.controller.pair_with_sync(host, port, pin)
+                peer, sas = self.controller.pair_with_sync(
+                    host, port, pin, timeout=65.0, confirm_sas=confirm_sas
+                )
                 self._pairing_succeeded.emit(peer, sas)
             except Exception as exc:
                 msg = str(exc) or exc.__class__.__name__
@@ -621,6 +632,26 @@ class GuidedPairingDialog(QDialog):
                 self._pairing_failed.emit(friendly)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _on_sas_prompt_requested(
+        self, sas_code: str, peer_name: str, fp_hex: str, ev: threading.Event, result_box: list[bool]
+    ) -> None:
+        from PySide6.QtWidgets import QMessageBox
+
+        reply = QMessageBox.question(
+            self,
+            "Confirm Pairing Security Code (SAS)",
+            (
+                f"Confirm that '{peer_name}' displays this matching 6-digit code:\n\n"
+                f"    {sas_code}\n\n"
+                f"TLS Fingerprint: {fp_hex[:16]}…\n\n"
+                "Only approve if both devices show the exact same code."
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        result_box[0] = reply == QMessageBox.StandardButton.Yes
+        ev.set()
 
     def _render_qr_pixmap(self, payload: str) -> None:
         if not payload:
@@ -671,6 +702,26 @@ class GuidedPairingDialog(QDialog):
                 self._pairing_failed.emit(f"URI pairing failed: {exc}")
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _on_sas_prompt_requested(
+        self, sas_code: str, peer_name: str, fp_hex: str, ev: threading.Event, result_box: list[bool]
+    ) -> None:
+        from PySide6.QtWidgets import QMessageBox
+
+        reply = QMessageBox.question(
+            self,
+            "Confirm Pairing Security Code (SAS)",
+            (
+                f"Confirm that '{peer_name}' displays this matching 6-digit code:\n\n"
+                f"    {sas_code}\n\n"
+                f"TLS Fingerprint: {fp_hex[:16]}…\n\n"
+                "Only approve if both devices show the exact same code."
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        result_box[0] = reply == QMessageBox.StandardButton.Yes
+        ev.set()
 
     def _on_pair_worker_success(self, peer, sas: str) -> None:
         self._pairing_in_flight = False

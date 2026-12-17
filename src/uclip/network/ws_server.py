@@ -45,39 +45,42 @@ def _is_allowed_ws_origin(origin: str | None) -> bool:
 
 
 async def _read_ws_message(reader: asyncio.StreamReader, *, max_bytes: int, timeout: float | None = None) -> str:
-    """Read one complete masked client RFC 6455 text frame."""
-    chunks: list[bytes] = []
-    total = 0
-    while True:
-        hdr_coro = reader.readexactly(2)
-        hdr = await (asyncio.wait_for(hdr_coro, timeout=timeout) if timeout else hdr_coro)
-        b1, b2 = hdr[0], hdr[1]
-        fin = bool(b1 & 0x80)
-        opcode = b1 & 0x0F
-        masked = bool(b2 & 0x80)
-        length = b2 & 0x7F
-        if opcode == 0x8:
-            raise EOFError("WebSocket closed by peer")
-        if not masked:
-            raise WebSocketError("Unmasked client WebSocket frame rejected")
-        if length == 126:
-            length = struct.unpack("!H", await reader.readexactly(2))[0]
-        elif length == 127:
-            length = struct.unpack("!Q", await reader.readexactly(8))[0]
-        if length > max_bytes or total + length > max_bytes:
-            raise WebSocketError(f"WebSocket frame exceeds ceiling ({max_bytes} bytes)")
-        mask_key = await reader.readexactly(4)
-        payload = bytearray(await reader.readexactly(length)) if length else bytearray()
-        for idx in range(length):
-            payload[idx] ^= mask_key[idx % 4]
-        if opcode in (0x9, 0xA):
-            continue
-        if opcode not in (0x1, 0x0):
-            raise WebSocketError(f"Unsupported WebSocket opcode {opcode}")
-        chunks.append(bytes(payload))
-        total += length
-        if fin:
-            return b"".join(chunks).decode("utf-8")
+    """Read one complete masked client RFC 6455 text frame with whole-frame timeout."""
+
+    async def _read_inner() -> str:
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            hdr = await reader.readexactly(2)
+            b1, b2 = hdr[0], hdr[1]
+            fin = bool(b1 & 0x80)
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+            if opcode == 0x8:
+                raise EOFError("WebSocket closed by peer")
+            if not masked:
+                raise WebSocketError("Unmasked client WebSocket frame rejected")
+            if length == 126:
+                length = struct.unpack("!H", await reader.readexactly(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", await reader.readexactly(8))[0]
+            if length > max_bytes or total + length > max_bytes:
+                raise WebSocketError(f"WebSocket frame exceeds ceiling ({max_bytes} bytes)")
+            mask_key = await reader.readexactly(4)
+            payload = bytearray(await reader.readexactly(length)) if length else bytearray()
+            for idx in range(length):
+                payload[idx] ^= mask_key[idx % 4]
+            if opcode in (0x9, 0xA):
+                continue
+            if opcode not in (0x1, 0x0):
+                raise WebSocketError(f"Unsupported WebSocket opcode {opcode}")
+            chunks.append(bytes(payload))
+            total += length
+            if fin:
+                return b"".join(chunks).decode("utf-8")
+
+    return await (asyncio.wait_for(_read_inner(), timeout=timeout) if timeout else _read_inner())
 
 
 async def _write_ws_text(writer: asyncio.StreamWriter, text: str) -> None:

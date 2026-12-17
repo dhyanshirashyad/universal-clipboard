@@ -1233,12 +1233,14 @@ class ApplicationController:
     def pair_with_sync(
         self, host: str, port: int, pin: str, timeout: float = 10.0,
         *, expected_fingerprint: str = "", expected_device_prefix: str = "",
+        confirm_sas=None,
     ) -> tuple[PairedPeer, str]:
         if self._is_admin_locked():
             raise PermissionError("Unlock privacy lock before pairing a new device")
         fut = self.submit_coro(self.transport.pair_with_peer(
             host, port, pin,
             expected_fingerprint=expected_fingerprint, expected_device_prefix=expected_device_prefix,
+            confirm_sas=confirm_sas,
         ))
         peer, sas = fut.result(timeout=timeout)
         self._record_privacy_event("pairing", "Paired trusted device", "info", device_id=peer.device_id)

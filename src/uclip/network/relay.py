@@ -216,6 +216,7 @@ class RelayServer:
         self.bound_port: int = 0
         self._registered: dict[str, tuple[asyncio.StreamReader, asyncio.StreamWriter]] = {}
         self._pending: dict[str, tuple[asyncio.StreamReader, asyncio.StreamWriter, asyncio.Future[tuple[asyncio.StreamReader, asyncio.StreamWriter]], str]] = {}
+        self._active_tunnels = 0
         self._seen_nonces: dict[tuple[str, str], float] = {}
         self._lock = asyncio.Lock()
         self._logger = logging.getLogger("uclip.relay")
@@ -275,7 +276,7 @@ class RelayServer:
             elif role == "dial":
                 target_id = str(reg.get("target_device_id", ""))
                 async with self._lock:
-                    if len(self._pending) >= self._max_sessions:
+                    if len(self._pending) + self._active_tunnels >= self._max_sessions:
                         await _write_ctrl(writer, {"type": "relay_error", "reason": "relay_busy"})
                         return
                     standby = self._registered.get(target_id)
@@ -301,11 +302,17 @@ class RelayServer:
                 await _write_ctrl(writer, {"type": "relay_paired", "session_id": session_id})
                 await _write_ctrl(resp_writer, {"type": "relay_paired", "session_id": session_id})
                 keep_open = True
-                await asyncio.gather(
-                    _pipe_streams(reader, resp_writer, self._on_relayed_bytes),
-                    _pipe_streams(resp_reader, writer, self._on_relayed_bytes),
-                    return_exceptions=True,
-                )
+                async with self._lock:
+                    self._active_tunnels += 1
+                try:
+                    await asyncio.gather(
+                        _pipe_streams(reader, resp_writer, self._on_relayed_bytes),
+                        _pipe_streams(resp_reader, writer, self._on_relayed_bytes),
+                        return_exceptions=True,
+                    )
+                finally:
+                    async with self._lock:
+                        self._active_tunnels = max(0, self._active_tunnels - 1)
                 for w in (writer, resp_writer):
                     try:
                         w.close()
