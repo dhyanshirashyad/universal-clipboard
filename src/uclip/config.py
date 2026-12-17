@@ -40,6 +40,8 @@ class AppConfig:
     data_dir: Path = Path(".uclip-data/default")
     listen_host: str = "0.0.0.0"
     listen_port: int = 0
+    enable_ws_bridge: bool = False
+    listen_ws_port: int = 47832
     clipboard_backend: str = "auto"  # auto | windows | linux | macos | virtual
     enable_mdns: bool = True
 

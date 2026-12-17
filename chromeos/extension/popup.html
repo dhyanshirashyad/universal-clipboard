@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Universal Clipboard</title>
+  <style>
+    body { font-family: system-ui, sans-serif; width: 300px; padding: 12px; margin: 0; }
+    h3 { margin: 0 0 8px 0; font-size: 15px; }
+    .row { margin: 8px 0; font-size: 13px; }
+    input, button { width: 100%; box-sizing: border-box; margin-top: 4px; padding: 6px; }
+    .sas { font-size: 20px; font-weight: bold; letter-spacing: 2px; text-align: center; margin: 8px 0; }
+  </style>
+</head>
+<body>
+  <h3>Universal Clipboard</h3>
+  <div class="row">Status: <strong id="status">Loading…</strong></div>
+  <div id="peer-info" class="row"></div>
+
+  <div id="pair-box">
+    <input id="host" placeholder="Peer IPv4 (e.g. 192.168.1.10)" />
+    <input id="port" type="number" value="47832" placeholder="WebSocket Port" />
+    <input id="pin" placeholder="6-digit PIN" />
+    <button id="pair-btn">Pair Device</button>
+  </div>
+
+  <div id="sas-box" style="display:none;">
+    <div class="sas" id="sas-code"></div>
+    <button id="confirm-btn">Codes Match</button>
+  </div>
+
+  <div class="row">
+    <button id="pause-btn">Pause Sync</button>
+    <button id="private-btn">Private Copy Mode: Off</button>
+    <button id="forget-btn" style="display:none;">Forget Device</button>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

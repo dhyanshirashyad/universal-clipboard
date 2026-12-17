@@ -52,6 +52,7 @@ from uclip.history import (
 )
 from uclip.logging_setup import TraceEntry, TraceRingBuffer, configure_logging
 from uclip.network import PeerConnectionState, PeerConnectionStatus, PeerSessionInfo, PeerTransportManager
+from uclip.network.ws_server import WebSocketBridgeServer
 from uclip.storage import (
     BlockedPeer,
     PairedPeer,
@@ -262,8 +263,26 @@ class ApplicationController:
             on_state_change=self._notify_ui,
             peer_supports_feature=self.transport.session_supports_feature,
         )
+        self.ws_bridge: WebSocketBridgeServer | None = (
+            WebSocketBridgeServer(
+                config=config,
+                identity=self.identity,
+                trust_store=self.trust_store,
+                pairing_manager=self.pairing_manager,
+                logger=self.logger,
+                on_remote_event=self._handle_remote_event,
+                on_pull_request=self._handle_pull_request,
+                get_lamport_clock=lambda: self.sync_engine.lamport_clock,
+                privacy_paused=self._network_privacy_paused,
+            )
+            if config.enable_ws_bridge
+            else None
+        )
         self.sync_engine.set_has_eligible_peers_callback(
-            lambda: self.transport.eligible_connected_peer_count() > 0
+            lambda: (
+                self.transport.eligible_connected_peer_count() > 0
+                or (self.ws_bridge is not None and self.ws_bridge.connected_count() > 0)
+            )
         )
         self.discovery = MdnsDiscoveryService(
             device_id=self.identity.device_id,
@@ -852,6 +871,8 @@ class ApplicationController:
             def broadcast() -> None:
                 if not self._network_privacy_paused():
                     self.transport.broadcast_event(event, source_app=src_app)
+                    if self.ws_bridge is not None and self.ws_bridge.connected_count() > 0:
+                        asyncio.create_task(self.ws_bridge.broadcast_event(event))
             loop.call_soon_threadsafe(broadcast)
 
     def _on_clipboard_changed(self, seq: int) -> None:
@@ -917,6 +938,8 @@ class ApplicationController:
         )
         self.sync_engine.establish_clipboard_baseline()
         port = await self.transport.start()
+        if self.ws_bridge is not None:
+            await self.ws_bridge.start(host=self.config.listen_host, port=self.config.listen_ws_port)
         self.clipboard.start(self._on_clipboard_changed)
         if sys.platform == "win32" and self.clipboard.capabilities().platform_family == "windows":
             self.power_monitor.start()
@@ -962,6 +985,8 @@ class ApplicationController:
         self.file_manager.cancel_all(reason="Application stopping")
         self.file_manager.bind_loop(None)
         await self.discovery.stop()
+        if self.ws_bridge is not None:
+            await self.ws_bridge.stop()
         await self.transport.stop()
         self.history_manager.stop()
         self.history_store.close()

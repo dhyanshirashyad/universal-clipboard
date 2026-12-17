@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Universal Clipboard for ChromeOS",
+  "version": "0.14.0",
+  "description": "Encrypted, native-first cross-platform clipboard synchronization for ChromeOS.",
+  "minimum_chrome_version": "116",
+  "permissions": [
+    "offscreen",
+    "clipboardRead",
+    "clipboardWrite",
+    "storage",
+    "alarms"
+  ],
+  "background": {
+    "service_worker": "service_worker.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Universal Clipboard"
+  }
+}
