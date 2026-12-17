@@ -1567,9 +1567,13 @@ class PeerTransportManager:
         relay_task = getattr(self, "_relay_task", None)
         if relay_task is not None:
             relay_task.cancel()
+            await asyncio.gather(relay_task, return_exceptions=True)
             self._relay_task = None
-        for bt in list(getattr(self, "_relay_bridge_tasks", ())):
+        bridge_tasks = list(getattr(self, "_relay_bridge_tasks", ()))
+        for bt in bridge_tasks:
             bt.cancel()
+        if bridge_tasks:
+            await asyncio.gather(*bridge_tasks, return_exceptions=True)
 
         if self._server is not None:
             self._server.close()

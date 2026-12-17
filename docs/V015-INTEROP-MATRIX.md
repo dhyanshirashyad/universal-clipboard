@@ -51,7 +51,7 @@
 - **V0.12 / V0.12.1:** macOS compilation, runtime validation, and Apple Continuity bridge experiment (no Mac / CI billing limit).
 - **V0.13.1:** Live Linux X11 and Wayland (`wl-paste --watch`, KDE/Sway/Hyprland/GNOME) execution (no local Linux environment).
 - **V0.14.1:** Physical Chromebook validation across ChromeOS/Android/Crostini boundaries.
-- **V0.16.1 (Android):** Physical Android device validation (emulator Android 15 API 35 + live Kotlin↔Windows `WireTest` + `app-debug.apk` build completed locally).
+- **V0.19 (Reliability & Perf):** Direct 20-item & relayed 10-item latency benchmarks, zero-leak shutdown (`loop_exceptions == 0`), and 5-node rapid burst convergence verified (`test_reliability_perf_v019.py`). Audit-ready for V0.20; physical/WSL/Apple validations remain open below.
 - **V0.13.1 (Linux):** Live X11/Wayland execution in WSL 2 / Ubuntu (requires user Admin UAC approval for `wsl --install -d Ubuntu`).
 
 ---

@@ -228,7 +228,12 @@ internal class CompanionState(private val context: Context) {
             return
         }
         val requestId = java.util.UUID.randomUUID().toString().replace("-", "")
-        if (onResult != null) pendingPullCallbacks[requestId] = onResult
+        if (onResult != null) {
+            pendingPullCallbacks[requestId] = onResult
+            main.postDelayed({
+                pendingPullCallbacks.remove(requestId)?.invoke("Pull request timed out")
+            }, 12_000)
+        }
         report("Pulling latest clipboard…")
         io.execute {
             try {

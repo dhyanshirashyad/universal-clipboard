@@ -1,4 +1,5 @@
 const bufferEl = document.getElementById('clipboard-buffer');
+let lastText = null;
 let lastDigest = null;
 let ownWriteDigest = null;
 let ownWriteUntil = 0;
@@ -53,18 +54,24 @@ async function pollOnce() {
     baselineEstablished = true;
     return;
   }
+  if (baselineEstablished && text === lastText) {
+    return;
+  }
   const digest = await sha256Hex(text);
   if (!baselineEstablished) {
     // Establish initial/reconnect baseline without replaying pre-existing clipboard text.
+    lastText = text;
     lastDigest = digest;
     baselineEstablished = true;
     return;
   }
   if (ownWriteDigest === digest && Date.now() < ownWriteUntil) {
+    lastText = text;
     lastDigest = digest;
     return;
   }
   if (digest !== lastDigest) {
+    lastText = text;
     lastDigest = digest;
     chrome.runtime.sendMessage({ type: 'local_clipboard_changed', text });
   }

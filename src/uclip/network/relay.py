@@ -280,9 +280,8 @@ class RelayServer:
                     return
                 keep_open = True
                 pending[2].set_result((reader, writer))
-                # The dial task owns the pipe until both streams close
-                while not writer.is_closing():
-                    await asyncio.sleep(0.25)
+                # Event-driven wait until the pipe closes the writer (zero polling)
+                await writer.wait_closed()
             else:
                 await _write_ctrl(writer, {"type": "relay_error", "reason": "invalid_role"})
         except Exception:
@@ -317,6 +316,12 @@ class RelayClient:
             asyncio.open_connection(relay_host, relay_port),
             timeout=connect_timeout,
         )
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
         try:
             msg = _build_register_msg(identity, auth_token=auth_token)
             msg["role"] = "dial"
@@ -343,6 +348,7 @@ class RelayClient:
         auth_token: str = "",
         stop_event: asyncio.Event,
     ) -> None:
+        backoff = 1.0
         while not stop_event.is_set():
             writer: asyncio.StreamWriter | None = None
             try:
@@ -350,25 +356,40 @@ class RelayClient:
                     asyncio.open_connection(relay_host, relay_port),
                     timeout=5.0,
                 )
+                sock = writer.get_extra_info("socket")
+                if sock is not None:
+                    try:
+                        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except OSError:
+                        pass
                 msg = _build_register_msg(identity, auth_token=auth_token)
                 msg["role"] = "standby"
                 await _write_ctrl(writer, msg)
                 ack = await asyncio.wait_for(_read_ctrl(reader), timeout=5.0)
                 if ack.get("type") != "relay_registered":
                     raise RelayError("Relay standby registration rejected")
+                backoff = 1.0
                 while not stop_event.is_set():
                     read_task = asyncio.create_task(_read_ctrl(reader))
                     stop_task = asyncio.create_task(stop_event.wait())
-                    done, pending = await asyncio.wait(
-                        {read_task, stop_task},
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for p in pending:
-                        p.cancel()
-                    await asyncio.gather(*pending, return_exceptions=True)
-                    if stop_task in done and stop_event.is_set():
-                        break
-                    incoming = read_task.result()
+                    try:
+                        done, pending = await asyncio.wait(
+                            {read_task, stop_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for p in pending:
+                            p.cancel()
+                        await asyncio.gather(*pending, return_exceptions=True)
+                        if stop_task in done and stop_event.is_set():
+                            if read_task in done and not read_task.cancelled():
+                                read_task.exception()
+                            break
+                        incoming = read_task.result()
+                    finally:
+                        for t in (read_task, stop_task):
+                            if not t.done():
+                                t.cancel()
+                        await asyncio.gather(read_task, stop_task, return_exceptions=True)
                     if incoming.get("type") == "relay_incoming":
                         session_id = str(incoming["session_id"])
                         asyncio.create_task(
@@ -386,7 +407,9 @@ class RelayClient:
             except Exception:
                 if stop_event.is_set():
                     break
-                await asyncio.sleep(1.5)
+                jitter = (secrets.randbelow(500) / 1000.0) * backoff
+                await asyncio.sleep(min(30.0, backoff + jitter))
+                backoff = min(30.0, backoff * 2.0)
             finally:
                 if writer is not None:
                     try:
