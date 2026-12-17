@@ -30,10 +30,14 @@ from uclip.crypto.e2ee import CipherError, EncryptedEnvelope, SessionCipher
 from uclip.crypto.identity import DeviceIdentity, extract_ed25519_pub_from_cert_der
 from uclip.crypto.pairing import PairingError, PairingManager
 from uclip.network.capabilities import (
+    FILES_PROFILE,
+    HTML_PROFILE,
+    IMAGE_PROFILE,
     PULL_PROFILE,
     TEXT_ONLY,
     TEXT_PROFILE,
     TEXT_PROFILE_MAX_BYTES,
+    convert_event_for_peer,
     fits_text_profile,
 )
 from uclip.network.framing import (
@@ -1592,8 +1596,8 @@ class PeerTransportManager:
             return 0
         categories = {_FORMAT_CATEGORY.get(fmt, "text") for fmt in event.format_ids()}
         now_ms = int(time.time() * 1000)
-        targets: list[ActivePeerSession] = []
-        fits_text = None
+        targets: list[tuple[ActivePeerSession, ClipboardEvent]] = []
+        converted_text_event: ClipboardEvent | None = None
         for device_id, session in list(self._sessions.items()):
             if session._closed or device_id in self._paused_peers:
                 continue
@@ -1607,20 +1611,24 @@ class PeerTransportManager:
                 or peer.is_app_excluded(source_app)
             ):
                 continue
+            deliver_event = event
             if session.text_only:
-                if fits_text is None:
-                    fits_text = fits_text_profile(event, self._config.max_frame_bytes)
-                if not fits_text:
+                if converted_text_event is None:
+                    converted_text_event = convert_event_for_peer(
+                        event, session.peer_features, frame_limit=self._config.max_frame_bytes
+                    )
+                if converted_text_event is None:
                     continue
+                deliver_event = converted_text_event
             session.peer = peer
-            targets.append(session)
+            targets.append((session, deliver_event))
         if not targets:
             return 0
-        prepared = _prepare_wire_event(event, self._config) if any(not s.text_only for s in targets) else None
+        prepared = _prepare_wire_event(event, self._config) if any(not s.text_only for s, _ in targets) else None
         sent_count = 0
         legacy_count = 0
-        for session in targets:
-            if session.enqueue_event(event, prepared=None if session.text_only else prepared):
+        for session, deliver_event in targets:
+            if session.enqueue_event(deliver_event, prepared=None if session.text_only else prepared):
                 sent_count += 1
                 legacy_count += not session.text_only
         if legacy_count > 1:
@@ -2358,7 +2366,15 @@ class PeerTransportManager:
                 "ready": True,
                 "device_id": self._identity.device_id,
                 "lamport_clock": local_lamport,
-                "features": ["bin_aead_v1", "ft_batch_v1", TEXT_PROFILE, PULL_PROFILE],
+                "features": [
+                    "bin_aead_v1",
+                    "ft_batch_v1",
+                    TEXT_PROFILE,
+                    PULL_PROFILE,
+                    HTML_PROFILE,
+                    IMAGE_PROFILE,
+                    FILES_PROFILE,
+                ],
             },
         )
         await write_frame(

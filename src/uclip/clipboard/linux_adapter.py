@@ -7,9 +7,11 @@ import os
 from uclip.clipboard.base import (
     AdapterCapabilities,
     ClipboardAdapter,
+    ClipboardBundleReadResult,
     ClipboardChangeCallback,
     ClipboardReadResult,
     ClipboardReadStatus,
+    ClipboardRepresentation,
     ClipboardWriteResult,
 )
 from uclip.clipboard.linux_wayland import WaylandClipboardBackend
@@ -79,6 +81,24 @@ class LinuxClipboardAdapter(ClipboardAdapter):
     def write_text(self, text: str) -> ClipboardWriteResult:
         if self._backend is not None:
             return self._backend.write_text(text)
+        return ClipboardWriteResult(
+            success=False,
+            sequence_number=0,
+            detail="No Linux graphical session (WAYLAND_DISPLAY/DISPLAY) detected.",
+        )
+
+    def read_bundle(self) -> ClipboardBundleReadResult:
+        if self._backend is not None:
+            return self._backend.read_bundle()
+        return ClipboardBundleReadResult(
+            status=ClipboardReadStatus.ERROR,
+            sequence_number=0,
+            detail="No Linux graphical session (WAYLAND_DISPLAY/DISPLAY) detected.",
+        )
+
+    def write_bundle(self, representations: tuple[ClipboardRepresentation, ...]) -> ClipboardWriteResult:
+        if self._backend is not None:
+            return self._backend.write_bundle(representations)
         return ClipboardWriteResult(
             success=False,
             sequence_number=0,

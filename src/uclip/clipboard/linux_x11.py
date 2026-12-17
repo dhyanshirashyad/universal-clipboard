@@ -14,11 +14,17 @@ import time
 from uclip.clipboard.base import (
     AdapterCapabilities,
     ClipboardAdapter,
+    ClipboardBundleReadResult,
     ClipboardChangeCallback,
+    ClipboardFormatKind,
     ClipboardReadResult,
     ClipboardReadStatus,
+    ClipboardRepresentation,
     ClipboardWriteResult,
+    compute_bundle_sha256,
 )
+from uclip.clipboard.image_codec import ImageCodecError, inspect_png
+from uclip.clipboard.rich_text import sanitize_html_fragment
 
 _SENSITIVE_X11_TARGETS = frozenset({
     "x-kde-passwordmanagerhint",
@@ -109,6 +115,11 @@ class X11ClipboardBackend(ClipboardAdapter):
             change_detection=detection,
             supports_privacy_markers=self._targets_cmd is not None,
             verified_in_current_env=False,
+            supported_formats=(
+                ClipboardFormatKind.PLAIN_TEXT.value,
+                ClipboardFormatKind.HTML.value,
+                ClipboardFormatKind.IMAGE_PNG.value,
+            ),
             notes=(
                 "X11 CLIPBOARD backend (Level 4 automatic background sync). "
                 + ("Using XFixes selection events." if self._xfixes_available else "Using CLI polling fallback.")
@@ -289,3 +300,128 @@ class X11ClipboardBackend(ClipboardAdapter):
             return ClipboardWriteResult(True, seq)
         except Exception as exc:
             return ClipboardWriteResult(False, self.get_sequence_number(), str(exc))
+
+    def _read_x11_target(self, target_mime: str) -> bytes | None:
+        if self._tool_name != "xclip":
+            return None
+        try:
+            proc = subprocess.run(
+                ["xclip", "-selection", "clipboard", "-o", "-t", target_mime],
+                capture_output=True,
+                timeout=2.0,
+                check=False,
+            )
+            return proc.stdout if proc.returncode == 0 and proc.stdout else None
+        except Exception:
+            return None
+
+    def read_bundle(self) -> ClipboardBundleReadResult:
+        if self._read_cmd is None:
+            return ClipboardBundleReadResult(
+                status=ClipboardReadStatus.ERROR,
+                sequence_number=self.get_sequence_number(),
+                detail="No X11 clipboard tool detected (xclip/xsel)",
+            )
+        if self._respect_privacy and self._targets_cmd is not None:
+            ok, is_empty, targets, detail = self._enumerate_targets()
+            if not ok:
+                return ClipboardBundleReadResult(
+                    status=ClipboardReadStatus.ERROR,
+                    sequence_number=self.get_sequence_number(),
+                    detail=f"Fail-closed: X11 TARGETS enumeration failed ({detail})",
+                )
+            if is_empty:
+                return ClipboardBundleReadResult(ClipboardReadStatus.EMPTY, self.get_sequence_number(), detail=detail)
+            if not targets.isdisjoint(_SENSITIVE_X11_TARGETS):
+                return ClipboardBundleReadResult(
+                    status=ClipboardReadStatus.SENSITIVE_EXCLUDED,
+                    sequence_number=self.get_sequence_number(),
+                    detail="Skipped sensitive X11 clipboard item",
+                )
+        else:
+            targets = frozenset()
+
+        reps: list[ClipboardRepresentation] = []
+        if "image/png" in targets:
+            png_bytes = self._read_x11_target("image/png")
+            if png_bytes:
+                try:
+                    info = inspect_png(png_bytes)
+                    reps.append(
+                        ClipboardRepresentation(
+                            format_id=ClipboardFormatKind.IMAGE_PNG.value,
+                            data=png_bytes,
+                            width=info.width,
+                            height=info.height,
+                            has_alpha=info.has_alpha,
+                        )
+                    )
+                except ImageCodecError:
+                    pass
+        if "text/html" in targets:
+            html_bytes = self._read_x11_target("text/html")
+            if html_bytes:
+                cleaned = sanitize_html_fragment(html_bytes.decode("utf-8", errors="replace")).encode("utf-8")
+                reps.append(ClipboardRepresentation(format_id=ClipboardFormatKind.HTML.value, data=cleaned))
+
+        text_res = self.read_text()
+        if text_res.ok and text_res.text is not None:
+            reps.append(
+                ClipboardRepresentation(
+                    format_id=ClipboardFormatKind.PLAIN_TEXT.value,
+                    data=text_res.text.encode("utf-8"),
+                )
+            )
+        elif not reps:
+            return ClipboardBundleReadResult(
+                status=text_res.status,
+                sequence_number=text_res.sequence_number,
+                detail=text_res.detail,
+            )
+        return ClipboardBundleReadResult(
+            status=ClipboardReadStatus.OK,
+            sequence_number=self.get_sequence_number(),
+            representations=tuple(reps),
+            available_format_names=tuple(sorted(targets)),
+        )
+
+    def write_bundle(self, representations: tuple[ClipboardRepresentation, ...]) -> ClipboardWriteResult:
+        if not representations:
+            return ClipboardWriteResult(False, self.get_sequence_number(), "No representations provided")
+        by_fmt = {r.format_id: r for r in representations}
+        wrote_any = False
+        if ClipboardFormatKind.IMAGE_PNG.value in by_fmt and self._tool_name == "xclip":
+            png_rep = by_fmt[ClipboardFormatKind.IMAGE_PNG.value]
+            inspect_png(png_rep.data)
+            proc = subprocess.run(
+                ["xclip", "-selection", "clipboard", "-i", "-t", "image/png"],
+                input=png_rep.data,
+                capture_output=True,
+                timeout=2.0,
+                check=False,
+            )
+            wrote_any = proc.returncode == 0
+        elif ClipboardFormatKind.HTML.value in by_fmt and self._tool_name == "xclip":
+            cleaned = sanitize_html_fragment(by_fmt[ClipboardFormatKind.HTML.value].data.decode("utf-8", errors="replace"))
+            proc = subprocess.run(
+                ["xclip", "-selection", "clipboard", "-i", "-t", "text/html"],
+                input=cleaned.encode("utf-8"),
+                capture_output=True,
+                timeout=2.0,
+                check=False,
+            )
+            wrote_any = proc.returncode == 0
+        elif ClipboardFormatKind.PLAIN_TEXT.value in by_fmt:
+            res = self.write_text(by_fmt[ClipboardFormatKind.PLAIN_TEXT.value].data.decode("utf-8", errors="replace"))
+            return res
+
+        if not wrote_any:
+            return ClipboardWriteResult(False, self.get_sequence_number(), "Failed to write X11 bundle")
+        digest = compute_bundle_sha256(representations)
+        with self._lock:
+            self._last_digest = digest
+            self._own_write_digest = digest
+            self._own_write_until = time.monotonic() + 2.5
+            self._seq += 1
+            seq = self._seq
+        return ClipboardWriteResult(True, seq)
