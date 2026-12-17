@@ -15,6 +15,7 @@ from uclip.crypto.qr_encoder import encode_qr_matrix
 from uclip.sync.models import ClipboardEvent
 
 WINDOWS_SAMPLE = "Windows fixture: café e\u0301 日本語 🚀\r\nsecond line\n" * 1_600
+WINDOWS_PULL_SAMPLE = "Windows pull fixture: café e\u0301 日本語 🚀\nsecond line"
 ANDROID_SAMPLE = "Android fixture: café e\u0301 日本語 🪐\nsecond line"
 
 
@@ -42,6 +43,9 @@ async def serve(directory: Path) -> None:
                 return
             if command == "copy":
                 clipboard.set_local_text(WINDOWS_SAMPLE)
+                print("copied", flush=True)
+            elif command == "copy-pull":
+                clipboard.set_local_text(WINDOWS_PULL_SAMPLE)
                 print("copied", flush=True)
             elif command == "qr":
                 rows = ["".join("1" if bit else "0" for bit in row) for row in encode_qr_matrix(invitation)]
