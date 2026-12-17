@@ -18,7 +18,13 @@ from uclip.clipboard.base import (
     ClipboardWriteResult,
 )
 
-_SENSITIVE_WAYLAND_TYPES = frozenset({"x-kde-passwordmanagerhint"})
+_SENSITIVE_WAYLAND_TYPES = frozenset({
+    "x-kde-passwordmanagerhint",
+    "application/x-kde-passwordmanagerhint",
+    "org.nspasteboard.concealedtype",
+    "org.nspasteboard.transienttype",
+})
+_DATA_CONTROL_GLOBALS = ("ext_data_control_manager_v1", "zwlr_data_control_manager_v1")
 
 
 class WaylandClipboardBackend(ClipboardAdapter):
@@ -61,6 +67,23 @@ class WaylandClipboardBackend(ClipboardAdapter):
             return False, "WAYLAND_DISPLAY is not set"
         if not self._has_wl_clipboard:
             return False, "wl-paste/wl-copy not found in PATH"
+
+        # Prefer checking advertised Wayland registry globals when wayland-info is available.
+        info_tool = shutil.which("wayland-info") or shutil.which("weston-info")
+        if info_tool:
+            try:
+                info_proc = subprocess.run([info_tool], capture_output=True, timeout=2.0, check=False)
+                if info_proc.returncode == 0:
+                    output = info_proc.stdout.decode("utf-8", errors="replace")
+                    if any(proto in output for proto in _DATA_CONTROL_GLOBALS):
+                        return True, "Advertised Wayland data-control protocol verified"
+                    return False, "Compositor registry does not advertise ext-data-control-v1 or zwlr_data_control_manager_v1"
+            except Exception as exc:
+                return False, f"Wayland protocol inspection failed: {exc}"
+
+        if self._compositor == "gnome_mutter":
+            return False, "GNOME Mutter does not advertise ext-data-control-v1 or wlr-data-control"
+
         try:
             proc = subprocess.run(
                 ["wl-paste", "--list-types"],
@@ -71,7 +94,11 @@ class WaylandClipboardBackend(ClipboardAdapter):
             stderr = proc.stderr.decode("utf-8", errors="replace").strip().lower()
             if "doesn't support the data-control protocol" in stderr or "not supported" in stderr:
                 return False, "Compositor does not expose ext-data-control-v1 or wlr-data-control"
-            return True, "Data-control protocol available"
+            if proc.returncode != 0 and "nothing is copied" not in stderr and "empty" not in stderr:
+                return False, f"wl-paste --list-types probe failed ({stderr or proc.returncode})"
+            if self._compositor in ("kde_plasma", "sway", "hyprland"):
+                return True, f"Data-control protocol available ({self._compositor})"
+            return False, f"Unverified Wayland compositor ({self._compositor}) without wayland-info global confirmation"
         except Exception as exc:
             return False, str(exc)
 
@@ -165,17 +192,25 @@ class WaylandClipboardBackend(ClipboardAdapter):
         with self._lock:
             return self._seq
 
-    def _is_sensitive_types(self) -> bool:
-        if not self._respect_privacy or not self._has_wl_clipboard:
-            return False
+    def _enumerate_types(self) -> tuple[bool, bool, frozenset[str], str]:
+        if not self._has_wl_clipboard:
+            return False, False, frozenset(), "wl-paste/wl-copy unavailable"
         try:
-            proc = subprocess.run(["wl-paste", "--list-types"], capture_output=True, timeout=1.0, check=False)
+            proc = subprocess.run(["wl-paste", "--list-types"], capture_output=True, timeout=1.5, check=False)
+            stderr = proc.stderr.decode("utf-8", errors="replace").strip()
             if proc.returncode != 0:
-                return False
-            types = {line.strip().lower() for line in proc.stdout.decode("utf-8", errors="replace").splitlines()}
-            return not types.isdisjoint(_SENSITIVE_WAYLAND_TYPES)
-        except Exception:
-            return False
+                low = stderr.lower()
+                if "nothing is copied" in low or "empty" in low:
+                    return True, True, frozenset(), stderr
+                return False, False, frozenset(), stderr or f"wl-paste --list-types exited {proc.returncode}"
+            types = frozenset(
+                line.strip().lower()
+                for line in proc.stdout.decode("utf-8", errors="replace").splitlines()
+                if line.strip()
+            )
+            return True, len(types) == 0, types, ""
+        except Exception as exc:
+            return False, False, frozenset(), str(exc)
 
     def read_text(self) -> ClipboardReadResult:
         if not self._supports_data_control:
@@ -184,12 +219,24 @@ class WaylandClipboardBackend(ClipboardAdapter):
                 sequence_number=self.get_sequence_number(),
                 detail=self._probe_detail,
             )
-        if self._is_sensitive_types():
-            return ClipboardReadResult(
-                status=ClipboardReadStatus.ERROR,
-                sequence_number=self.get_sequence_number(),
-                detail="Skipped sensitive Wayland clipboard item (password manager hint)",
-            )
+        pre_types: frozenset[str] | None = None
+        if self._respect_privacy:
+            ok, is_empty, types, detail = self._enumerate_types()
+            if not ok:
+                return ClipboardReadResult(
+                    status=ClipboardReadStatus.ERROR,
+                    sequence_number=self.get_sequence_number(),
+                    detail=f"Fail-closed: Wayland type enumeration failed ({detail})",
+                )
+            if is_empty:
+                return ClipboardReadResult(ClipboardReadStatus.EMPTY, self.get_sequence_number(), detail=detail)
+            if not types.isdisjoint(_SENSITIVE_WAYLAND_TYPES):
+                return ClipboardReadResult(
+                    status=ClipboardReadStatus.ERROR,
+                    sequence_number=self.get_sequence_number(),
+                    detail="Skipped sensitive Wayland clipboard item (password manager hint)",
+                )
+            pre_types = types
         try:
             proc = subprocess.run(
                 ["wl-paste", "--no-newline"],
@@ -203,6 +250,14 @@ class WaylandClipboardBackend(ClipboardAdapter):
                     return ClipboardReadResult(ClipboardReadStatus.EMPTY, self.get_sequence_number(), detail=stderr)
                 return ClipboardReadResult(ClipboardReadStatus.UNSUPPORTED_FORMAT, self.get_sequence_number(), detail=stderr)
             text = proc.stdout.decode("utf-8", errors="replace")
+            if self._respect_privacy and pre_types is not None:
+                ok_post, _empty_post, post_types, detail_post = self._enumerate_types()
+                if not ok_post or not post_types.isdisjoint(_SENSITIVE_WAYLAND_TYPES) or post_types != pre_types:
+                    return ClipboardReadResult(
+                        status=ClipboardReadStatus.ERROR,
+                        sequence_number=self.get_sequence_number(),
+                        detail=f"Fail-closed: Wayland clipboard types changed or failed re-check ({detail_post})",
+                    )
             return ClipboardReadResult(ClipboardReadStatus.OK, self.get_sequence_number(), text=text)
         except Exception as exc:
             return ClipboardReadResult(ClipboardReadStatus.ERROR, self.get_sequence_number(), detail=str(exc))

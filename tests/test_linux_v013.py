@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import shutil
 import subprocess
 from unittest.mock import patch
+
+import pytest
 
 from uclip.app.controller import ApplicationController
 from uclip.app.startup import LinuxStartupManager
@@ -15,7 +19,7 @@ from uclip.clipboard.linux_adapter import LinuxClipboardAdapter
 from uclip.clipboard.linux_wayland import WaylandClipboardBackend
 from uclip.clipboard.linux_x11 import X11ClipboardBackend
 from uclip.config import AppConfig
-from uclip.storage.secret_store import LinuxSecretServiceStore
+from uclip.storage.secret_store import LinuxSecretServiceStore, PosixFileSecretStore, SecretStoreError
 
 
 def test_linux_adapter_selects_wayland_x11_or_unavailable(monkeypatch):
@@ -99,6 +103,7 @@ def test_x11_and_wayland_privacy_hints_and_loop_suppression(monkeypatch):
                 side_effect=[
                     subprocess.CompletedProcess(["xclip"], 0, b"UTF8_STRING\n", b""),
                     subprocess.CompletedProcess(["xclip"], 0, b"From remote", b""),
+                    subprocess.CompletedProcess(["xclip"], 0, b"UTF8_STRING\n", b""),
                 ],
             ):
                 x11._emit_if_changed()
@@ -110,6 +115,7 @@ def test_x11_and_wayland_privacy_hints_and_loop_suppression(monkeypatch):
                 side_effect=[
                     subprocess.CompletedProcess(["xclip"], 0, b"UTF8_STRING\n", b""),
                     subprocess.CompletedProcess(["xclip"], 0, b"New local copy", b""),
+                    subprocess.CompletedProcess(["xclip"], 0, b"UTF8_STRING\n", b""),
                 ],
             ):
                 x11._emit_if_changed()
@@ -134,7 +140,7 @@ def test_linux_startup_manager_xdg_and_systemd(tmp_path):
     assert not mgr.is_enabled()
 
 
-def test_linux_secret_service_store_uses_secret_tool_and_falls_back(tmp_path):
+def test_linux_secret_service_store_fails_closed_without_downgrade(tmp_path):
     store = LinuxSecretServiceStore(tmp_path)
     calls: list[list[str]] = []
 
@@ -154,6 +160,79 @@ def test_linux_secret_service_store_uses_secret_tool_and_falls_back(tmp_path):
     assert any(c[1] == "store" for c in calls)
     assert any(c[1] == "lookup" for c in calls)
     assert any(c[1] == "clear" for c in calls)
+    # Must never silently write unencrypted .secret fallback files
+    assert list(tmp_path.glob("*.secret")) == []
+
+    with patch("subprocess.run", return_value=subprocess.CompletedProcess(["secret-tool"], 1, "", "D-Bus locked")):
+        with pytest.raises(SecretStoreError):
+            store.save_secret("identity", b"topsecret")
+        with pytest.raises(SecretStoreError):
+            store.load_secret("identity")
+        with pytest.raises(SecretStoreError):
+            store.delete_secret("identity")
+    assert list(tmp_path.glob("*.secret")) == []
+
+    # PosixFileSecretStore creates files with 0o600 atomically
+    posix_store = PosixFileSecretStore(tmp_path / "posix")
+    posix_store.save_secret("identity", b"local")
+    assert posix_store.load_secret("identity") == b"local"
+
+
+def test_wayland_and_x11_fail_closed_on_enumeration_error_and_race(monkeypatch):
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    monkeypatch.setenv("SWAYSOCK", "/run/user/1000/sway.sock")
+    with patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}" if name in ("wl-paste", "wl-copy") else None):
+        with patch("subprocess.run", return_value=subprocess.CompletedProcess(["wl-paste"], 0, b"text/plain\n", b"")):
+            wl = WaylandClipboardBackend()
+            assert wl.supports_background_sync
+
+        # Enumeration failure must fail closed and never read payload
+        with patch("subprocess.run", return_value=subprocess.CompletedProcess(["wl-paste"], 1, b"", b"ipc error")):
+            res = wl.read_text()
+            assert res.status == ClipboardReadStatus.ERROR
+            assert "fail-closed" in res.detail.lower()
+
+        # Post-read race changing to sensitive marker must discard payload
+        with patch(
+            "subprocess.run",
+            side_effect=[
+                subprocess.CompletedProcess(["wl-paste"], 0, b"text/plain\n", b""),
+                subprocess.CompletedProcess(["wl-paste"], 0, b"secret-during-race", b""),
+                subprocess.CompletedProcess(["wl-paste"], 0, b"text/plain\nx-kde-passwordManagerHint\n", b""),
+            ],
+        ):
+            res_race = wl.read_text()
+            assert res_race.status == ClipboardReadStatus.ERROR
+            assert res_race.text is None
+
+
+def test_wayland_protocol_probe_checks_wayland_info_globals(monkeypatch):
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    monkeypatch.delenv("SWAYSOCK", raising=False)
+    monkeypatch.delenv("HYPRLAND_INSTANCE_SIGNATURE", raising=False)
+    monkeypatch.setenv("XDG_CURRENT_DESKTOP", "unknown-compositor")
+    with patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}" if name in ("wl-paste", "wl-copy", "wayland-info") else None):
+        with patch("subprocess.run", return_value=subprocess.CompletedProcess(["wayland-info"], 0, b"interface: wl_compositor\n", b"")):
+            restricted = WaylandClipboardBackend()
+            assert not restricted.supports_background_sync
+
+        with patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(["wayland-info"], 0, b"interface: ext_data_control_manager_v1\n", b""),
+        ):
+            supported = WaylandClipboardBackend()
+            assert supported.supports_background_sync
+
+
+def test_live_x11_clipboard_roundtrip_when_display_available():
+    if os.name != "posix" or not os.environ.get("DISPLAY") or not shutil.which("xclip"):
+        pytest.skip("Requires a live X11 DISPLAY (e.g. Xvfb) and xclip")
+    x11 = X11ClipboardBackend()
+    sample = "Universal Clipboard X11 live ✓ 🐧"
+    assert x11.write_text(sample).success
+    res = x11.read_text()
+    assert res.ok
+    assert res.text == sample
 
 
 async def test_windows_linux_peer_symmetric_bidirectional_sync(tmp_path):

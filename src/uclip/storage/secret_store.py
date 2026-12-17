@@ -184,13 +184,17 @@ class WindowsDpapiSecretStore(SecretStore):
 
 
 class PosixFileSecretStore(SecretStore):
-    """Fallback owner-readable (`0o600`) secret store for platforms without Keychain/SecretService wired yet."""
+    """Explicit lower-protection owner-only (`0o600`) secret store when no OS keyring is available."""
 
     protection_level = "filesystem_permissions_only_unencrypted_at_rest"
 
     def __init__(self, base_dir: Path) -> None:
         self._base_dir = Path(base_dir)
         self._base_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self._base_dir, 0o700)
+        except OSError:
+            pass
 
     def _path_for(self, name: str) -> Path:
         return self._base_dir / f"{_validate_secret_name(name)}.secret"
@@ -198,12 +202,23 @@ class PosixFileSecretStore(SecretStore):
     def save_secret(self, name: str, data: bytes) -> None:
         target = self._path_for(name)
         tmp = target.with_suffix(".secret.tmp")
-        tmp.write_bytes(data)
+        fd = os.open(str(tmp), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
         try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, target)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, target)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     def load_secret(self, name: str) -> bytes | None:
         target = self._path_for(name)
@@ -218,14 +233,13 @@ class PosixFileSecretStore(SecretStore):
 
 
 class LinuxSecretServiceStore(SecretStore):
-    """D-Bus Secret Service (`secret-tool`) store for Linux desktops with `PosixFileSecretStore` fallback."""
+    """Fail-closed D-Bus Secret Service (`secret-tool`) store for Linux desktops."""
 
     protection_level = "linux_secret_service_libsecret"
 
     def __init__(self, base_dir: Path, *, service: str = "universal-clipboard") -> None:
         self._service = service
         self._profile = hashlib.sha256(str(Path(base_dir).resolve()).encode("utf-8")).hexdigest()[:16]
-        self._fallback = PosixFileSecretStore(base_dir)
 
     @staticmethod
     def is_available() -> bool:
@@ -257,11 +271,11 @@ class LinuxSecretServiceStore(SecretStore):
                 timeout=3.0,
                 check=False,
             )
-            if proc.returncode == 0:
-                return
-        except Exception:
-            pass
-        self._fallback.save_secret(name, data)
+        except Exception as exc:
+            raise SecretStoreError(f"Secret Service store failed for {key_name}: {exc}") from exc
+        if proc.returncode != 0:
+            detail = (proc.stderr or "").strip() or f"exit {proc.returncode}"
+            raise SecretStoreError(f"Secret Service store failed for {key_name}: {detail}")
 
     def load_secret(self, name: str) -> bytes | None:
         key_name = _validate_secret_name(name)
@@ -282,16 +296,20 @@ class LinuxSecretServiceStore(SecretStore):
                 timeout=3.0,
                 check=False,
             )
-            if proc.returncode == 0 and proc.stdout.strip():
-                return base64.b64decode(proc.stdout.strip())
-        except Exception:
-            pass
-        return self._fallback.load_secret(name)
+        except Exception as exc:
+            raise SecretStoreError(f"Secret Service lookup failed for {key_name}: {exc}") from exc
+        if proc.returncode == 0:
+            raw = proc.stdout.strip()
+            return base64.b64decode(raw) if raw else None
+        stderr = (proc.stderr or "").strip()
+        if proc.returncode == 1 and not stderr:
+            return None
+        raise SecretStoreError(f"Secret Service lookup failed for {key_name}: {stderr or proc.returncode}")
 
     def delete_secret(self, name: str) -> None:
         key_name = _validate_secret_name(name)
         try:
-            subprocess.run(
+            proc = subprocess.run(
                 [
                     "secret-tool",
                     "clear",
@@ -302,13 +320,16 @@ class LinuxSecretServiceStore(SecretStore):
                     "key",
                     key_name,
                 ],
+                text=True,
                 capture_output=True,
                 timeout=3.0,
                 check=False,
             )
-        except Exception:
-            pass
-        self._fallback.delete_secret(name)
+        except Exception as exc:
+            raise SecretStoreError(f"Secret Service clear failed for {key_name}: {exc}") from exc
+        if proc.returncode != 0:
+            detail = (proc.stderr or "").strip() or f"exit {proc.returncode}"
+            raise SecretStoreError(f"Secret Service clear failed for {key_name}: {detail}")
 
 
 def create_secret_store(base_dir: Path) -> SecretStore:

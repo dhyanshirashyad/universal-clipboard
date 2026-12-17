@@ -20,7 +20,12 @@ from uclip.clipboard.base import (
     ClipboardWriteResult,
 )
 
-_SENSITIVE_X11_TARGETS = frozenset({"x-kde-passwordmanagerhint", "x-kde-passwordmanagerhint\n"})
+_SENSITIVE_X11_TARGETS = frozenset({
+    "x-kde-passwordmanagerhint",
+    "application/x-kde-passwordmanagerhint",
+    "org.nspasteboard.concealedtype",
+    "org.nspasteboard.transienttype",
+})
 
 
 class _XFixesSelectionNotifyEvent(ctypes.Structure):
@@ -192,17 +197,25 @@ class X11ClipboardBackend(ClipboardAdapter):
         with self._lock:
             return self._seq
 
-    def _is_sensitive_targets(self) -> bool:
-        if not self._respect_privacy or self._targets_cmd is None:
-            return False
+    def _enumerate_targets(self) -> tuple[bool, bool, frozenset[str], str]:
+        if self._targets_cmd is None:
+            return True, False, frozenset(), ""
         try:
-            proc = subprocess.run(self._targets_cmd, capture_output=True, timeout=1.0, check=False)
+            proc = subprocess.run(self._targets_cmd, capture_output=True, timeout=1.5, check=False)
+            stderr = proc.stderr.decode("utf-8", errors="replace").strip()
             if proc.returncode != 0:
-                return False
-            targets = {line.strip().lower() for line in proc.stdout.decode("utf-8", errors="replace").splitlines()}
-            return not targets.isdisjoint(_SENSITIVE_X11_TARGETS)
-        except Exception:
-            return False
+                low = stderr.lower()
+                if "empty" in low or "target targets not available" in low or "nothing" in low:
+                    return True, True, frozenset(), stderr
+                return False, False, frozenset(), stderr or f"xclip TARGETS exited {proc.returncode}"
+            targets = frozenset(
+                line.strip().lower()
+                for line in proc.stdout.decode("utf-8", errors="replace").splitlines()
+                if line.strip()
+            )
+            return True, len(targets) == 0, targets, ""
+        except Exception as exc:
+            return False, False, frozenset(), str(exc)
 
     def read_text(self) -> ClipboardReadResult:
         if self._read_cmd is None:
@@ -211,12 +224,24 @@ class X11ClipboardBackend(ClipboardAdapter):
                 sequence_number=self.get_sequence_number(),
                 detail="No X11 clipboard tool detected (xclip/xsel)",
             )
-        if self._is_sensitive_targets():
-            return ClipboardReadResult(
-                status=ClipboardReadStatus.ERROR,
-                sequence_number=self.get_sequence_number(),
-                detail="Skipped sensitive X11 clipboard target (password manager hint)",
-            )
+        pre_targets: frozenset[str] | None = None
+        if self._respect_privacy and self._targets_cmd is not None:
+            ok, is_empty, targets, detail = self._enumerate_targets()
+            if not ok:
+                return ClipboardReadResult(
+                    status=ClipboardReadStatus.ERROR,
+                    sequence_number=self.get_sequence_number(),
+                    detail=f"Fail-closed: X11 TARGETS enumeration failed ({detail})",
+                )
+            if is_empty:
+                return ClipboardReadResult(ClipboardReadStatus.EMPTY, self.get_sequence_number(), detail=detail)
+            if not targets.isdisjoint(_SENSITIVE_X11_TARGETS):
+                return ClipboardReadResult(
+                    status=ClipboardReadStatus.ERROR,
+                    sequence_number=self.get_sequence_number(),
+                    detail="Skipped sensitive X11 clipboard target (password manager hint)",
+                )
+            pre_targets = targets
         try:
             proc = subprocess.run(self._read_cmd, capture_output=True, timeout=2.0, check=False)
             if proc.returncode != 0:
@@ -225,6 +250,14 @@ class X11ClipboardBackend(ClipboardAdapter):
                     return ClipboardReadResult(ClipboardReadStatus.EMPTY, self.get_sequence_number(), detail=stderr)
                 return ClipboardReadResult(ClipboardReadStatus.UNSUPPORTED_FORMAT, self.get_sequence_number(), detail=stderr)
             text = proc.stdout.decode("utf-8", errors="replace")
+            if self._respect_privacy and pre_targets is not None:
+                ok_post, _empty_post, post_targets, detail_post = self._enumerate_targets()
+                if not ok_post or not post_targets.isdisjoint(_SENSITIVE_X11_TARGETS) or post_targets != pre_targets:
+                    return ClipboardReadResult(
+                        status=ClipboardReadStatus.ERROR,
+                        sequence_number=self.get_sequence_number(),
+                        detail=f"Fail-closed: X11 clipboard TARGETS changed or failed re-check ({detail_post})",
+                    )
             return ClipboardReadResult(ClipboardReadStatus.OK, self.get_sequence_number(), text=text)
         except Exception as exc:
             return ClipboardReadResult(ClipboardReadStatus.ERROR, self.get_sequence_number(), detail=str(exc))

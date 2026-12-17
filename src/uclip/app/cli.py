@@ -103,9 +103,22 @@ async def _run_daemon_async(args: argparse.Namespace) -> int:
     print(f"  Listening: {controller.config.listen_host}:{port} (TLS 1.3)")
     print(f"  Backend:   {controller.clipboard.capabilities().backend_name}")
     print(f"  Secrets:   {controller.secret_store.protection_level}")
+    if controller.secret_store.protection_level == "filesystem_permissions_only_unencrypted_at_rest":
+        print("  Notice:    Secrets are stored unencrypted at rest with 0o600 file permissions (no OS keyring active).")
     if args.pair_pin:
+        from uclip.crypto.pairing import build_text_companion_invitation
+        from uclip.discovery.network_info import get_best_local_ipv4s
+
         ch = controller.start_pairing(custom_pin=args.pair_pin)
+        host_ip = (get_best_local_ipv4s() or ["127.0.0.1"])[0]
+        uri = build_text_companion_invitation(
+            host=host_ip,
+            port=port,
+            pin=ch.pin,
+            fingerprint=controller.identity.cert_fingerprint_sha256,
+        )
         print(f"  Pairing PIN active: {ch.pin} (TTL {ch.seconds_remaining()}s)")
+        print(f"  Pairing URI:        {uri}")
     print("Type 'help' for interactive commands, or Ctrl+C to stop.", flush=True)
 
     loop = asyncio.get_running_loop()
@@ -148,9 +161,20 @@ async def _run_daemon_async(args: argparse.Namespace) -> int:
                     f"rx={s.stats.remote_events_received}"
                 )
             elif cmd == "pair-start":
+                from uclip.crypto.pairing import build_text_companion_invitation
+                from uclip.discovery.network_info import get_best_local_ipv4s
+
                 custom = parts[1] if len(parts) > 1 else None
                 ch = controller.start_pairing(custom_pin=custom)
+                host_ip = (get_best_local_ipv4s() or ["127.0.0.1"])[0]
+                uri = build_text_companion_invitation(
+                    host=host_ip,
+                    port=port,
+                    pin=ch.pin,
+                    fingerprint=controller.identity.cert_fingerprint_sha256,
+                )
                 print(f"Pairing PIN: {ch.pin} (valid {ch.seconds_remaining()}s)")
+                print(f"Pairing URI: {uri}")
             elif cmd == "pair" and len(parts) >= 4:
                 try:
                     peer, sas = await controller.transport.pair_with_peer(
