@@ -283,6 +283,8 @@ class PairingManager:
 
     def cancel_challenge(self) -> None:
         with self._lock:
+            if self._active_challenge is not None:
+                self._active_challenge.consumed = True
             self._active_challenge = None
 
     def active_challenge(self) -> PairingChallenge | None:

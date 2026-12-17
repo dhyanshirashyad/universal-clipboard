@@ -56,14 +56,26 @@ async def _write_ctrl(writer: asyncio.StreamWriter, msg: dict[str, Any]) -> None
     await writer.drain()
 
 
-def _build_register_msg(identity: DeviceIdentity, *, auth_token: str = "") -> dict[str, Any]:
+def _build_register_msg(
+    identity: DeviceIdentity,
+    *,
+    role: str = "standby",
+    target_device_id: str = "",
+    session_id: str = "",
+    auth_token: str = "",
+) -> dict[str, Any]:
     ts = int(time.time() * 1000)
     nonce_b64 = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
-    msg = f"uclip-relay-v1|{identity.device_id}|{ts}|{nonce_b64}".encode("utf-8")
+    msg = (
+        f"uclip-relay-v1|{identity.device_id}|{role}|{target_device_id}|{session_id}|{ts}|{nonce_b64}"
+    ).encode("utf-8")
     sig_b64 = base64.b64encode(identity.sign(msg)).decode("ascii")
     out: dict[str, Any] = {
         "type": "relay_register",
         "device_id": identity.device_id,
+        "role": role,
+        "target_device_id": target_device_id,
+        "session_id": session_id,
         "cert_der_b64": base64.b64encode(identity.cert_der).decode("ascii"),
         "timestamp_ms": ts,
         "nonce_b64": nonce_b64,
@@ -74,7 +86,12 @@ def _build_register_msg(identity: DeviceIdentity, *, auth_token: str = "") -> di
     return out
 
 
-def _verify_register_msg(msg: dict[str, Any], *, expected_token: str = "") -> str:
+def _verify_register_msg(
+    msg: dict[str, Any],
+    *,
+    expected_token: str = "",
+    seen_nonces: dict[tuple[str, str], float] | None = None,
+) -> str:
     if msg.get("type") != "relay_register":
         raise RelayError("Expected relay_register")
     if expected_token:
@@ -82,6 +99,9 @@ def _verify_register_msg(msg: dict[str, Any], *, expected_token: str = "") -> st
         if not hmac.compare_digest(provided, expected_token):
             raise RelayError("Invalid relay auth token")
     device_id = str(msg.get("device_id", ""))
+    role = str(msg.get("role", "standby"))
+    target_device_id = str(msg.get("target_device_id", ""))
+    session_id = str(msg.get("session_id", ""))
     cert_der_b64 = str(msg.get("cert_der_b64", ""))
     nonce_b64 = str(msg.get("nonce_b64", ""))
     sig_b64 = str(msg.get("signature_b64", ""))
@@ -94,18 +114,34 @@ def _verify_register_msg(msg: dict[str, Any], *, expected_token: str = "") -> st
     try:
         cert_der = base64.b64decode(cert_der_b64, validate=True)
         sig = base64.b64decode(sig_b64, validate=True)
-        _ = base64.b64decode(nonce_b64, validate=True)
+        nonce_raw = base64.b64decode(nonce_b64, validate=True)
     except Exception as exc:
         raise RelayError("Invalid base64 in relay_register") from exc
+    if len(nonce_raw) < 16:
+        raise RelayError("Relay registration nonce too short")
     cert_device_id, raw_pub, _cert_fp = extract_ed25519_pub_from_cert_der(cert_der)
     if cert_device_id != device_id:
         raise RelayError("device_id does not match Ed25519 public key SHA-256")
     pub = Ed25519PublicKey.from_public_bytes(raw_pub)
-    signed_bytes = f"uclip-relay-v1|{device_id}|{ts}|{nonce_b64}".encode("utf-8")
+    signed_bytes = (
+        f"uclip-relay-v1|{device_id}|{role}|{target_device_id}|{session_id}|{ts}|{nonce_b64}"
+    ).encode("utf-8")
     try:
         pub.verify(sig, signed_bytes)
     except InvalidSignature as exc:
         raise RelayError("Invalid Ed25519 signature in relay_register") from exc
+    if seen_nonces is not None:
+        now_mono = time.monotonic()
+        cutoff = now_mono - (_MAX_CLOCK_SKEW_MS / 1000.0)
+        for k in [k for k, exp in seen_nonces.items() if exp < cutoff]:
+            seen_nonces.pop(k, None)
+        nonce_key = (device_id, nonce_b64)
+        if nonce_key in seen_nonces:
+            raise RelayError("Replayed relay registration nonce")
+        if len(seen_nonces) >= 4096:
+            oldest = next(iter(seen_nonces))
+            seen_nonces.pop(oldest, None)
+        seen_nonces[nonce_key] = now_mono
     return device_id
 
 
@@ -179,7 +215,8 @@ class RelayServer:
         self._server: asyncio.AbstractServer | None = None
         self.bound_port: int = 0
         self._registered: dict[str, tuple[asyncio.StreamReader, asyncio.StreamWriter]] = {}
-        self._pending: dict[str, tuple[asyncio.StreamReader, asyncio.StreamWriter, asyncio.Future[tuple[asyncio.StreamReader, asyncio.StreamWriter]]]] = {}
+        self._pending: dict[str, tuple[asyncio.StreamReader, asyncio.StreamWriter, asyncio.Future[tuple[asyncio.StreamReader, asyncio.StreamWriter]], str]] = {}
+        self._seen_nonces: dict[tuple[str, str], float] = {}
         self._lock = asyncio.Lock()
         self._logger = logging.getLogger("uclip.relay")
 
@@ -201,7 +238,7 @@ class RelayServer:
                 except Exception:
                     pass
             self._registered.clear()
-            for _, w, fut in self._pending.values():
+            for _, w, fut, _target in self._pending.values():
                 if not fut.done():
                     fut.cancel()
                 try:
@@ -215,7 +252,10 @@ class RelayServer:
         keep_open = False
         try:
             reg = await asyncio.wait_for(_read_ctrl(reader), timeout=10.0)
-            device_id = _verify_register_msg(reg, expected_token=self._auth_token)
+            async with self._lock:
+                device_id = _verify_register_msg(
+                    reg, expected_token=self._auth_token, seen_nonces=self._seen_nonces
+                )
             role = str(reg.get("role", "standby"))
             if role == "standby":
                 async with self._lock:
@@ -246,7 +286,7 @@ class RelayServer:
                 loop = asyncio.get_running_loop()
                 fut: asyncio.Future[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = loop.create_future()
                 async with self._lock:
-                    self._pending[session_id] = (reader, writer, fut)
+                    self._pending[session_id] = (reader, writer, fut, target_id)
                 try:
                     await _write_ctrl(
                         standby[1],
@@ -274,9 +314,13 @@ class RelayServer:
             elif role == "accept":
                 session_id = str(reg.get("session_id", ""))
                 async with self._lock:
-                    pending = self._pending.pop(session_id, None)
-                if pending is None or pending[2].done():
-                    await _write_ctrl(writer, {"type": "relay_error", "reason": "unknown_session"})
+                    pending = self._pending.get(session_id)
+                    if pending is None or pending[2].done() or pending[3] != device_id:
+                        pending = None
+                    else:
+                        self._pending.pop(session_id, None)
+                if pending is None:
+                    await _write_ctrl(writer, {"type": "relay_error", "reason": "unknown_or_unauthorized_session"})
                     return
                 keep_open = True
                 pending[2].set_result((reader, writer))
@@ -323,9 +367,9 @@ class RelayClient:
             except OSError:
                 pass
         try:
-            msg = _build_register_msg(identity, auth_token=auth_token)
-            msg["role"] = "dial"
-            msg["target_device_id"] = target_device_id
+            msg = _build_register_msg(
+                identity, role="dial", target_device_id=target_device_id, auth_token=auth_token
+            )
             await _write_ctrl(writer, msg)
             resp = await asyncio.wait_for(_read_ctrl(reader), timeout=connect_timeout + 5.0)
             if resp.get("type") != "relay_paired":
@@ -362,8 +406,7 @@ class RelayClient:
                         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     except OSError:
                         pass
-                msg = _build_register_msg(identity, auth_token=auth_token)
-                msg["role"] = "standby"
+                msg = _build_register_msg(identity, role="standby", auth_token=auth_token)
                 await _write_ctrl(writer, msg)
                 ack = await asyncio.wait_for(_read_ctrl(reader), timeout=5.0)
                 if ack.get("type") != "relay_registered":
@@ -433,9 +476,7 @@ class RelayClient:
                 asyncio.open_connection(relay_host, relay_port),
                 timeout=5.0,
             )
-            msg = _build_register_msg(identity, auth_token=auth_token)
-            msg["role"] = "accept"
-            msg["session_id"] = session_id
+            msg = _build_register_msg(identity, role="accept", session_id=session_id, auth_token=auth_token)
             await _write_ctrl(writer, msg)
             ack = await asyncio.wait_for(_read_ctrl(reader), timeout=5.0)
             if ack.get("type") != "relay_paired":

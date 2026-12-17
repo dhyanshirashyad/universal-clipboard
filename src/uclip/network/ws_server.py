@@ -108,6 +108,7 @@ class WebSocketBridgeServer:
         on_pull_request: Callable[[PairedPeer], tuple[str, ClipboardEvent | None]] | None = None,
         get_lamport_clock: Callable[[], int] | None = None,
         privacy_paused: Callable[[], bool] | None = None,
+        pairing_allowed: Callable[[], bool] | None = None,
     ) -> None:
         self._config = config
         self._identity = identity
@@ -118,6 +119,7 @@ class WebSocketBridgeServer:
         self._on_pull_request = on_pull_request
         self._get_lamport_clock = get_lamport_clock or (lambda: 0)
         self._privacy_paused = privacy_paused or (lambda: False)
+        self._pairing_allowed = pairing_allowed or (lambda: True)
         self._server: asyncio.AbstractServer | None = None
         self.bound_port: int = 0
         self._sessions: dict[str, tuple[asyncio.StreamWriter, SessionCipher, PairedPeer]] = {}
@@ -142,6 +144,13 @@ class WebSocketBridgeServer:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
+
+    async def replace_identity(self, identity: DeviceIdentity) -> None:
+        """Rotate the WebSocket bridge's identity and drop all prior sessions."""
+        for peer_id in list(self._sessions.keys()):
+            await self.close_peer(peer_id)
+        self._identity = identity
+        self._pairing.replace_identity(identity)
 
     def set_sync_paused(self, paused: bool) -> None:
         self._sync_paused = bool(paused)
@@ -324,6 +333,9 @@ class WebSocketBridgeServer:
     async def _handle_pair(
         self, first: dict[str, Any], reader: asyncio.StreamReader, writer: asyncio.StreamWriter, remote_ip: str
     ) -> None:
+        if not self._pairing_allowed():
+            await _write_ws_text(writer, json.dumps({"type": "pair_rejected", "reason": "pairing_locked"}))
+            return
         challenge = self._pairing.active_challenge()
         if challenge is None or not challenge.is_active():
             await _write_ws_text(writer, json.dumps({"type": "pair_rejected", "reason": "pairing_not_open"}))
@@ -450,7 +462,12 @@ class WebSocketBridgeServer:
             timeout=max(5.0, float(challenge.seconds_remaining())),
         )
         commit_msg = json.loads(commit_raw)
-        if commit_msg.get("type") != "pair_commit" or not challenge.is_active():
+        if (
+            commit_msg.get("type") != "pair_commit"
+            or not self._pairing_allowed()
+            or self._pairing.active_challenge() is not challenge
+            or not challenge.is_active()
+        ):
             await _write_ws_text(writer, json.dumps({"type": "pair_rejected", "reason": "pairing_aborted"}))
             return
         self._trust_store.upsert(peer, allow_identity_change=False)

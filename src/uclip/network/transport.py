@@ -2138,7 +2138,14 @@ class PeerTransportManager:
             self._notify_peers_changed()
 
     async def pair_with_peer(
-        self, host: str, port: int, pin: str, *, expected_fingerprint: str = "", expected_device_prefix: str = ""
+        self,
+        host: str,
+        port: int,
+        pin: str,
+        *,
+        expected_fingerprint: str = "",
+        expected_device_prefix: str = "",
+        confirm_sas: Callable[[str, str, str], bool] | None = None,
     ) -> tuple[PairedPeer, str]:
         """Actively pair with a remote instance listening at `(host, port)` using one-time `pin`."""
         if not self._pairing_allowed():
@@ -2251,6 +2258,10 @@ class PeerTransportManager:
             )
             if not self._pairing_allowed():
                 raise PairingError("Privacy Lock closed this pairing session")
+            if confirm_sas is not None and not confirm_sas(
+                transcript.sas_code, paired_peer.device_name, v_fp
+            ):
+                raise PairingError("SAS confirmation rejected")
             self._trust_store.upsert(paired_peer)
             self._paused_peers.discard(paired_peer.device_id)
             self._logger.info(

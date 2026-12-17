@@ -274,6 +274,7 @@ class ApplicationController:
                 on_pull_request=self._handle_pull_request,
                 get_lamport_clock=lambda: self.sync_engine.lamport_clock,
                 privacy_paused=self._network_privacy_paused,
+                pairing_allowed=lambda: not self._is_admin_locked() and not self._rotating_identity,
             )
             if config.enable_ws_bridge
             else None
@@ -1387,6 +1388,8 @@ class ApplicationController:
                     await self.transport.start()
                     raise
                 self.transport.replace_identity(new_id)
+                if self.ws_bridge is not None:
+                    await self.ws_bridge.replace_identity(new_id)
                 self.identity = new_id
                 self.pairing_manager.replace_identity(new_id)
                 self.sync_engine.device_id = new_id.device_id
