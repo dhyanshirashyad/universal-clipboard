@@ -103,18 +103,29 @@ private final class InboundBytes: ChannelInboundHandler, @unchecked Sendable {
 @MainActor
 final class TLSChannel {
     private static let group = NIOTSEventLoopGroup(loopCount: 1)
-    private let endpoint: NWEndpoint
+    private let endpoint: NWEndpoint?
     private let fingerprint: Data
-    private let inbound = InboundBytes()
+    private let inbound: InboundBytes
     private var channel: (any Channel)?
     private var readTimeout: UInt64 = 10_000_000_000
 
     init(endpoint: NWEndpoint, fingerprint: Data) {
         self.endpoint = endpoint
         self.fingerprint = fingerprint
+        self.inbound = InboundBytes()
     }
 
+    init(acceptedChannel: any Channel, inbound: InboundBytes) {
+        self.endpoint = nil
+        self.fingerprint = Data()
+        self.inbound = inbound
+        self.channel = acceptedChannel
+    }
+
+    static var sharedGroup: NIOTSEventLoopGroup { group }
+
     func open() async throws -> DeviceCertificate {
+        guard let endpoint else { throw WireFailure("invalid_endpoint") }
         // The platform TLS client did not offer a signature algorithm accepted by V0.10.
         // Keep Network.framework for TCP and explicitly offer Ed25519 in SwiftNIO SSL.
         var configuration = TLSConfiguration.makeClientConfiguration()
@@ -221,5 +232,63 @@ final class TLSChannel {
 extension Endpoint {
     var networkEndpoint: NWEndpoint {
         .hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(integerLiteral: port))
+    }
+}
+
+@MainActor
+final class TLSListener {
+    private var serverChannel: (any Channel)?
+
+    var boundPort: UInt16? {
+        serverChannel?.localAddress?.port.map { UInt16($0) }
+    }
+
+    func start(
+        host: String = "0.0.0.0",
+        port: UInt16 = 47831,
+        identity: DeviceIdentity,
+        onConnection: @escaping @MainActor (TLSChannel, String, UInt16) -> Void
+    ) async throws -> UInt16 {
+        stop()
+        let cert = try NIOSSLCertificate(bytes: Array(identity.certificate.der), format: .der)
+        let key = try NIOSSLPrivateKey(bytes: Array(identity.pkcs8PrivateKeyDER), format: .der)
+        var configuration = TLSConfiguration.makeServerConfiguration(
+            certificateChain: [.certificate(cert)],
+            privateKey: .privateKey(key)
+        )
+        configuration.minimumTLSVersion = .tlsv13
+        configuration.maximumTLSVersion = .tlsv13
+        configuration.verifySignatureAlgorithms = [.ed25519]
+        configuration.certificateVerification = .none
+        let context = try NIOSSLContext(configuration: configuration)
+
+        let bootstrap = NIOTSListenerBootstrap(group: TLSChannel.sharedGroup)
+            .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
+            .childChannelInitializer { channel in
+                channel.eventLoop.submit {
+                    let inbound = InboundBytes()
+                    let tls = NIOSSLServerHandler(context: context)
+                    try channel.pipeline.syncOperations.addHandler(tls)
+                    try channel.pipeline.syncOperations.addHandler(inbound)
+                    let remoteHost = channel.remoteAddress?.ipAddress ?? "127.0.0.1"
+                    let remotePort = UInt16(channel.remoteAddress?.port ?? 0)
+                    Task { @MainActor in
+                        let link = TLSChannel(acceptedChannel: channel, inbound: inbound)
+                        onConnection(link, remoteHost, remotePort)
+                    }
+                }
+            }
+        let server = try await bootstrap.bind(host: host, port: Int(port)).get()
+        self.serverChannel = server
+        guard let bound = server.localAddress?.port else {
+            stop()
+            throw WireFailure("listener_bind_failed")
+        }
+        return UInt16(bound)
+    }
+
+    func stop() {
+        serverChannel?.close(promise: nil)
+        serverChannel = nil
     }
 }

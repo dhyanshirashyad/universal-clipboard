@@ -48,7 +48,13 @@ public struct DeviceIdentity {
     private let privateKey: Curve25519.Signing.PrivateKey
     let certificate: DeviceCertificate
     public var id: String { certificate.id }
+    public var fingerprint: Data { certificate.fingerprint }
     public var record: Record { Record(seed: privateKey.rawRepresentation, certificate: certificate.der) }
+    var pkcs8PrivateKeyDER: Data {
+        let prefix = Data([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
+                           0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20])
+        return prefix + privateKey.rawRepresentation
+    }
 
     public init(record: Record) throws {
         let key = try Curve25519.Signing.PrivateKey(rawRepresentation: record.seed)

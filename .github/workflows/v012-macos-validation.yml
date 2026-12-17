@@ -1,0 +1,28 @@
+name: V0.12 macOS validation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test-macos:
+    runs-on: macos-26-intel
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/uclip-macos-tests
+          key: v012-macos-${{ runner.os }}-${{ hashFiles('ios/ClipboardCore/Package.swift', 'macos/UniversalClipboardMac/Package.swift') }}
+          restore-keys: |
+            v012-macos-${{ runner.os }}-
+      - name: Build and test macOS menu bar agent and ClipboardCore server
+        run: |
+          set -euo pipefail
+          xcrun swift test --package-path macos/UniversalClipboardMac --scratch-path "$RUNNER_TEMP/uclip-macos-tests"
+          bash scripts/build_macos_app.sh
+          test -f dist/UniversalClipboard.app/Contents/MacOS/UniversalClipboardMac

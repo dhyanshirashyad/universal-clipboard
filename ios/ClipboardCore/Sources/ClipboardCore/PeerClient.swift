@@ -11,10 +11,12 @@ public struct PairingProof {
 public struct PeerClient {
     private let identity: DeviceIdentity
     private let name: String
+    private let platformFamily: String
 
-    public init(identity: DeviceIdentity, name: String) {
+    public init(identity: DeviceIdentity, name: String, platformFamily: String = "ios") {
         self.identity = identity
         self.name = name
+        self.platformFamily = platformFamily
     }
 
     public func pair(_ invitation: Invitation) async throws -> PairingProof {
@@ -34,7 +36,7 @@ public struct PeerClient {
         #endif
         try await link.write([
             "type": "pair_request", "hello": hello, "cert_der_b64": identity.certificate.der.base64EncodedString(),
-            "platform_family": "ios", "is_simulated": isSimulator,
+            "platform_family": platformFamily, "is_simulated": isSimulator,
         ], maximum: handshakeLimit)
         let challenge = try await link.read(maximum: handshakeLimit)
         try require(challenge.string("type") == "pair_challenge", "pairing_not_open")
@@ -55,7 +57,8 @@ public struct PeerClient {
             .filter { !CharacterSet.controlCharacters.contains($0) }
         let displayName = String(String.UnicodeScalarView(label.prefix(64))).trimmingCharacters(in: .whitespacesAndNewlines)
         let trusted = TrustedPeer(id: peer.id, name: displayName.isEmpty ? String(peer.id.prefix(12)) : displayName,
-                                  endpoint: invitation.endpoint, fingerprint: peer.fingerprint, root: secrets.root)
+                                  endpoint: invitation.endpoint, fingerprint: peer.fingerprint, root: secrets.root,
+                                  publicKeyRaw: peer.publicKey.rawRepresentation)
         return PairingProof(peer: trusted, verificationCode: secrets.sas)
     }
 

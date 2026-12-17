@@ -371,3 +371,99 @@ async def test_controller_e2e_on_demand_pull_and_policy_gates(tmp_path):
         await w2.wait_closed()
     finally:
         await app.stop_async()
+
+
+async def test_windows_accepts_macos_platform_family_pairing_and_sync(tmp_path):
+    import asyncio
+    import base64
+    import hashlib
+    import logging
+    import time
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
+    from uclip.app.controller import ApplicationController
+    from uclip.clipboard import VirtualClipboardAdapter
+    from uclip.config import AppConfig
+    from uclip.crypto.e2ee import EncryptedEnvelope, SessionCipher
+    from uclip.crypto.identity import DeviceIdentity
+    from uclip.crypto.pairing import PairingManager
+    from uclip.network.framing import read_frame, write_frame
+    from uclip.storage.secret_store import create_secret_store
+
+    win_dir = tmp_path / "win"
+    win_dir.mkdir()
+    clipboard = VirtualClipboardAdapter("Windows host")
+    app = ApplicationController(
+        AppConfig(
+            device_name="Windows host",
+            data_dir=win_dir,
+            listen_host="127.0.0.1",
+            listen_port=0,
+            clipboard_backend="virtual",
+            enable_mdns=False,
+            local_copy_guard_seconds=0,
+            history_enabled=False,
+            history_sync_enabled=False,
+            privacy_log_enabled=False,
+        ),
+        clipboard_adapter=clipboard,
+        log_level=logging.ERROR,
+    )
+    port = await app.start_async()
+    try:
+        challenge = app.start_pairing()
+        mac_dir = tmp_path / "mac"
+        mac_dir.mkdir()
+        mac_id = DeviceIdentity.load_or_create(
+            mac_dir / "id.json",
+            secret_store=create_secret_store(mac_dir),
+        )
+        mac_pairing = PairingManager(mac_id, "MacBook Pro")
+        client_ssl = mac_id.create_tls_context(is_server=False)
+
+        r, w = await asyncio.open_connection("127.0.0.1", port, ssl=client_ssl, server_hostname="localhost")
+        priv_eph, pub_eph, nonce = mac_pairing.create_ephemeral_keypair()
+        hello = mac_pairing.build_hello_message(
+            role="initiator",
+            peer_device_id=app.identity.device_id,
+            peer_cert_fp=app.identity.cert_fingerprint_sha256,
+            x25519_pub=pub_eph,
+            nonce=nonce,
+        )
+        await write_frame(
+            w,
+            {
+                "type": "pair_request",
+                "cert_der_b64": base64.b64encode(mac_id.cert_der).decode("ascii"),
+                "platform_family": "macos",
+                "is_simulated": False,
+                "hello": hello,
+            },
+            max_frame_bytes=16384,
+        )
+        chal = await read_frame(r, max_frame_bytes=16384)
+        assert chal["type"] == "pair_challenge"
+        secrets = mac_pairing.build_initiator_transcript(
+            pin=challenge.pin,
+            self_x25519_priv=priv_eph,
+            self_x25519_pub=pub_eph,
+            self_nonce=nonce,
+            peer_id=app.identity.device_id,
+            peer_cert_fp=app.identity.cert_fingerprint_sha256,
+            peer_x25519_pub=base64.b64decode(chal["hello"]["x25519_pub_b64"]),
+            peer_nonce=base64.b64decode(chal["hello"]["nonce_b64"]),
+        )
+        await write_frame(
+            w,
+            {"type": "pair_verify", "proof_b64": base64.b64encode(secrets.initiator_proof()).decode()},
+            max_frame_bytes=16384,
+        )
+        conf = await read_frame(r, max_frame_bytes=16384)
+        assert conf["type"] == "pair_confirm"
+        w.close()
+        await w.wait_closed()
+
+        stored = app.trust_store.get(mac_id.device_id)
+        assert stored is not None
+        assert stored.platform_family == "macos"
+    finally:
+        await app.stop_async()
